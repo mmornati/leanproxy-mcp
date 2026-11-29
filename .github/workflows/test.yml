@@ -7,6 +7,33 @@ on:
     branches: [main]
 
 jobs:
+  # On a push to main: when the pull request was up to date, the push that follows its merge has
+  # exactly the files the pull request was tested on. Ichnos (github.com/mmornati/ichnos) asks
+  # GitHub whether this commit is the merge of a pull request whose last commit has the same git
+  # tree and on which `harness` succeeded. If so it is not repeated. Nothing is stored, and any doubt
+  # or error means everything runs.
+  seen:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read
+      pull-requests: read
+    outputs:
+      seen: ${{ steps.ichnos.outputs.seen == 'true' }}
+    steps:
+      - name: Checkout
+        if: github.event_name == 'push'
+        uses: actions/checkout@v4
+
+      - name: Did the pull request pass on these exact files
+        id: ichnos
+        if: github.event_name == 'push'
+        uses: mmornati/ichnos@fe66df97b2d888089b74c23e9c4cfb41bcf5ec80 # main
+        with:
+          passed-in-pull-request: harness
+
+  # Always runs, on main too: its coverage report is the base Codecov compares pull requests with.
   test:
     runs-on: ubuntu-latest
     steps:
@@ -53,6 +80,8 @@ jobs:
   # time, 5 MB relay, p95 overhead). Behind the `harness` build tag, so the
   # `test` job above never runs it.
   harness:
+    needs: seen
+    if: needs.seen.outputs.seen != 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
