@@ -121,4 +121,5 @@ extra_css:
   - stylesheets/home.css
 
 extra_javascript:
+  - assets/hit.js
   - javascripts/home.js
