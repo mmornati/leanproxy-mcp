@@ -1,5 +1,24 @@
 # Changelog
 
+## Added in v1.3
+
+- **OAuth sign-in for remote MCP servers.** An HTTP upstream configured with
+  `http.auth.type: oauth2` is now authorized with `leanproxy-mcp server login <name>`: the
+  command discovers the provider (RFC 9728 and RFC 8414 metadata), registers a client when the
+  provider supports dynamic registration and no `client_id` is configured, and completes an
+  authorization-code flow with S256 PKCE on a loopback callback. Client credentials and tokens
+  are kept in a private per-user SQLite database (mode `0600`), scoped to the server name and
+  resource URL, and the gateway refreshes an expired access token by itself. New `http.auth`
+  keys: `auth_server_metadata_url`, `protected_resource_metadata_url`, `redirect_uri`,
+  `credentials_issuer`, `token_endpoint_auth_method` and `token_store_path`. See
+  [`docs/configuration.md`](docs/configuration.md#oauth-sign-in).
+
+## Changed in v1.3
+
+- `http.auth.type: oauth2` no longer needs `client_id` and `client_secret` in the config file,
+  and no longer connects without a sign-in: run `leanproxy-mcp server login <name>` once, then
+  restart or reconnect the gateway. `bearer` configuration is unchanged.
+
 ## Added in v1.2
 
 - **The shared gateway can start on demand, without a service.** `leanproxy-mcp connect` now
