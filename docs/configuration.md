@@ -276,9 +276,14 @@ servers:
 | Key | Description |
 |-----|-------------|
 | `http.auth.type` | `bearer` or `oauth2`. Any other value logs a warning and sends no credentials |
-| `http.auth.client_secret` | With `bearer`, the token sent as `Authorization: Bearer <client_secret>`. With `oauth2`, the OAuth client secret |
-| `http.auth.client_id`, `http.auth.scopes` | `oauth2` only. Passed to the MCP client library's OAuth handler |
-| `http.auth.token_url` | **No effect.** Parsed, never used |
+| `http.auth.client_secret` | With `bearer`, the token sent as `Authorization: Bearer <client_secret>`. With `oauth2`, an optional confidential-client secret |
+| `http.auth.client_id`, `http.auth.scopes` | `oauth2` only. Set a pre-registered client ID if the provider does not support dynamic registration; scopes are sent as requested |
+| `http.auth.auth_server_metadata_url` | Optional OAuth authorization-server metadata URL. Otherwise LeanProxy uses the MCP OAuth discovery process |
+| `http.auth.protected_resource_metadata_url` | Optional RFC 9728 protected-resource metadata URL |
+| `http.auth.redirect_uri` | Optional fixed `http://localhost:<port>/oauth/callback` or loopback-IP callback URI for a pre-registered client |
+| `http.auth.credentials_issuer`, `http.auth.token_endpoint_auth_method` | Optional issuer and token endpoint method for pre-registered credentials; dynamically registered values are saved automatically |
+| `http.auth.token_store_path` | Optional path for the OAuth database. Defaults to `leanproxy/oauth.db` under the platform's user config directory |
+| `http.auth.token_url` | **No effect.** Parsed for compatibility, never used |
 
 `http.auth` is ignored for `transport: sse`. Put credentials in
 `http.headers` instead. The config file holds these secrets in plain text:
@@ -287,6 +292,64 @@ keep it at mode `0600`.
 !!! warning "`server add --transport http` does not work"
     `leanproxy-mcp server add` only writes working `stdio` entries. Add
     `http` and `sse` servers by editing the file.
+
+#### OAuth sign-in
+
+Configure an HTTP server with `auth.type: oauth2`, then sign in explicitly:
+
+```yaml
+servers:
+  - name: wiz
+    transport: http
+    http:
+      url: https://mcp.app.wiz.io
+      auth:
+        type: oauth2
+        scopes: [read:all, offline_access]
+```
+
+```sh
+leanproxy-mcp server login wiz
+```
+
+The command discovers the provider, registers a public client when the
+provider advertises dynamic registration and no `client_id` was configured,
+then prints an authorization URL. Open it in a browser to approve access.
+LeanProxy uses authorization code with S256 PKCE and accepts the callback
+only on a loopback listener. The callback validates state and the
+authorization-server issuer before exchanging the code. A dynamically
+registered callback port is saved and reused for later sign-ins. For a
+pre-registered client with a fixed callback, configure its exact loopback URI
+as `http.auth.redirect_uri`. Non-loopback OAuth and metadata endpoints must use
+HTTPS. Dynamic registration requests refresh-token support only when the
+provider advertises it; providers that do not issue refresh tokens may require
+another `server login` after the access token expires.
+
+If a saved callback port is occupied, stop the process using it and retry.
+For a dynamically registered client without a configured `redirect_uri`,
+you can instead set a new private `token_store_path` and sign in again to
+request a new registration; revoke the old client if appropriate. For a fixed
+redirect, another port must also be registered with the provider.
+An unavailable protected-resource metadata endpoint can be bypassed only
+when a previously validated audience and an unexpired, issuer-bound token
+are saved. Refresh still requires accessible authorization-server metadata.
+
+Client credentials and OAuth tokens are stored in a per-user SQLite database,
+scoped to the configured server name and resource URL. On Unix-like platforms
+the database is set to mode `0600`; on Windows, use a private user-config
+directory and, for a custom path, ensure its ACL is restricted to the account.
+This is filesystem protection, not encryption. Protect backups and do not
+place the database on a shared filesystem. A refresh token is used
+automatically when the access token expires; a provider that revokes or does
+not issue refresh tokens may require another `server login`.
+An interrupted process may leave a refresh lock until its 90-second
+crash-recovery lease expires.
+
+Signing in does not push credentials into a gateway process that is already
+running. Restart the gateway, or reconnect the upstream from its running
+administration interface, after a successful sign-in. Existing `bearer`
+configuration remains supported, and unrelated custom HTTP headers are
+preserved.
 
 ### Child Process Environment (`env`, `env_passthrough`, `inherit_env`)
 

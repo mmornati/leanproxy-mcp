@@ -3,6 +3,7 @@ package pool
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net/http"
@@ -15,18 +16,25 @@ import (
 	"github.com/mark3labs/mcp-go/client/transport"
 	"github.com/mark3labs/mcp-go/mcp"
 	"github.com/mmornati/leanproxy-mcp/pkg/migrate"
+	"github.com/mmornati/leanproxy-mcp/pkg/oauthstore"
+	"github.com/mmornati/leanproxy-mcp/pkg/oauthutil"
 	"github.com/mmornati/leanproxy-mcp/pkg/proxy"
 	"github.com/mmornati/leanproxy-mcp/pkg/telemetry"
 )
 
 type HTTPClientServer struct {
-	name        string
-	config      *migrate.ServerConfig
-	mcpClient   *client.Client
-	state       ServerState
-	mu          sync.RWMutex
-	reconnectMu sync.Mutex
-	logger      *slog.Logger
+	name           string
+	config         *migrate.ServerConfig
+	mcpClient      *client.Client
+	state          ServerState
+	mu             sync.RWMutex
+	reconnectGate  chan struct{}
+	pendingCleanup *httpClientCleanup
+	activityMu     sync.Mutex
+	activeOps      int
+	draining       bool
+	activityCh     chan struct{}
+	logger         *slog.Logger
 	// initResult is the InitializeResult of the current connection, from
 	// mcp-go's own Initialize (the handshake is never sent as a tool call).
 	initResult atomic.Pointer[InitializeResult]
@@ -39,8 +47,9 @@ type HTTPClientServer struct {
 	messages *messageHub
 	// inbound tracks the server-to-client requests of the current
 	// connection.
-	inbound   atomic.Pointer[inboundRequests]
-	oauthOpts []transport.StreamableHTTPCOption
+	inbound     atomic.Pointer[inboundRequests]
+	oauthStore  *oauthstore.Store
+	oauthTokens *managedOAuthTokens
 	// authHeader is the Authorization value of `auth.type: bearer`. It is
 	// merged into the configured headers: mcp-go's WithHTTPHeaders replaces
 	// the whole map, so a second option would drop every custom header.
@@ -49,12 +58,16 @@ type HTTPClientServer struct {
 	conn connStatus
 }
 
+type httpClientCleanup struct {
+	done chan struct{}
+	err  error
+}
+
 func NewHTTPClientServer(name string, config *migrate.ServerConfig, logger *slog.Logger) *HTTPClientServer {
 	if logger == nil {
 		logger = slog.Default()
 	}
 
-	var oauthOpts []transport.StreamableHTTPCOption
 	var authHeader string
 	if config.HTTP != nil && config.HTTP.Auth != nil {
 		authCfg := config.HTTP.Auth
@@ -68,16 +81,8 @@ func NewHTTPClientServer(name string, config *migrate.ServerConfig, logger *slog
 			}
 			authHeader = "Bearer " + authCfg.ClientSecret
 		case "oauth2":
-			if authCfg.ClientID == "" || authCfg.ClientSecret == "" {
-				logger.Warn("http_pool: oauth2 auth configured but client_id or client_secret is empty", "server", name)
-				break
-			}
-			oauthCfg := transport.OAuthConfig{
-				ClientID:     authCfg.ClientID,
-				ClientSecret: authCfg.ClientSecret,
-				Scopes:       authCfg.Scopes,
-			}
-			oauthOpts = append(oauthOpts, transport.WithHTTPOAuth(oauthCfg))
+			// The persistent store can fail to open; buildClient constructs
+			// OAuth options there so the connection reports that failure.
 		default:
 			if authType != "" {
 				logger.Warn("http_pool: unknown auth type, skipping authentication", "server", name, "auth_type", authCfg.Type)
@@ -86,13 +91,165 @@ func NewHTTPClientServer(name string, config *migrate.ServerConfig, logger *slog
 	}
 
 	return &HTTPClientServer{
-		name:       name,
-		config:     config,
-		state:      StateStarting,
-		logger:     logger,
-		oauthOpts:  oauthOpts,
-		authHeader: authHeader,
+		name:          name,
+		config:        config,
+		state:         StateStarting,
+		logger:        logger,
+		authHeader:    authHeader,
+		activityCh:    make(chan struct{}),
+		reconnectGate: make(chan struct{}, 1),
 	}
+}
+
+func (s *HTTPClientServer) lockReconnect(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	select {
+	case s.reconnectGate <- struct{}{}:
+		if err := ctx.Err(); err != nil {
+			<-s.reconnectGate
+			return err
+		}
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (s *HTTPClientServer) unlockReconnect() {
+	<-s.reconnectGate
+}
+
+func (s *HTTPClientServer) waitPendingCleanup(ctx context.Context) error {
+	cleanup := s.pendingCleanup
+	if cleanup == nil {
+		return nil
+	}
+	select {
+	case <-cleanup.done:
+		if cleanup.err != nil {
+			return fmt.Errorf("http_pool: close previous client: %w", cleanup.err)
+		}
+		s.pendingCleanup = nil
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (s *HTTPClientServer) cleanupFailedClient(c *client.Client, db *oauthstore.Store, tokens *managedOAuthTokens, inbound *inboundRequests) {
+	if tokens != nil {
+		tokens.Stop()
+	}
+	cleanup := &httpClientCleanup{done: make(chan struct{})}
+	s.pendingCleanup = cleanup
+	go func() {
+		_ = c.Close()
+		inbound.cancelAll()
+		if tokens != nil {
+			cleanup.err = tokens.Close(context.Background())
+		}
+		if cleanup.err == nil && db != nil {
+			cleanup.err = db.Close()
+		}
+		close(cleanup.done)
+	}()
+}
+
+func (s *HTTPClientServer) signalActivityLocked() {
+	close(s.activityCh)
+	s.activityCh = make(chan struct{})
+}
+
+func (s *HTTPClientServer) beginActivity() (func(), error) {
+	s.activityMu.Lock()
+	if s.draining {
+		s.activityMu.Unlock()
+		return nil, fmt.Errorf("http_pool: server %s is closing or reconnecting", s.name)
+	}
+	s.activeOps++
+	s.signalActivityLocked()
+	s.activityMu.Unlock()
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			s.activityMu.Lock()
+			s.activeOps--
+			s.signalActivityLocked()
+			s.activityMu.Unlock()
+		})
+	}, nil
+}
+
+func (s *HTTPClientServer) beginDrain(ctx context.Context) error {
+	s.activityMu.Lock()
+	s.draining = true
+	s.signalActivityLocked()
+	s.activityMu.Unlock()
+	s.mu.RLock()
+	c, tokens := s.mcpClient, s.oauthTokens
+	s.mu.RUnlock()
+	if tokens != nil {
+		tokens.Stop()
+	}
+	if c != nil {
+		_ = c.Close()
+	}
+	s.activityMu.Lock()
+	for s.activeOps > 0 {
+		changed := s.activityCh
+		s.activityMu.Unlock()
+		select {
+		case <-ctx.Done():
+			s.activityMu.Lock()
+			s.activityMu.Unlock()
+			return ctx.Err()
+		case <-changed:
+		}
+		s.activityMu.Lock()
+	}
+	s.activityMu.Unlock()
+	return nil
+}
+
+func (s *HTTPClientServer) endDrain() {
+	s.activityMu.Lock()
+	s.draining = false
+	s.signalActivityLocked()
+	s.activityMu.Unlock()
+}
+
+func withHTTPClient[T any](s *HTTPClientServer, ctx context.Context, call func(*client.Client) (T, error)) (T, error) {
+	var zero T
+	for attempt := 0; attempt < 2; attempt++ {
+		c, err := s.ensureConnected(ctx)
+		if err != nil {
+			return zero, err
+		}
+		release, err := s.beginActivity()
+		if err != nil {
+			return zero, err
+		}
+		s.mu.RLock()
+		current, state := s.mcpClient, s.state
+		s.mu.RUnlock()
+		if current != c || state == StateStopped {
+			release()
+			if state == StateStopped {
+				return zero, fmt.Errorf("http_pool: server %s is closed", s.name)
+			}
+			continue
+		}
+		result, callErr := call(c)
+		release()
+		if callErr == nil || attempt == 1 || ctx.Err() != nil || !isTransportError(callErr) {
+			return result, callErr
+		}
+		s.logger.Warn("http_pool: request failed, reconnecting", "server", s.name, "error", callErr)
+		s.setState(StateDisconnected)
+	}
+	return zero, errors.New("http_pool: request retry exhausted")
 }
 
 func (s *HTTPClientServer) getState() ServerState {
@@ -107,7 +264,7 @@ func (s *HTTPClientServer) setState(state ServerState) {
 	s.state = state
 }
 
-func (s *HTTPClientServer) buildClient() (*client.Client, error) {
+func (s *HTTPClientServer) buildClient(ctx context.Context) (*client.Client, *oauthstore.Store, *managedOAuthTokens, error) {
 	baseURL := s.config.HTTP.URL
 	s.logger.Debug("http_pool: creating StreamableHTTP client", "server", s.name, "url", baseURL)
 
@@ -142,35 +299,172 @@ func (s *HTTPClientServer) buildClient() (*client.Client, error) {
 		// Client.Listen goes with supporting the newer revision.
 		transport.WithContinuousListening(), //nolint:staticcheck // SA1019: see above
 	}
-	opts = append(opts, s.oauthOpts...)
+
+	var oauthDB *oauthstore.Store
+	var oauthTokens *managedOAuthTokens
+	if s.config.HTTP.Auth != nil && strings.EqualFold(strings.TrimSpace(s.config.HTTP.Auth.Type), "oauth2") {
+		authCfg := s.config.HTTP.Auth
+		storePath := authCfg.TokenStorePath
+		if storePath == "" {
+			var err error
+			storePath, err = oauthstore.DefaultPath()
+			if err != nil {
+				return nil, nil, nil, fmt.Errorf("http_pool: resolve OAuth token store: %w", err)
+			}
+		}
+		var err error
+		oauthDB, err = oauthstore.Open(storePath)
+		if err != nil {
+			return nil, nil, nil, fmt.Errorf("http_pool: open OAuth token store: %w", err)
+		}
+		fail := func(err error) (*client.Client, *oauthstore.Store, *managedOAuthTokens, error) {
+			_ = oauthDB.Close()
+			return nil, nil, nil, err
+		}
+
+		credentials := oauthstore.Credentials{
+			ClientID:                authCfg.ClientID,
+			ClientSecret:            authCfg.ClientSecret,
+			Issuer:                  authCfg.CredentialsIssuer,
+			TokenEndpointAuthMethod: authCfg.TokenEndpointAuthMethod,
+			AuthServerMetadataURL:   authCfg.AuthServerMetadataURL,
+			ProtectedResourceURL:    authCfg.ProtectedResourceMetadataURL,
+			RedirectURI:             authCfg.RedirectURI,
+		}
+		saved, found, err := oauthDB.GetCredentials(context.Background(), s.name, baseURL)
+		if err != nil {
+			return fail(fmt.Errorf("http_pool: load OAuth credentials: %w", err))
+		}
+		if found && (credentials.ClientID == "" || credentials.ClientID == saved.ClientID) {
+			credentials = oauthstore.MergeCredentials(credentials, saved)
+		}
+		if credentials.ClientID == "" {
+			return fail(fmt.Errorf("http_pool: OAuth credentials are not registered for server %q; run `leanproxy-mcp server login %s`", s.name, s.name))
+		}
+		if authCfg.AuthServerMetadataURL != "" {
+			credentials.AuthServerMetadataURL = authCfg.AuthServerMetadataURL
+		}
+		if authCfg.ProtectedResourceMetadataURL != "" {
+			credentials.ProtectedResourceURL = authCfg.ProtectedResourceMetadataURL
+		}
+		if authCfg.RedirectURI != "" {
+			credentials.RedirectURI = authCfg.RedirectURI
+		}
+		protected, err := oauthutil.DiscoverProtectedResource(ctx, baseURL, credentials.ProtectedResourceURL, nil)
+		if err != nil {
+			var unavailable *oauthutil.MetadataUnavailable
+			if !found || credentials.ClientID != saved.ClientID ||
+				credentials.Issuer != saved.Issuer || credentials.Resource != saved.Resource ||
+				credentials.ProtectedResourceURL == "" || credentials.ProtectedResourceURL != saved.ProtectedResourceURL || credentials.Resource == "" ||
+				!errors.As(err, &unavailable) ||
+				oauthutil.ValidateSecureURL(credentials.Issuer) != nil ||
+				oauthutil.ValidateResourceAudience(baseURL, credentials.Resource) != nil {
+				return fail(fmt.Errorf("http_pool: discover protected-resource metadata: %w", err))
+			}
+			valid, tokenErr := oauthDB.Tokens(s.name, baseURL, credentials.ClientID).ValidToken(ctx, credentials.Issuer)
+			if tokenErr != nil {
+				return fail(fmt.Errorf("http_pool: inspect saved OAuth token: %w", tokenErr))
+			}
+			if !valid {
+				return fail(fmt.Errorf("http_pool: discover protected-resource metadata: %w; no valid saved OAuth token is available", err))
+			}
+			s.logger.Warn("http_pool: protected-resource metadata unavailable; using saved audience and valid token", "server", s.name)
+			protected = oauthutil.ProtectedResource{Resource: credentials.Resource}
+		}
+		if protected.AuthorizationServer != "" && credentials.Issuer != "" &&
+			protected.AuthorizationServer != credentials.Issuer {
+			return fail(fmt.Errorf("http_pool: protected-resource authorization server %q differs from the saved issuer %q", protected.AuthorizationServer, credentials.Issuer))
+		}
+		if credentials.Resource != "" && credentials.Resource != protected.Resource && protected.MetadataURL != "" {
+			return fail(fmt.Errorf("http_pool: discovered OAuth resource %q differs from the saved audience %q", protected.Resource, credentials.Resource))
+		}
+		if credentials.Resource == "" {
+			credentials.Resource = protected.Resource
+		}
+		if protected.MetadataURL != "" {
+			credentials.ProtectedResourceURL = protected.MetadataURL
+		}
+		if err := oauthutil.ValidateResourceAudience(baseURL, credentials.Resource); err != nil {
+			return fail(fmt.Errorf("http_pool: invalid stored OAuth resource: %w", err))
+		}
+		if credentials.AuthServerMetadataURL != "" {
+			if err := oauthutil.ValidateSecureURL(credentials.AuthServerMetadataURL); err != nil {
+				return fail(fmt.Errorf("http_pool: insecure OAuth metadata URL: %w", err))
+			}
+		}
+		if credentials.ProtectedResourceURL != "" {
+			if err := oauthutil.ValidateSecureURL(credentials.ProtectedResourceURL); err != nil {
+				return fail(fmt.Errorf("http_pool: insecure protected-resource metadata URL: %w", err))
+			}
+		}
+		persistentTokens := oauthDB.Tokens(s.name, baseURL, credentials.ClientID)
+		oauthCfg := transport.OAuthConfig{
+			ClientID:                     credentials.ClientID,
+			ClientSecret:                 credentials.ClientSecret,
+			CredentialsIssuer:            credentials.Issuer,
+			TokenEndpointAuthMethod:      credentials.TokenEndpointAuthMethod,
+			RedirectURI:                  credentials.RedirectURI,
+			Scopes:                       authCfg.Scopes,
+			AuthServerMetadataURL:        credentials.AuthServerMetadataURL,
+			ProtectedResourceMetadataURL: credentials.ProtectedResourceURL,
+			PKCEEnabled:                  true,
+			HTTPClient:                   oauthutil.NewOAuthHTTPClientForMetadata(credentials.Resource, credentials.AuthServerMetadataURL),
+		}
+		oauthTokens = newManagedOAuthTokens(persistentTokens, oauthCfg, baseURL, credentials.Resource)
+		oauthCfg.TokenStore = oauthTokens
+		opts = append(opts, transport.WithHTTPOAuth(oauthCfg))
+	}
 
 	c, err := client.NewStreamableHttpClient(baseURL, opts...)
 	if err != nil {
-		return nil, fmt.Errorf("http_pool: create client: %w", err)
+		if oauthDB != nil {
+			_ = oauthDB.Close()
+		}
+		return nil, nil, nil, fmt.Errorf("http_pool: create client: %w", err)
 	}
-	return c, nil
+	if oauthTokens == nil {
+		return c, oauthDB, nil, nil
+	}
+	return c, oauthDB, oauthTokens, nil
 }
 
-func (s *HTTPClientServer) closeClient() {
+func (s *HTTPClientServer) closeClient(ctx context.Context) error {
 	s.mu.Lock()
 	c := s.mcpClient
+	oauthDB := s.oauthStore
+	oauthTokens := s.oauthTokens
 	s.mcpClient = nil
 	s.mu.Unlock()
 	if c != nil {
 		c.Close()
 	}
+	if oauthTokens != nil {
+		err := oauthTokens.Close(ctx)
+		if err != nil {
+			return fmt.Errorf("http_pool: wait for OAuth refresh before closing %s: %w", s.name, err)
+		}
+	}
+	if oauthDB != nil {
+		if err := oauthDB.Close(); err != nil {
+			return fmt.Errorf("http_pool: close OAuth token store for %s: %w", s.name, err)
+		}
+	}
+	s.mu.Lock()
+	s.oauthStore = nil
+	s.oauthTokens = nil
+	s.mu.Unlock()
 	if in := s.inbound.Swap(nil); in != nil {
 		in.cancelAll()
 	}
+	return nil
 }
 
 func (s *HTTPClientServer) connect(ctx context.Context) (*client.Client, error) {
-	s.reconnectMu.Lock()
-	defer s.reconnectMu.Unlock()
+	if err := s.lockReconnect(ctx); err != nil {
+		return nil, fmt.Errorf("http_pool: wait to connect %s: %w", s.name, err)
+	}
+	defer s.unlockReconnect()
 
-	// Read the client and state under a single lock and use the locked local
-	// from here on: returning s.mcpClient after unlocking races a concurrent
-	// Close() (which does not hold reconnectMu) nil-ing and closing it.
 	s.mu.RLock()
 	current := s.mcpClient
 	state := s.state
@@ -182,13 +476,27 @@ func (s *HTTPClientServer) connect(ctx context.Context) (*client.Client, error) 
 		return nil, fmt.Errorf("http_pool: server %s is closed", s.name)
 	}
 
+	if err := s.waitPendingCleanup(ctx); err != nil {
+		return nil, fmt.Errorf("http_pool: wait for previous OAuth cleanup: %w", err)
+	}
 	if current != nil && state != StateDisconnected && state != StateError {
 		return current, nil
 	}
 
-	s.closeClient()
+	if err := s.beginDrain(ctx); err != nil {
+		return nil, fmt.Errorf("http_pool: drain before reconnecting %s: %w", s.name, err)
+	}
+	defer func() {
+		if s.getState() != StateStopped {
+			s.endDrain()
+		}
+	}()
+	if err := s.closeClient(ctx); err != nil {
+		s.setState(StateError)
+		return nil, err
+	}
 
-	c, err := s.buildClient()
+	c, oauthDB, oauthTokens, err := s.buildClient(ctx)
 	if err != nil {
 		s.setState(StateError)
 		return nil, err
@@ -202,9 +510,8 @@ func (s *HTTPClientServer) connect(ctx context.Context) (*client.Client, error) 
 	// the caller's: the stream serves every later call, and must not carry
 	// the values (the client session) of whichever call connected first.
 	if err := c.Start(context.Background()); err != nil {
-
 		s.setState(StateError)
-		c.Close()
+		s.cleanupFailedClient(c, oauthDB, oauthTokens, inbound)
 		return nil, fmt.Errorf("http_pool: start: %w", err)
 	}
 	installRequestHandler(c, s.name, s.messages, inbound)
@@ -215,13 +522,14 @@ func (s *HTTPClientServer) connect(ctx context.Context) (*client.Client, error) 
 	initRes, err := c.Initialize(initCtx, mcpInitializeRequest(UpstreamClientCapabilities(s.config, true)))
 	if err != nil {
 		s.setState(StateError)
-		c.Close()
-		inbound.cancelAll()
+		s.cleanupFailedClient(c, oauthDB, oauthTokens, inbound)
 		return nil, fmt.Errorf("http_pool: initialize: %w", err)
 	}
 
 	s.mu.Lock()
 	s.mcpClient = c
+	s.oauthStore = oauthDB
+	s.oauthTokens = oauthTokens
 	s.mu.Unlock()
 	s.inbound.Store(inbound)
 	s.setState(StateRunning)
@@ -257,28 +565,61 @@ func (s *HTTPClientServer) sessionMethod(ctx context.Context, c *client.Client, 
 	}
 }
 
+func (s *HTTPClientServer) sessionMethodActive(ctx context.Context, method string) (json.RawMessage, bool, error) {
+	if method == methodInitialize {
+		if _, err := s.ensureConnected(ctx); err != nil {
+			return nil, true, err
+		}
+		return s.sessionMethod(ctx, nil, method)
+	}
+	if method != "ping" {
+		return nil, false, nil
+	}
+	type result struct {
+		value   json.RawMessage
+		handled bool
+	}
+	res, err := withHTTPClient(s, ctx, func(c *client.Client) (result, error) {
+		value, handled, err := s.sessionMethod(ctx, c, method)
+		return result{value: value, handled: handled}, err
+	})
+	return res.value, res.handled, err
+}
+
+func (s *HTTPClientServer) rawRequestActive(ctx context.Context, method string, params json.RawMessage) (*proxy.JSONRPCResponse, error) {
+	return withHTTPClient(s, ctx, func(c *client.Client) (*proxy.JSONRPCResponse, error) {
+		result, rpcErr, err := rawRequest(ctx, c, method, params)
+		if err != nil {
+			return nil, err
+		}
+		return &proxy.JSONRPCResponse{JSONRPC: "2.0", Result: result, Error: rpcErr}, nil
+	})
+}
+
 func (s *HTTPClientServer) Close() error {
-	s.closeClient()
+	ctx, cancel := context.WithTimeout(context.Background(), 85*time.Second)
+	defer cancel()
+	if err := s.lockReconnect(ctx); err != nil {
+		return fmt.Errorf("http_pool: wait to close %s: %w", s.name, err)
+	}
+	defer s.unlockReconnect()
+	if err := s.waitPendingCleanup(ctx); err != nil {
+		return fmt.Errorf("http_pool: wait for previous OAuth cleanup: %w", err)
+	}
+	if err := s.beginDrain(ctx); err != nil {
+		return err
+	}
+	if err := s.closeClient(ctx); err != nil {
+		return err
+	}
 	s.setState(StateStopped)
 	return nil
 }
 
 func (s *HTTPClientServer) ListTools(ctx context.Context) ([]mcp.Tool, error) {
-	c, err := s.ensureConnected(ctx)
-	if err != nil {
-		return nil, err
-	}
-
-	resp, err := c.ListTools(ctx, mcp.ListToolsRequest{})
-	if err != nil && isTransportError(err) {
-		s.logger.Warn("http_pool: list tools failed, reconnecting", "server", s.name, "error", err)
-		s.setState(StateDisconnected)
-		c, rerr := s.ensureConnected(ctx)
-		if rerr != nil {
-			return nil, fmt.Errorf("http_pool: reconnect: %w", rerr)
-		}
-		resp, err = c.ListTools(ctx, mcp.ListToolsRequest{})
-	}
+	resp, err := withHTTPClient(s, ctx, func(c *client.Client) (*mcp.ListToolsResult, error) {
+		return c.ListTools(ctx, mcp.ListToolsRequest{})
+	})
 	if err != nil {
 		return nil, fmt.Errorf("http_pool: list tools: %w", err)
 	}
@@ -287,11 +628,6 @@ func (s *HTTPClientServer) ListTools(ctx context.Context) ([]mcp.Tool, error) {
 }
 
 func (s *HTTPClientServer) CallTool(ctx context.Context, name string, args map[string]interface{}) (*mcp.CallToolResult, error) {
-	c, err := s.ensureConnected(ctx)
-	if err != nil {
-		return nil, err
-	}
-
 	call := func(c *client.Client) (*mcp.CallToolResult, error) {
 		return c.CallTool(ctx, mcp.CallToolRequest{
 			Params: mcp.CallToolParams{
@@ -300,17 +636,7 @@ func (s *HTTPClientServer) CallTool(ctx context.Context, name string, args map[s
 			},
 		})
 	}
-
-	result, err := call(c)
-	if err != nil && isTransportError(err) {
-		s.logger.Warn("http_pool: call tool failed, reconnecting", "server", s.name, "tool", name, "error", err)
-		s.setState(StateDisconnected)
-		c, rerr := s.ensureConnected(ctx)
-		if rerr != nil {
-			return nil, fmt.Errorf("http_pool: reconnect: %w", rerr)
-		}
-		result, err = call(c)
-	}
+	result, err := withHTTPClient(s, ctx, call)
 	if err != nil {
 		return nil, fmt.Errorf("http_pool: call tool: %w", err)
 	}
@@ -430,22 +756,19 @@ func (p *HTTPClientPool) SendRequest(ctx context.Context, serverName string, req
 		return nil, fmt.Errorf("http_pool: %w", err)
 	}
 
-	c, err := server.ensureConnected(ctx)
-	if err != nil {
-		return nil, err
-	}
-	if result, handled, err := server.sessionMethod(ctx, c, req.Method); handled {
+	if result, handled, err := server.sessionMethodActive(ctx, req.Method); handled {
 		if err != nil {
 			return nil, err
 		}
 		return &proxy.JSONRPCResponse{JSONRPC: "2.0", Result: result, ID: req.ID}, nil
 	}
 	if forwardsRaw(req.Method) {
-		result, rpcErr, err := relayRaw(ctx, server, "http_pool", req.Method, req.Params)
+		response, err := server.rawRequestActive(ctx, req.Method, req.Params)
 		if err != nil {
 			return nil, err
 		}
-		return &proxy.JSONRPCResponse{JSONRPC: "2.0", Result: result, Error: rpcErr, ID: req.ID}, nil
+		response.ID = req.ID
+		return response, nil
 	}
 
 	toolArgs := make(map[string]interface{})
@@ -485,12 +808,7 @@ func (p *HTTPClientPool) SendRequestToServerWithID(ctx context.Context, name str
 		return nil, fmt.Errorf("http_pool: %w", err)
 	}
 
-	c, err := server.ensureConnected(ctx)
-	if err != nil {
-		return nil, err
-	}
-
-	if result, handled, err := server.sessionMethod(ctx, c, method); handled {
+	if result, handled, err := server.sessionMethodActive(ctx, method); handled {
 		if err != nil {
 			return nil, err
 		}
@@ -498,11 +816,11 @@ func (p *HTTPClientPool) SendRequestToServerWithID(ctx context.Context, name str
 	}
 
 	if forwardsRaw(method) {
-		result, rpcErr, err := relayRaw(ctx, server, "http_pool", method, params)
+		response, err := server.rawRequestActive(ctx, method, params)
 		if err != nil {
 			return nil, err
 		}
-		return &Response{Result: result, Error: rpcErr, ID: id}, nil
+		return &Response{Result: response.Result, Error: response.Error, ID: id}, nil
 	}
 
 	toolArgs := make(map[string]interface{})
@@ -531,11 +849,10 @@ func (p *HTTPClientPool) SendServerNotification(ctx context.Context, name string
 	if !exists {
 		return fmt.Errorf("http_pool: server %s not found", name)
 	}
-	c, err := server.ensureConnected(ctx)
-	if err != nil {
-		return err
-	}
-	return sendRemoteNotification(ctx, c, method, params)
+	_, err := withHTTPClient(server, ctx, func(c *client.Client) (struct{}, error) {
+		return struct{}{}, sendRemoteNotification(ctx, c, method, params)
+	})
+	return err
 }
 
 // SetServerMessageHandler registers the handler that receives what every
@@ -587,8 +904,14 @@ func (p *HTTPClientPool) Close() error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
+	var closeErr error
 	for _, server := range p.servers {
-		server.Close()
+		if err := server.Close(); err != nil {
+			closeErr = errors.Join(closeErr, fmt.Errorf("http_pool: close server %s: %w", server.name, err))
+		}
+	}
+	if closeErr != nil {
+		return closeErr
 	}
 	p.servers = make(map[string]*HTTPClientServer)
 	return nil
