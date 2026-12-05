@@ -2,10 +2,17 @@ package pool
 
 import (
 	"context"
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"path/filepath"
 	"testing"
 	"time"
 
+	"github.com/mark3labs/mcp-go/client/transport"
 	"github.com/mmornati/leanproxy-mcp/pkg/migrate"
+	"github.com/mmornati/leanproxy-mcp/pkg/oauthstore"
 	"github.com/mmornati/leanproxy-mcp/pkg/proxy"
 	"github.com/mmornati/leanproxy-mcp/pkg/registry"
 )
@@ -25,6 +32,307 @@ func TestNewHTTPClientServer(t *testing.T) {
 
 	if server.name != "test-http-server" {
 		t.Errorf("expected name=test-http-server, got %s", server.name)
+	}
+}
+
+func TestHTTPClientServerBearerAuthPreservesConfiguredHeaders(t *testing.T) {
+	requestSeen := make(chan struct{}, 1)
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet {
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			return
+		}
+		if got := r.Header.Get("Authorization"); got != "Bearer existing-token" {
+			t.Errorf("Authorization header = %q, want existing bearer", got)
+		}
+		if got := r.Header.Get("X-Team"); got != "platform" {
+			t.Errorf("custom header = %q, want platform", got)
+		}
+		body, err := io.ReadAll(r.Body)
+		if err != nil {
+			t.Errorf("read request: %v", err)
+			return
+		}
+		var request struct {
+			ID     json.RawMessage `json:"id"`
+			Method string          `json:"method"`
+		}
+		if err := json.Unmarshal(body, &request); err != nil {
+			t.Errorf("decode request: %v", err)
+			return
+		}
+		if len(request.ID) == 0 {
+			w.WriteHeader(http.StatusAccepted)
+			return
+		}
+		requestSeen <- struct{}{}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"jsonrpc":"2.0","id":`+string(request.ID)+`,"result":{"protocolVersion":"2025-11-25","capabilities":{},"serverInfo":{"name":"upstream","version":"1"}}}`)
+	}))
+	defer upstream.Close()
+
+	server := NewHTTPClientServer("remote", &migrate.ServerConfig{
+		Name: "remote",
+		HTTP: &migrate.HTTPConfig{
+			URL:     upstream.URL,
+			Headers: map[string]string{"X-Team": "platform"},
+			Auth:    &migrate.AuthConfig{Type: "bearer", ClientSecret: "existing-token"},
+		},
+	}, nil)
+	if err := server.Initialize(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	defer server.Close()
+	select {
+	case <-requestSeen:
+	case <-time.After(time.Second):
+		t.Fatal("upstream did not receive the initialize request")
+	}
+}
+
+func TestHTTPClientServerLoadsPersistedOAuthCredentialsAndToken(t *testing.T) {
+	const resourcePath = "/mcp"
+	var requests int
+	var upstream *httptest.Server
+	upstream = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/.well-known/oauth-protected-resource/mcp" {
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"resource": upstream.URL + "/", "authorization_servers": []string{"https://issuer.example"},
+			})
+			return
+		}
+		if r.URL.Path != resourcePath {
+			http.NotFound(w, r)
+			return
+		}
+		if got := r.Header.Get("Authorization"); got != "Bearer persisted-access" {
+			t.Errorf("OAuth Authorization header = %q", got)
+		}
+		if r.Method == http.MethodGet {
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			return
+		}
+		body, err := io.ReadAll(r.Body)
+		if err != nil {
+			t.Errorf("read request: %v", err)
+			return
+		}
+		var request struct {
+			ID json.RawMessage `json:"id"`
+		}
+		if err := json.Unmarshal(body, &request); err != nil {
+			t.Errorf("decode request: %v", err)
+			return
+		}
+		if len(request.ID) == 0 {
+			w.WriteHeader(http.StatusAccepted)
+			return
+		}
+		requests++
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"jsonrpc":"2.0","id":`+string(request.ID)+`,"result":{"protocolVersion":"2025-11-25","capabilities":{},"serverInfo":{"name":"upstream","version":"1"}}}`)
+	}))
+	defer upstream.Close()
+	databasePath := filepath.Join(t.TempDir(), "private", "oauth.db")
+	store, err := oauthstore.Open(databasePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SaveCredentials(context.Background(), "remote", upstream.URL+resourcePath, oauthstore.Credentials{
+		ClientID: "persisted-client", Issuer: "https://issuer.example", TokenEndpointAuthMethod: "none",
+		Resource: upstream.URL + "/",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Tokens("remote", upstream.URL+resourcePath, "persisted-client").SaveToken(context.Background(), &transport.Token{
+		Issuer: "https://issuer.example", AccessToken: "persisted-access", TokenType: "Bearer",
+		ExpiresAt: time.Now().Add(time.Hour),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	config := &migrate.ServerConfig{
+		Name: "remote",
+		HTTP: &migrate.HTTPConfig{
+			URL: upstream.URL + resourcePath,
+			Auth: &migrate.AuthConfig{
+				Type: "oauth2", TokenStorePath: databasePath,
+			},
+		},
+	}
+	for i := 0; i < 2; i++ {
+		server := NewHTTPClientServer("remote", config, nil)
+		if err := server.Initialize(context.Background()); err != nil {
+			t.Fatalf("OAuth initialize %d: %v", i, err)
+		}
+		if err := server.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if requests != 2 {
+		t.Fatalf("upstream initialize count = %d, want 2", requests)
+	}
+}
+
+func TestHTTPClientServerUsesSavedAudienceOnlyForValidTokenWhenMetadataUnavailable(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/mcp" {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		if r.Header.Get("Authorization") != "Bearer valid" {
+			t.Errorf("upstream authorization = %q", r.Header.Get("Authorization"))
+		}
+		if r.Method == http.MethodGet {
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			return
+		}
+		var request struct {
+			Method string          `json:"method"`
+			ID     json.RawMessage `json:"id"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&request)
+		if request.Method != "initialize" {
+			w.WriteHeader(http.StatusAccepted)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"jsonrpc":"2.0","id":`+string(request.ID)+`,"result":{"protocolVersion":"2025-11-25","capabilities":{},"serverInfo":{"name":"upstream","version":"1"}}}`)
+	}))
+	defer upstream.Close()
+	path := filepath.Join(t.TempDir(), "oauth.db")
+	resource := upstream.URL + "/mcp"
+	store, err := oauthstore.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SaveCredentials(context.Background(), "remote", resource, oauthstore.Credentials{
+		ClientID: "client", Issuer: upstream.URL, Resource: resource,
+		ProtectedResourceURL: upstream.URL + "/metadata",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	tokens := store.Tokens("remote", resource, "client")
+	if err := tokens.SaveToken(context.Background(), &transport.Token{
+		Issuer: upstream.URL, AccessToken: "valid", ExpiresAt: time.Now().Add(time.Hour),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	server := NewHTTPClientServer("remote", &migrate.ServerConfig{
+		Name: "remote", HTTP: &migrate.HTTPConfig{URL: resource, Auth: &migrate.AuthConfig{
+			Type: "oauth2", TokenStorePath: path,
+		}},
+	}, nil)
+	if err := server.Initialize(context.Background()); err != nil {
+		t.Fatalf("valid saved token rejected during metadata outage: %v", err)
+	}
+	if err := server.Close(); err != nil {
+		t.Fatal(err)
+	}
+	store, err = oauthstore.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Tokens("remote", resource, "client").SaveToken(context.Background(), &transport.Token{
+		Issuer: upstream.URL, AccessToken: "expired", ExpiresAt: time.Now().Add(-time.Minute),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	_ = store.Close()
+	if _, _, _, err := server.buildClient(context.Background()); err == nil {
+		t.Fatal("metadata outage accepted an expired saved token")
+	}
+}
+
+func TestHTTPClientServerCloseDrainsActiveOperations(t *testing.T) {
+	server := NewHTTPClientServer("remote", &migrate.ServerConfig{
+		Name: "remote", HTTP: &migrate.HTTPConfig{URL: "https://resource.example/mcp"},
+	}, nil)
+	release, err := server.beginActivity()
+	if err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() { done <- server.Close() }()
+
+	deadline := time.Now().Add(time.Second)
+	for {
+		server.activityMu.Lock()
+		draining := server.draining
+		server.activityMu.Unlock()
+		if draining {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("Close did not begin draining")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	if _, err := server.beginActivity(); err == nil {
+		t.Fatal("new HTTP operation entered while server was draining")
+	}
+	select {
+	case err := <-done:
+		t.Fatalf("Close returned before active operation finished: %v", err)
+	default:
+	}
+	release()
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestHTTPClientServerCloseCancelsBlockedRequest(t *testing.T) {
+	requested := make(chan struct{})
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet {
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			return
+		}
+		var request struct {
+			Method string          `json:"method"`
+			ID     json.RawMessage `json:"id"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&request)
+		switch request.Method {
+		case "initialize":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"jsonrpc":"2.0","id":`+string(request.ID)+`,"result":{"protocolVersion":"2025-11-25","capabilities":{},"serverInfo":{"name":"upstream","version":"1"}}}`)
+		case "tools/call":
+			close(requested)
+			<-r.Context().Done()
+		default:
+			w.WriteHeader(http.StatusAccepted)
+		}
+	}))
+	defer upstream.Close()
+	server := NewHTTPClientServer("remote", &migrate.ServerConfig{
+		Name: "remote", HTTP: &migrate.HTTPConfig{URL: upstream.URL},
+	}, nil)
+	if err := server.Initialize(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	callDone := make(chan error, 1)
+	go func() { _, err := server.CallTool(context.Background(), "blocked", nil); callDone <- err }()
+	<-requested
+	closeDone := make(chan error, 1)
+	go func() { closeDone <- server.Close() }()
+	select {
+	case err := <-closeDone:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("Close did not cancel the blocked request")
+	}
+	if err := <-callDone; err == nil {
+		t.Fatal("blocked request unexpectedly succeeded")
 	}
 }
 

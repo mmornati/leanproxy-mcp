@@ -142,6 +142,12 @@ servers:
         type: oauth2
         client_id: my-client-id
         client_secret: my-secret
+        auth_server_metadata_url: https://issuer.example/.well-known/oauth-authorization-server
+        protected_resource_metadata_url: https://resource.example/.well-known/oauth-protected-resource
+        redirect_uri: http://127.0.0.1:8089/oauth/callback
+        credentials_issuer: https://issuer.example
+        token_endpoint_auth_method: client_secret_post
+        token_store_path: /home/user/.config/leanproxy/oauth.db
         scopes:
           - mcp:read
           - mcp:write
@@ -200,6 +206,14 @@ servers:
 	}
 	if len(server.HTTP.Auth.Scopes) != 2 || server.HTTP.Auth.Scopes[0] != "mcp:read" {
 		t.Errorf("Auth.Scopes = %v, want [mcp:read mcp:write]", server.HTTP.Auth.Scopes)
+	}
+	if server.HTTP.Auth.AuthServerMetadataURL != "https://issuer.example/.well-known/oauth-authorization-server" ||
+		server.HTTP.Auth.ProtectedResourceMetadataURL != "https://resource.example/.well-known/oauth-protected-resource" ||
+		server.HTTP.Auth.RedirectURI != "http://127.0.0.1:8089/oauth/callback" ||
+		server.HTTP.Auth.CredentialsIssuer != "https://issuer.example" ||
+		server.HTTP.Auth.TokenEndpointAuthMethod != "client_secret_post" ||
+		server.HTTP.Auth.TokenStorePath != "/home/user/.config/leanproxy/oauth.db" {
+		t.Errorf("OAuth configuration fields were not loaded: %+v", server.HTTP.Auth)
 	}
 	if server.TimeoutValue != 60*1e9 {
 		t.Errorf("TimeoutValue = %v, want 60s", server.TimeoutValue)

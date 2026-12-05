@@ -231,11 +231,17 @@ type HTTPConfig struct {
 }
 
 type AuthConfig struct {
-	Type         string   `yaml:"type"` // bearer, oauth2
-	ClientID     string   `yaml:"client_id"`
-	ClientSecret string   `yaml:"client_secret"`
-	Scopes       []string `yaml:"scopes"`
-	TokenURL     string   `yaml:"token_url"` // optional, for bearer token exchange
+	Type                         string   `yaml:"type"` // bearer, oauth2
+	ClientID                     string   `yaml:"client_id"`
+	ClientSecret                 string   `yaml:"client_secret"`
+	Scopes                       []string `yaml:"scopes"`
+	TokenURL                     string   `yaml:"token_url"` // optional, for bearer token exchange
+	AuthServerMetadataURL        string   `yaml:"auth_server_metadata_url,omitempty"`
+	ProtectedResourceMetadataURL string   `yaml:"protected_resource_metadata_url,omitempty"`
+	RedirectURI                  string   `yaml:"redirect_uri,omitempty"`
+	CredentialsIssuer            string   `yaml:"credentials_issuer,omitempty"`
+	TokenEndpointAuthMethod      string   `yaml:"token_endpoint_auth_method,omitempty"`
+	TokenStorePath               string   `yaml:"token_store_path,omitempty"`
 }
 
 type ServerConfig struct {
