@@ -282,7 +282,7 @@ servers:
 | `http.auth.protected_resource_metadata_url` | Optional RFC 9728 protected-resource metadata URL |
 | `http.auth.redirect_uri` | Optional fixed `http://localhost:<port>/oauth/callback` or loopback-IP callback URI for a pre-registered client |
 | `http.auth.credentials_issuer`, `http.auth.token_endpoint_auth_method` | Optional issuer and token endpoint method for pre-registered credentials; dynamically registered values are saved automatically |
-| `http.auth.token_store_path` | Optional path for the OAuth database. Defaults to `leanproxy/oauth.db` under the platform's user config directory |
+| `http.auth.token_store_path` | Optional path for the OAuth database: absolute, or starting with `~/`. A relative path is refused, because the gateway and `server login` would each resolve it against their own working directory. Defaults to `leanproxy/oauth.db` under the platform's user config directory |
 | `http.auth.token_url` | **No effect.** Parsed for compatibility, never used |
 
 `http.auth` is ignored for `transport: sse`. Put credentials in
@@ -321,7 +321,10 @@ authorization-server issuer before exchanging the code. A dynamically
 registered callback port is saved and reused for later sign-ins. For a
 pre-registered client with a fixed callback, configure its exact loopback URI
 as `http.auth.redirect_uri`. Non-loopback OAuth and metadata endpoints must use
-HTTPS. Dynamic registration requests refresh-token support only when the
+HTTPS. When the server publishes no protected-resource metadata, the
+authorization server is looked up at the origin of the MCP URL. Interrupting
+the command (Ctrl-C) releases its sign-in lock, so the next attempt starts at
+once. Dynamic registration requests refresh-token support only when the
 provider advertises it; providers that do not issue refresh tokens may require
 another `server login` after the access token expires.
 

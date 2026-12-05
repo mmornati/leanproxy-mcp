@@ -128,10 +128,12 @@ func (s *HTTPClientServer) waitPendingCleanup(ctx context.Context) error {
 	}
 	select {
 	case <-cleanup.done:
-		if cleanup.err != nil {
-			return fmt.Errorf("http_pool: close previous client: %w", cleanup.err)
-		}
+		// The cleanup is over either way. Keeping a failed one would refuse
+		// every later connection for an error that cannot be retried.
 		s.pendingCleanup = nil
+		if cleanup.err != nil {
+			s.logger.Warn("http_pool: closing the previous client failed", "server", s.name, "error", cleanup.err)
+		}
 		return nil
 	case <-ctx.Done():
 		return ctx.Err()
@@ -202,8 +204,6 @@ func (s *HTTPClientServer) beginDrain(ctx context.Context) error {
 		s.activityMu.Unlock()
 		select {
 		case <-ctx.Done():
-			s.activityMu.Lock()
-			s.activityMu.Unlock()
 			return ctx.Err()
 		case <-changed:
 		}
@@ -244,12 +244,28 @@ func withHTTPClient[T any](s *HTTPClientServer, ctx context.Context, call func(*
 		result, callErr := call(c)
 		release()
 		if callErr == nil || attempt == 1 || ctx.Err() != nil || !isTransportError(callErr) {
-			return result, callErr
+			return result, s.withLoginHint(callErr)
 		}
 		s.logger.Warn("http_pool: request failed, reconnecting", "server", s.name, "error", callErr)
-		s.setState(StateDisconnected)
+		// Another request may already have replaced the failed client: only
+		// the client this call used is marked for reconnection.
+		s.mu.Lock()
+		if s.mcpClient == c && s.state != StateStopped {
+			s.state = StateDisconnected
+		}
+		s.mu.Unlock()
 	}
 	return zero, errors.New("http_pool: request retry exhausted")
+}
+
+// withLoginHint names the command that fixes an upstream asking for a new
+// OAuth authorization: no token saved yet, or one that can no longer be
+// refreshed.
+func (s *HTTPClientServer) withLoginHint(err error) error {
+	if err == nil || !errors.Is(err, transport.ErrOAuthAuthorizationRequired) {
+		return err
+	}
+	return fmt.Errorf("%w; run `leanproxy-mcp server login %s`", err, s.name)
 }
 
 func (s *HTTPClientServer) getState() ServerState {
@@ -304,15 +320,10 @@ func (s *HTTPClientServer) buildClient(ctx context.Context) (*client.Client, *oa
 	var oauthTokens *managedOAuthTokens
 	if s.config.HTTP.Auth != nil && strings.EqualFold(strings.TrimSpace(s.config.HTTP.Auth.Type), "oauth2") {
 		authCfg := s.config.HTTP.Auth
-		storePath := authCfg.TokenStorePath
-		if storePath == "" {
-			var err error
-			storePath, err = oauthstore.DefaultPath()
-			if err != nil {
-				return nil, nil, nil, fmt.Errorf("http_pool: resolve OAuth token store: %w", err)
-			}
+		storePath, err := oauthstore.ResolvePath(authCfg.TokenStorePath)
+		if err != nil {
+			return nil, nil, nil, fmt.Errorf("http_pool: resolve OAuth token store: %w", err)
 		}
-		var err error
 		oauthDB, err = oauthstore.Open(storePath)
 		if err != nil {
 			return nil, nil, nil, fmt.Errorf("http_pool: open OAuth token store: %w", err)
@@ -483,14 +494,16 @@ func (s *HTTPClientServer) connect(ctx context.Context) (*client.Client, error) 
 		return current, nil
 	}
 
-	if err := s.beginDrain(ctx); err != nil {
-		return nil, fmt.Errorf("http_pool: drain before reconnecting %s: %w", s.name, err)
-	}
+	// Registered before the drain: one that the caller abandons must not
+	// leave the server refusing every request as "closing or reconnecting".
 	defer func() {
 		if s.getState() != StateStopped {
 			s.endDrain()
 		}
 	}()
+	if err := s.beginDrain(ctx); err != nil {
+		return nil, fmt.Errorf("http_pool: drain before reconnecting %s: %w", s.name, err)
+	}
 	if err := s.closeClient(ctx); err != nil {
 		s.setState(StateError)
 		return nil, err
@@ -523,7 +536,7 @@ func (s *HTTPClientServer) connect(ctx context.Context) (*client.Client, error) 
 	if err != nil {
 		s.setState(StateError)
 		s.cleanupFailedClient(c, oauthDB, oauthTokens, inbound)
-		return nil, fmt.Errorf("http_pool: initialize: %w", err)
+		return nil, fmt.Errorf("http_pool: initialize: %w", s.withLoginHint(err))
 	}
 
 	s.mu.Lock()

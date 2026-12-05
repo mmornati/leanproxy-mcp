@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -364,4 +365,52 @@ func fileMode(t *testing.T, path string) os.FileMode {
 		t.Fatal(err)
 	}
 	return info.Mode().Perm()
+}
+
+func TestResolvePath(t *testing.T) {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		t.Skipf("no home directory: %v", err)
+	}
+	fallback, err := DefaultPath()
+	if err != nil {
+		t.Fatal(err)
+	}
+	absolute := filepath.Join(t.TempDir(), "oauth.db")
+	for configured, want := range map[string]string{
+		"":                   fallback,
+		absolute:             absolute,
+		"~/private/oauth.db": filepath.Join(home, "private", "oauth.db"),
+	} {
+		got, err := ResolvePath(configured)
+		if err != nil || got != want {
+			t.Errorf("ResolvePath(%q) = %q, %v; want %q", configured, got, err, want)
+		}
+	}
+	// A relative path would name a different database in the gateway and in
+	// `server login`, which rarely share a working directory.
+	for _, relative := range []string{"oauth.db", "./oauth.db", "~other/oauth.db"} {
+		if got, err := ResolvePath(relative); err == nil {
+			t.Errorf("ResolvePath(%q) = %q, want an error", relative, got)
+		}
+	}
+}
+
+func TestOpenCreatesPrivateDatabaseFile(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("file modes are not enforced on Windows")
+	}
+	path := filepath.Join(t.TempDir(), "oauth.db")
+	store, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if mode := info.Mode().Perm(); mode != 0600 {
+		t.Fatalf("database mode = %o, want 600", mode)
+	}
 }

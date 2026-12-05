@@ -251,7 +251,9 @@ func fetchAuthorizationMetadata(ctx context.Context, endpoint string) (*transpor
 		return nil, fmt.Errorf("fetch authorization-server metadata: %w", err)
 	}
 	defer resp.Body.Close()
-	if resp.StatusCode == http.StatusNotFound || resp.StatusCode == http.StatusNotImplemented {
+	// Servers answer an unknown well-known path with 404, but also with 400,
+	// 401, 403 or 405. None of them is metadata: try the next location.
+	if (resp.StatusCode >= 400 && resp.StatusCode < 500) || resp.StatusCode == http.StatusNotImplemented {
 		return nil, nil
 	}
 	if resp.StatusCode != http.StatusOK {
@@ -485,6 +487,16 @@ func isLoopbackHost(host string) bool {
 
 // IsLoopbackHost reports whether host is localhost or a loopback IP literal.
 func IsLoopbackHost(host string) bool { return isLoopbackHost(host) }
+
+// Origin returns the scheme and host of raw, or raw itself when it does not
+// parse as an absolute URL.
+func Origin(raw string) string {
+	u, err := url.Parse(raw)
+	if err != nil || u.Scheme == "" || u.Host == "" {
+		return raw
+	}
+	return (&url.URL{Scheme: u.Scheme, Host: u.Host}).String()
+}
 
 func sameIssuer(a, b string) bool {
 	return a == b

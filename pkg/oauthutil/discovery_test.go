@@ -431,3 +431,44 @@ func TestFixAuthorizationURLQueryPreservesExistingParameters(t *testing.T) {
 		t.Fatalf("fixed authorization query = %#v", query)
 	}
 }
+
+func TestOrigin(t *testing.T) {
+	for raw, want := range map[string]string{
+		"https://mcp.example.com/mcp?x=1": "https://mcp.example.com",
+		"http://127.0.0.1:8080/a/b":       "http://127.0.0.1:8080",
+		"https://mcp.example.com":         "https://mcp.example.com",
+		"not a url":                       "not a url",
+	} {
+		if got := Origin(raw); got != want {
+			t.Errorf("Origin(%q) = %q, want %q", raw, got, want)
+		}
+	}
+}
+
+func TestDiscoverAuthorizationMetadataSkipsLocationsRefusedByTheServer(t *testing.T) {
+	var server *httptest.Server
+	server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/.well-known/oauth-authorization-server":
+			// Some servers refuse an unknown well-known path instead of
+			// answering 404.
+			http.Error(w, "forbidden", http.StatusForbidden)
+		case "/.well-known/openid-configuration":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"issuer": server.URL, "authorization_endpoint": server.URL + "/authorize",
+				"token_endpoint": server.URL + "/token", "code_challenge_methods_supported": []string{"S256"},
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+
+	metadataURL, metadata, err := DiscoverAuthorizationMetadata(context.Background(), "", server.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if metadataURL != server.URL+"/.well-known/openid-configuration" || metadata.Issuer != server.URL {
+		t.Fatalf("metadata URL = %q, issuer = %q", metadataURL, metadata.Issuer)
+	}
+}

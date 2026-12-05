@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 
@@ -85,6 +86,27 @@ func DefaultPath() (string, error) {
 	return filepath.Join(dir, "leanproxy", "oauth.db"), nil
 }
 
+// ResolvePath returns the database path for a configured token_store_path:
+// the per-user default when it is empty, with a leading ~ expanded. A
+// relative path is refused: the gateway and `server login` rarely share a
+// working directory, and would each open a different database.
+func ResolvePath(configured string) (string, error) {
+	if configured == "" {
+		return DefaultPath()
+	}
+	if configured == "~" || strings.HasPrefix(configured, "~/") || strings.HasPrefix(configured, `~\`) {
+		home, err := os.UserHomeDir()
+		if err != nil {
+			return "", fmt.Errorf("resolve home directory for token_store_path: %w", err)
+		}
+		configured = filepath.Join(home, configured[1:])
+	}
+	if !filepath.IsAbs(configured) {
+		return "", fmt.Errorf("token_store_path %q must be an absolute path or start with ~/", configured)
+	}
+	return filepath.Clean(configured), nil
+}
+
 // Open creates or opens a private OAuth database at path.
 func Open(path string) (*Store, error) {
 	if path == "" {
@@ -101,6 +123,16 @@ func Open(path string) (*Store, error) {
 		return nil, fmt.Errorf("OAuth token store %q is not a regular file", abs)
 	} else if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return nil, fmt.Errorf("inspect OAuth token store: %w", err)
+	}
+
+	// SQLite would create the file with the process umask, leaving it readable
+	// by others until the chmod below. Create it private from the start.
+	file, err := os.OpenFile(abs, os.O_RDWR|os.O_CREATE, 0600) // #nosec G304 -- the configured token store path
+	if err != nil {
+		return nil, fmt.Errorf("create OAuth token store: %w", err)
+	}
+	if err := file.Close(); err != nil {
+		return nil, fmt.Errorf("create OAuth token store: %w", err)
 	}
 
 	db, err := sql.Open("sqlite", abs+"?_pragma=journal_mode(DELETE)&_pragma=busy_timeout(5000)&_pragma=synchronous(FULL)")
@@ -349,28 +381,9 @@ func (t *TokenStore) acquireLease(ctx context.Context, lease time.Duration) (boo
 		if err := ctx.Err(); err != nil {
 			return false, err
 		}
-		now := time.Now().UnixNano()
-		tx, err := t.store.db.BeginTx(ctx, nil)
+		owner, err := t.tryLease(ctx, lease)
 		if err != nil {
-			return false, fmt.Errorf("begin OAuth refresh lock: %w", err)
-		}
-		_, err = tx.ExecContext(ctx, `INSERT INTO oauth_refresh_lock(state_key, owner, expires_at)
-			VALUES (?, ?, ?) ON CONFLICT(state_key) DO UPDATE SET owner=excluded.owner,
-			expires_at=excluded.expires_at
-			WHERE oauth_refresh_lock.owner = excluded.owner OR oauth_refresh_lock.expires_at <= ?`,
-			t.key, t.id, now+int64(lease), now)
-		if err != nil {
-			tx.Rollback()
-			return false, fmt.Errorf("acquire OAuth refresh lock: %w", err)
-		}
-		var owner string
-		err = tx.QueryRowContext(ctx, `SELECT owner FROM oauth_refresh_lock WHERE state_key = ?`, t.key).Scan(&owner)
-		if err != nil {
-			tx.Rollback()
-			return false, fmt.Errorf("read OAuth refresh lock: %w", err)
-		}
-		if err := tx.Commit(); err != nil {
-			return false, fmt.Errorf("commit OAuth refresh lock: %w", err)
+			return false, err
 		}
 		if owner == t.id {
 			t.mu.Lock()
@@ -384,6 +397,35 @@ func (t *TokenStore) acquireLease(ctx context.Context, lease time.Duration) (boo
 		case <-time.After(100 * time.Millisecond):
 		}
 	}
+}
+
+// tryLease takes the lease when it is free, expired or already this owner's,
+// and returns whoever owns it afterwards.
+func (t *TokenStore) tryLease(ctx context.Context, lease time.Duration) (string, error) {
+	now := time.Now().UnixNano()
+	tx, err := t.store.db.BeginTx(ctx, nil)
+	if err != nil {
+		return "", fmt.Errorf("begin OAuth refresh lock: %w", err)
+	}
+	// A rollback after a successful commit is a no-op.
+	defer func() { _ = tx.Rollback() }()
+	_, err = tx.ExecContext(ctx, `INSERT INTO oauth_refresh_lock(state_key, owner, expires_at)
+		VALUES (?, ?, ?) ON CONFLICT(state_key) DO UPDATE SET owner=excluded.owner,
+		expires_at=excluded.expires_at
+		WHERE oauth_refresh_lock.owner = excluded.owner OR oauth_refresh_lock.expires_at <= ?`,
+		t.key, t.id, now+int64(lease), now)
+	if err != nil {
+		return "", fmt.Errorf("acquire OAuth refresh lock: %w", err)
+	}
+	var owner string
+	err = tx.QueryRowContext(ctx, `SELECT owner FROM oauth_refresh_lock WHERE state_key = ?`, t.key).Scan(&owner)
+	if err != nil {
+		return "", fmt.Errorf("read OAuth refresh lock: %w", err)
+	}
+	if err := tx.Commit(); err != nil {
+		return "", fmt.Errorf("commit OAuth refresh lock: %w", err)
+	}
+	return owner, nil
 }
 
 func (t *TokenStore) SaveToken(ctx context.Context, token *transport.Token) error {
@@ -408,11 +450,12 @@ func (t *TokenStore) SaveToken(ctx context.Context, token *transport.Token) erro
 	if err != nil {
 		return fmt.Errorf("begin OAuth token save: %w", err)
 	}
+	// A rollback after a successful commit is a no-op.
+	defer func() { _ = tx.Rollback() }()
 	// Acquire SQLite's write reservation before reading the lease. A deferred
 	// transaction that reads first cannot wait when upgrading to a writer if
 	// another process already holds the reservation, and fails SQLITE_BUSY.
 	if _, err := tx.ExecContext(ctx, `UPDATE oauth_refresh_lock SET expires_at = expires_at WHERE state_key = ?`, t.key); err != nil {
-		tx.Rollback()
 		return fmt.Errorf("reserve OAuth token write: %w", err)
 	}
 	var owner string
@@ -420,35 +463,31 @@ func (t *TokenStore) SaveToken(ctx context.Context, token *transport.Token) erro
 	err = tx.QueryRowContext(ctx, `SELECT owner, expires_at FROM oauth_refresh_lock WHERE state_key = ?`, t.key).
 		Scan(&owner, &expiresAt)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
-		tx.Rollback()
 		return fmt.Errorf("check OAuth refresh lock: %w", err)
 	}
 	t.mu.RLock()
-	leaseActive := t.leaseActive
+	leaseActive, holdLock := t.leaseActive, t.holdLock
 	t.mu.RUnlock()
 	if leaseActive && (errors.Is(err, sql.ErrNoRows) || owner != t.id || expiresAt <= time.Now().UnixNano()) {
-		tx.Rollback()
 		return errors.New("OAuth refresh lock expired or was superseded; refusing to overwrite the newer token")
 	}
 	if err == nil && (owner != t.id || expiresAt <= time.Now().UnixNano()) {
-		tx.Rollback()
 		return errors.New("OAuth refresh lock expired or was superseded; refusing to overwrite the newer token")
 	}
 	_, err = tx.ExecContext(ctx, `INSERT INTO oauth_state(state_key, token_json, token_client_id)
 		VALUES (?, ?, ?) ON CONFLICT(state_key) DO UPDATE SET token_json=excluded.token_json,
 		token_client_id=excluded.token_client_id`, t.key, string(raw), clientID)
-	if err == nil && !t.holdLock {
+	if err == nil && !holdLock {
 		_, err = tx.ExecContext(ctx, `UPDATE oauth_refresh_lock SET expires_at = ?
 			WHERE state_key = ? AND owner = ?`, time.Now().UnixNano()-1, t.key, t.id)
 	}
 	if err != nil {
-		tx.Rollback()
 		return fmt.Errorf("save OAuth token: %w", err)
 	}
 	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("commit OAuth token: %w", err)
 	}
-	if !t.holdLock {
+	if !holdLock {
 		t.mu.Lock()
 		t.leaseActive = false
 		t.mu.Unlock()
@@ -506,7 +545,9 @@ func (t *TokenStore) ExtendRefresh(ctx context.Context) error {
 // ReleaseLoginLock releases the exclusive login lease.
 func (t *TokenStore) ReleaseLoginLock(ctx context.Context) error {
 	err := t.ReleaseRefresh(ctx)
+	t.mu.Lock()
 	t.holdLock = false
+	t.mu.Unlock()
 	return err
 }
 

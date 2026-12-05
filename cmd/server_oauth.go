@@ -11,6 +11,8 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"os"
+	"os/signal"
 	"strconv"
 	"strings"
 	"sync"
@@ -64,18 +66,18 @@ func runServerLogin(cmd *cobra.Command, args []string) error {
 	if srv.HTTP.Auth == nil || !strings.EqualFold(strings.TrimSpace(srv.HTTP.Auth.Type), "oauth2") {
 		return errors.New("server is not configured with http.auth.type: oauth2")
 	}
-	return runOAuthLogin(cmd.Context(), cmd.OutOrStdout(), srv)
+	// An interrupted sign-in must still release its lock: left behind, the
+	// lock makes the next sign-in wait for the whole lease to expire.
+	ctx, stop := signal.NotifyContext(cmd.Context(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	return runOAuthLogin(ctx, cmd.OutOrStdout(), srv)
 }
 
 func runOAuthLogin(ctx context.Context, out io.Writer, srv *migrate.ServerConfig) (resultErr error) {
 	authCfg := srv.HTTP.Auth
-	storePath := authCfg.TokenStorePath
-	if storePath == "" {
-		var err error
-		storePath, err = oauthstore.DefaultPath()
-		if err != nil {
-			return fmt.Errorf("resolve OAuth token store: %w", err)
-		}
+	storePath, err := oauthstore.ResolvePath(authCfg.TokenStorePath)
+	if err != nil {
+		return fmt.Errorf("resolve OAuth token store: %w", err)
 	}
 	store, err := oauthstore.Open(storePath)
 	if err != nil {
@@ -134,7 +136,9 @@ func runOAuthLogin(ctx context.Context, out io.Writer, srv *migrate.ServerConfig
 		authorizationServer = credentials.Issuer
 	}
 	if authorizationServer == "" && credentials.AuthServerMetadataURL == "" {
-		authorizationServer = srv.HTTP.URL
+		// Without protected-resource metadata, the authorization server is
+		// the origin of the MCP endpoint, not the endpoint itself.
+		authorizationServer = oauthutil.Origin(srv.HTTP.URL)
 	}
 	metadataURL, metadata, err := oauthutil.DiscoverAuthorizationMetadata(ctx, credentials.AuthServerMetadataURL, authorizationServer)
 	if err != nil {
@@ -228,6 +232,8 @@ func runOAuthLogin(ctx context.Context, out io.Writer, srv *migrate.ServerConfig
 		return fmt.Errorf("fix OAuth authorization URL: %w", err)
 	}
 
+	loginCtx, cancel := context.WithTimeout(ctx, 5*time.Minute)
+	defer cancel()
 	callbackResult := make(chan error, 1)
 	var once sync.Once
 	mux := http.NewServeMux()
@@ -241,7 +247,10 @@ func runOAuthLogin(ctx context.Context, out io.Writer, srv *migrate.ServerConfig
 		var callbackErr error
 		once.Do(func() {
 			accepted = true
-			callbackErr = handler.ProcessAuthorizationCallback(r.Context(), r.URL.Query(), verifier)
+			// The code can be exchanged once. Bind the exchange to the
+			// sign-in, not to the browser request: a tab closed early would
+			// cancel it and spend the code for nothing.
+			callbackErr = handler.ProcessAuthorizationCallback(loginCtx, r.URL.Query(), verifier)
 			callbackResult <- callbackErr
 		})
 		if !accepted {
@@ -266,8 +275,6 @@ func runOAuthLogin(ctx context.Context, out io.Writer, srv *migrate.ServerConfig
 	if _, err := fmt.Fprintf(out, "Open this URL to authorize %s:\n%s\n\nWaiting up to 5 minutes for the loopback callback…\n", srv.Name, authorizationURL); err != nil {
 		return fmt.Errorf("write sign-in instructions: %w", err)
 	}
-	loginCtx, cancel := context.WithTimeout(ctx, 5*time.Minute)
-	defer cancel()
 	select {
 	case err := <-callbackResult:
 		if err != nil {
@@ -351,13 +358,4 @@ func listenOAuthCallback(configuredURI string) (net.Listener, string, error) {
 		return nil, "", err
 	}
 	return listener, u.String(), nil
-}
-
-func containsOAuth(values []string, value string) bool {
-	for _, candidate := range values {
-		if candidate == value {
-			return true
-		}
-	}
-	return false
 }
