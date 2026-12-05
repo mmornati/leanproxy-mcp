@@ -442,7 +442,8 @@ func (t *TokenStore) SaveToken(ctx context.Context, token *transport.Token) erro
 	if clientID == "" {
 		return errors.New("cannot save OAuth token without a client ID")
 	}
-	raw, err := json.Marshal(token)
+	// Persisting the token is this store's purpose; the file is private (0600).
+	raw, err := json.Marshal(token) // #nosec G117 -- stored in the private token database, never logged
 	if err != nil {
 		return fmt.Errorf("encode OAuth token: %w", err)
 	}
