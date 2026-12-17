@@ -10,13 +10,15 @@
 // pkg/migrate, so both can import it.
 //
 //	exposure:
-//	  mode: router             # clients no rule matches: router | passthrough | hybrid
+//	  mode: router             # clients no rule matches: router | passthrough | hybrid | auto
+//	  auto_max_tokens: 10000   # auto: passthrough up to this many tokens of tool definitions
 //	  builtin_clients: true    # apply the built-in client table (BuiltinClients)
 //	  clients:                 # first match wins, before the built-in table
 //	    - match: "my-agent*"   # glob on clientInfo.name, case-insensitive
 //	      mode: hybrid
 //	  always_load: []          # "server.tool" globs listed with _meta anthropic/alwaysLoad
 //	  max_name_length: 64      # cap of a namespaced tool name
+//	  catalog_chars: 1500      # router: budget of the tool-name catalog in the instructions (0: none)
 package exposure
 
 import (
@@ -42,16 +44,22 @@ const (
 	// ModeHybrid is passthrough plus search_tools (and read_result while
 	// the response governor is on).
 	ModeHybrid Mode = "hybrid"
+	// ModeAuto picks passthrough or router for each session from the
+	// size of the upstream tool list (auto_max_tokens). A small list is
+	// cheaper listed (one call, and the list is read from the client's
+	// prompt cache); a large one is cheaper behind search_tools. It is
+	// never the mode of a session: the handler resolves it at initialize.
+	ModeAuto Mode = "auto"
 )
 
 // ParseMode parses a mode name (case-insensitive, surrounding spaces
 // ignored).
 func ParseMode(s string) (Mode, error) {
 	switch m := Mode(strings.ToLower(strings.TrimSpace(s))); m {
-	case ModeRouter, ModePassthrough, ModeHybrid:
+	case ModeAuto, ModeRouter, ModePassthrough, ModeHybrid:
 		return m, nil
 	default:
-		return "", fmt.Errorf("invalid exposure mode %q (must be router, passthrough or hybrid)", s)
+		return "", fmt.Errorf("invalid exposure mode %q (must be auto, router, passthrough or hybrid)", s)
 	}
 }
 
@@ -108,6 +116,11 @@ type Config struct {
 	// Mode is the mode of the clients that no rule (clients, then the
 	// built-in table) matches. Empty means router.
 	Mode Mode `yaml:"mode,omitempty"`
+	// AutoMaxTokens is the size of the upstream tool list (estimated
+	// tokens of the tools/list a passthrough session would get) up to
+	// which auto picks passthrough; above it, router. 0 means
+	// DefaultAutoMaxTokens.
+	AutoMaxTokens int `yaml:"auto_max_tokens,omitempty"`
 	// BuiltinClients applies the BuiltinClients table after Clients.
 	// Absent means true.
 	BuiltinClients *bool `yaml:"builtin_clients,omitempty"`
@@ -123,7 +136,32 @@ type Config struct {
 	// MinMaxNameLength). Lower it when the client adds its own prefix and
 	// enforces 64 characters on the result.
 	MaxNameLength int `yaml:"max_name_length,omitempty"`
+	// CatalogChars is the budget, in characters, of the tool-name catalog
+	// a router session gets in the initialize instructions: the names of
+	// every upstream tool, by server, when they fit. It is the same text
+	// on every run, so a client reads it from its prompt cache, and it
+	// lets the model ask search_tools for a tool by its exact name (or
+	// call a tool it already knows) instead of exploring. Absent means
+	// DefaultCatalogChars; 0 turns the catalog off.
+	CatalogChars *int `yaml:"catalog_chars,omitempty"`
 }
+
+// DefaultAutoMaxTokens is the default of exposure.auto_max_tokens: about
+// 25 tools of a wordy server. Listing costs every tool's definition once
+// per cold prompt cache, then next to nothing; routing costs a search
+// (an extra turn and its result, new text every time) per tool used.
+const (
+	DefaultAutoMaxTokens = 10000
+	MaxAutoMaxTokens     = 10000000
+)
+
+// Bounds of exposure.catalog_chars. Claude Code cuts a server's
+// instructions at 2,048 characters, hence the default: the catalog plus
+// the fixed sentences stay under that.
+const (
+	DefaultCatalogChars = 1500
+	MaxCatalogChars     = 8000
+)
 
 // Validate checks the block. A nil receiver is valid (the defaults).
 func (c *Config) Validate() error {
@@ -158,6 +196,12 @@ func (c *Config) Validate() error {
 	if c.MaxNameLength != 0 && (c.MaxNameLength < MinMaxNameLength || c.MaxNameLength > DefaultMaxNameLength) {
 		return fmt.Errorf("exposure.max_name_length must be between %d and %d, got %d", MinMaxNameLength, DefaultMaxNameLength, c.MaxNameLength)
 	}
+	if c.AutoMaxTokens < 0 || c.AutoMaxTokens > MaxAutoMaxTokens {
+		return fmt.Errorf("exposure.auto_max_tokens must be between 0 and %d, got %d", MaxAutoMaxTokens, c.AutoMaxTokens)
+	}
+	if c.CatalogChars != nil && (*c.CatalogChars < 0 || *c.CatalogChars > MaxCatalogChars) {
+		return fmt.Errorf("exposure.catalog_chars must be between 0 and %d, got %d", MaxCatalogChars, *c.CatalogChars)
+	}
 	return nil
 }
 
@@ -169,6 +213,8 @@ type Resolver struct {
 	forced     Mode
 	alwaysLoad []string
 	maxLen     int
+	catalog    int
+	autoMax    int
 }
 
 // NewResolver builds the resolver of cfg (nil: the defaults). forced, when
@@ -178,7 +224,7 @@ func NewResolver(cfg *Config, forced Mode) (*Resolver, error) {
 	if err := cfg.Validate(); err != nil {
 		return nil, err
 	}
-	r := &Resolver{fallback: ModeRouter, maxLen: DefaultMaxNameLength}
+	r := &Resolver{fallback: ModeRouter, maxLen: DefaultMaxNameLength, catalog: DefaultCatalogChars, autoMax: DefaultAutoMaxTokens}
 	if forced != "" {
 		m, err := ParseMode(string(forced))
 		if err != nil {
@@ -202,6 +248,12 @@ func NewResolver(cfg *Config, forced Mode) (*Resolver, error) {
 		if cfg.MaxNameLength != 0 {
 			r.maxLen = cfg.MaxNameLength
 		}
+		if cfg.CatalogChars != nil {
+			r.catalog = *cfg.CatalogChars
+		}
+		if cfg.AutoMaxTokens != 0 {
+			r.autoMax = cfg.AutoMaxTokens
+		}
 	}
 	if builtin {
 		r.rules = append(r.rules, BuiltinClients...)
@@ -211,6 +263,8 @@ func NewResolver(cfg *Config, forced Mode) (*Resolver, error) {
 
 // ModeFor returns the mode of a client by the clientInfo.name it sent in
 // initialize ("" when it sent none), and what decided it (for the logs).
+// The mode can be ModeAuto: the caller then picks passthrough or router
+// from the size of the tool list (AutoMaxTokens).
 func (r *Resolver) ModeFor(clientName string) (Mode, string) {
 	if r == nil {
 		return ModeRouter, "default"
@@ -235,18 +289,28 @@ func (r *Resolver) MayListUpstreamTools() bool {
 	if r == nil {
 		return false
 	}
+	lists := func(m Mode) bool { return m == ModeAuto || m.ListsUpstreamTools() }
 	if r.forced != "" {
-		return r.forced.ListsUpstreamTools()
+		return lists(r.forced)
 	}
-	if r.fallback.ListsUpstreamTools() {
+	if lists(r.fallback) {
 		return true
 	}
 	for _, rule := range r.rules {
-		if rule.Mode.ListsUpstreamTools() {
+		if lists(rule.Mode) {
 			return true
 		}
 	}
 	return false
+}
+
+// AutoMaxTokens is the size of the tool list up to which auto picks
+// passthrough. A nil resolver has the default.
+func (r *Resolver) AutoMaxTokens() int {
+	if r == nil || r.autoMax == 0 {
+		return DefaultAutoMaxTokens
+	}
+	return r.autoMax
 }
 
 // AlwaysLoad reports whether server.tool matches exposure.always_load.
@@ -269,6 +333,15 @@ func (r *Resolver) MaxNameLength() int {
 		return DefaultMaxNameLength
 	}
 	return r.maxLen
+}
+
+// CatalogChars is the character budget of the router's tool-name catalog
+// (0: no catalog). A nil resolver has the default.
+func (r *Resolver) CatalogChars() int {
+	if r == nil {
+		return DefaultCatalogChars
+	}
+	return r.catalog
 }
 
 // Separator joins the server and the tool in a namespaced name.

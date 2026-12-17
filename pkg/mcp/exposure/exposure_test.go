@@ -232,3 +232,40 @@ func TestToolNameProperty(t *testing.T) {
 		}
 	}
 }
+
+func TestAutoMode(t *testing.T) {
+	if m, err := ParseMode(" Auto "); err != nil || m != ModeAuto {
+		t.Fatalf("ParseMode(auto) = %q, %v", m, err)
+	}
+	if ModeAuto.ListsUpstreamTools() {
+		t.Error("auto is not a session mode: it lists nothing by itself")
+	}
+	var nilResolver *Resolver
+	if nilResolver.AutoMaxTokens() != DefaultAutoMaxTokens {
+		t.Errorf("nil resolver AutoMaxTokens = %d", nilResolver.AutoMaxTokens())
+	}
+	r, err := NewResolver(&Config{Mode: ModeAuto, AutoMaxTokens: 2500}, "")
+	if err != nil || r.AutoMaxTokens() != 2500 {
+		t.Fatalf("AutoMaxTokens = %d, %v", r.AutoMaxTokens(), err)
+	}
+	if m, _ := r.ModeFor("some-agent"); m != ModeAuto {
+		t.Errorf("exposure.mode auto: unknown client = %q", m)
+	}
+	if m, _ := r.ModeFor("claude-code"); m != ModePassthrough {
+		t.Errorf("exposure.mode auto: the built-in table still applies, got %q", m)
+	}
+	for _, bad := range []int{-1, MaxAutoMaxTokens + 1} {
+		if _, err := NewResolver(&Config{AutoMaxTokens: bad}, ""); err == nil {
+			t.Errorf("auto_max_tokens %d accepted", bad)
+		}
+	}
+	// A router-only configuration never lists upstream tools; auto may.
+	r, _ = NewResolver(&Config{BuiltinClients: boolPtr(false)}, "")
+	if r.MayListUpstreamTools() {
+		t.Error("router only: nothing lists upstream tools")
+	}
+	r, _ = NewResolver(&Config{BuiltinClients: boolPtr(false), Clients: []ClientRule{{Match: "x", Mode: ModeAuto}}}, "")
+	if !r.MayListUpstreamTools() {
+		t.Error("an auto rule may list upstream tools")
+	}
+}

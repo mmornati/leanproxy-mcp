@@ -657,12 +657,12 @@ func addMCP10ContextOverSharing(r *SecurityReport, cfg *migrate.Config) {
 		}
 	}
 	st := StatusOK
-	if mode == string(exposure.ModePassthrough) {
+	if mode == string(exposure.ModePassthrough) || mode == string(exposure.ModeAuto) {
 		st = StatusInfo
 	}
 	r.add(id, name, SecurityCheck{ID: "exposure_mode", Title: "Tool exposure mode",
 		Status: st, Evidence: fmt.Sprintf("exposure.mode (fallback for unmatched clients): %s. Built-in client table (Claude Code, Claude Desktop, Cursor, VS Code -> passthrough): %v.", mode, builtin),
-		Fix: "router/hybrid keep every upstream tool behind search_tools/invoke_tool, so a client only ever sees the tools it asked for; passthrough lists every tool's full schema up front."})
+		Fix: "router keeps every upstream tool behind search_tools/invoke_tool, so a client only ever sees the tools it asked for; passthrough and hybrid list every tool's full schema up front, and auto does so while the list is at most exposure.auto_max_tokens. Set exposure.mode: router to never list them."})
 }
 
 func orDash(s string) string {

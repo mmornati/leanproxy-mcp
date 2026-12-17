@@ -234,7 +234,7 @@ func TestPolicy_DiscoveryMarksConfirm(t *testing.T) {
 	_, err := e.h.HandleRequest(context.Background(), &Request{JSONRPC: "2.0", Method: MethodInitialize, ID: 1,
 		Params: json.RawMessage(`{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"t","version":"1"}}`)})
 	require.NoError(t, err)
-	resp := e.do(context.Background(), toolsCall("list_tools", `{"server_name":"fs"}`))
+	resp := e.do(context.Background(), toolsCall("list_tools", `{"server_name":"fs","detail":"full"}`))
 	text := resultText(t, resp)
 	assert.Contains(t, text, "fs_remove [destructive] [confirm]: Delete a file.")
 	assert.Contains(t, text, "fs_read [read-only]: Read a file.")

@@ -4,11 +4,14 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/json"
+	"fmt"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 
 	"github.com/mmornati/leanproxy-mcp/pkg/mcp/exposure"
+	"github.com/mmornati/leanproxy-mcp/pkg/mcp/governor"
 	"github.com/mmornati/leanproxy-mcp/pkg/toolpin"
 )
 
@@ -80,13 +83,53 @@ func (h *Handler) ExposureMode(ctx context.Context) exposure.Mode {
 			return m
 		}
 	}
-	m, _ := h.exposure.Load().ModeFor("")
+	m, by := h.exposure.Load().ModeFor("")
+	if m == exposure.ModeAuto {
+		m, _ = h.resolveAutoMode(ctx, by)
+	}
 	return m
 }
 
-// exposureModeFor decides the mode of a client at initialize.
-func (h *Handler) exposureModeFor(info ClientInfo) (exposure.Mode, string) {
-	return h.exposure.Load().ModeFor(info.Name)
+// exposureModeFor decides the mode of a client at initialize. It never
+// waits for a server: initialize must answer at once.
+func (h *Handler) exposureModeFor(ctx context.Context, info ClientInfo) (exposure.Mode, string) {
+	mode, by := h.exposure.Load().ModeFor(info.Name)
+	if mode != exposure.ModeAuto {
+		return mode, by
+	}
+	return h.resolveAutoMode(ctx, by)
+}
+
+// resolveAutoMode turns exposure mode auto into the mode of one session:
+// passthrough when the tool list a passthrough session would get is at
+// most exposure.auto_max_tokens, router above. Router is also the answer
+// while the size is not known: no tool yet, or a server whose tools were
+// never fetched (router works whatever the list turns out to be). That
+// only happens on a first start: the tool lists are kept on disk and
+// loaded before the first refresh.
+//
+// It never waits for a server, so it never delays initialize.
+func (h *Handler) resolveAutoMode(ctx context.Context, by string) (exposure.Mode, string) {
+	var unknown []string
+	for _, name := range h.pool.ListServers() {
+		if !h.toolsKnown(name) {
+			unknown = append(unknown, name)
+		}
+	}
+	if len(unknown) > 0 {
+		sort.Strings(unknown)
+		return exposure.ModeRouter, fmt.Sprintf("%s (auto: tools of %s not known yet)", by, strings.Join(unknown, ", "))
+	}
+	tools := h.exposedToolsSnapshot(ctx)
+	if len(tools) == 0 {
+		return exposure.ModeRouter, by + " (auto: no upstream tool)"
+	}
+	listing, _ := json.Marshal(ToolsListResult{Tools: tools})
+	tokens, limit := governor.Tokens(len(listing)), h.exposure.Load().AutoMaxTokens()
+	if tokens <= limit {
+		return exposure.ModePassthrough, fmt.Sprintf("%s (auto: %d tools, about %d tokens, at most %d)", by, len(tools), tokens, limit)
+	}
+	return exposure.ModeRouter, fmt.Sprintf("%s (auto: %d tools, about %d tokens, over %d)", by, len(tools), tokens, limit)
 }
 
 // ExposureMiddleware rewrites a tools/call on a namespaced name
@@ -337,7 +380,7 @@ func gatewayTool(def ToolDefinition, s *ClientSession) Tool {
 
 // hybridSearchDescription is search_tools' description in hybrid mode,
 // where the matches are called directly by the name shown.
-const hybridSearchDescription = "Find the best tools for a task across all servers. Returns the top matches with their input schema; call them directly by the name shown."
+const hybridSearchDescription = "Find the best tools for a task across all servers. Returns the top matches with their parameters; call them directly by the name shown."
 
 // exposedToolName is the name a session calls server's tool by: the
 // namespaced name in passthrough and hybrid, "server_tool" in router.

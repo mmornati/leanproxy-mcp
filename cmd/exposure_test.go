@@ -42,7 +42,7 @@ func TestNewExposureResolver(t *testing.T) {
 
 func TestRunFlagsDeclareExposure(t *testing.T) {
 	f := runCmd.Flags().Lookup("exposure")
-	if f == nil || !strings.Contains(f.Usage, "router, passthrough or hybrid") {
+	if f == nil || !strings.Contains(f.Usage, "auto, router, passthrough or hybrid") {
 		t.Fatalf("server run --exposure: %+v", f)
 	}
 }
