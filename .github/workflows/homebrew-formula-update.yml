@@ -24,6 +24,8 @@ jobs:
         uses: actions/setup-go@v5
         with:
           go-version: '1.26'
+          # The runner's preinstalled 1.26.x can lag a security patch release.
+          check-latest: true
 
       - name: Get version
         id: version
