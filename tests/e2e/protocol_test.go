@@ -20,7 +20,7 @@ import (
 //
 //   - version negotiation per client, and no new fields for 2024-11-05;
 //   - tool annotations in list_tools text, full tool objects in
-//     structuredContent for >= 2025-06-18;
+//     structuredContent for >= 2025-06-18 with detail=full;
 //   - invoke_tool relays structuredContent and resource_link items (after
 //     redaction);
 //   - resources, templates and prompts of both upstreams merged and
@@ -302,9 +302,14 @@ func TestProtocolUpgrade_Stdio(t *testing.T) {
 			t.Fatalf("capabilities = %s", caps)
 		}
 
-		// list_tools: compact annotation markers, full objects in
-		// structuredContent (the upstream paginates one tool per page).
-		lt := c.call("tools/call", map[string]interface{}{"name": "list_tools", "arguments": map[string]string{"server_name": a}})
+		// The default (summary) listing is the compact text only: no
+		// structuredContent, whatever the revision.
+		if sum := c.call("tools/call", map[string]interface{}{"name": "list_tools", "arguments": map[string]string{"server_name": a}}); strings.Contains(sum.raw, "structuredContent") {
+			t.Fatalf("list_tools without detail carries structuredContent: %s", sum.raw)
+		}
+		// list_tools detail=full: compact annotation markers, full objects
+		// in structuredContent (the upstream paginates one tool per page).
+		lt := c.call("tools/call", map[string]interface{}{"name": "list_tools", "arguments": map[string]string{"server_name": a, "detail": "full"}})
 		text := toolText(t, lt)
 		for _, want := range []string{a + " tools (5)", a + "_delete_repo [destructive]: Delete a repository [repo: string]", a + "_get_repo [read-only]:"} {
 			if !strings.Contains(text, want) {
@@ -330,7 +335,7 @@ func TestProtocolUpgrade_Stdio(t *testing.T) {
 		}
 
 		// search_tools carries the same structured objects.
-		st := c.call("tools/call", map[string]interface{}{"name": "search_tools", "arguments": map[string]string{"query": "delete repository"}})
+		st := c.call("tools/call", map[string]interface{}{"name": "search_tools", "arguments": map[string]string{"query": "delete repository", "detail": "full"}})
 		if !strings.Contains(toolText(t, st), "_delete_repo [destructive]:") || !strings.Contains(st.raw, `"structuredContent":{"tools":[`) {
 			t.Fatalf("search_tools = %s", st.raw)
 		}

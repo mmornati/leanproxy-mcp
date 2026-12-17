@@ -65,7 +65,7 @@ func TestHarness_ProtocolConformance(t *testing.T) {
 			}
 
 			res, err := c.CallTool(ctx, mcpgo.CallToolRequest{Params: mcpgo.CallToolParams{
-				Name: "list_tools", Arguments: map[string]interface{}{"server_name": servers[0].name},
+				Name: "list_tools", Arguments: map[string]interface{}{"server_name": servers[0].name, "detail": "full"},
 			}})
 			if err != nil || res.IsError || len(res.Content) == 0 {
 				t.Fatalf("list_tools: %v %+v", err, res)

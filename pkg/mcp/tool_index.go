@@ -54,7 +54,7 @@ var LeanproxyTools = []ToolDefinition{
 				"query": {"type": "string"},
 				"k": {"type": "integer", "default": 5, "maximum": 20},
 				"server": {"type": "string", "description": "optional filter"},
-				"detail": {"enum": ["summary", "full"], "description": "full: add schemas"}
+				"detail": {"enum": ["summary", "full"]}
 			},
 			"required": ["query"]
 		}`),
