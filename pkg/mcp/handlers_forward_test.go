@@ -81,20 +81,20 @@ func TestInitialize_Instructions(t *testing.T) {
 	assert.NotContains(t, res.Instructions, "UPSTREAM-TEXT")
 
 	for _, mode := range []exposure.Mode{exposure.ModePassthrough, exposure.ModeHybrid} {
-		got := proxyInstructions(mode, []string{"b", "a"})
+		got := proxyInstructions(mode, []string{"b", "a"}, "")
 		assert.Contains(t, got, "aggregating 2 MCP servers: a, b.")
 		assert.Contains(t, got, "<server>__<tool>")
 		assert.NotContains(t, got, "invoke_tool")
 	}
-	assert.Contains(t, proxyInstructions(exposure.ModeRouter, []string{"only"}), "aggregating 1 MCP server: only.")
-	assert.Contains(t, proxyInstructions(exposure.ModeRouter, nil), "no upstream MCP server configured")
+	assert.Contains(t, proxyInstructions(exposure.ModeRouter, []string{"only"}, ""), "aggregating 1 MCP server: only.")
+	assert.Contains(t, proxyInstructions(exposure.ModeRouter, nil, ""), "no upstream MCP server configured")
 
 	many := make([]string, 200)
 	for i := range many {
 		many[i] = fmt.Sprintf("server-with-a-long-name-%03d", i)
 	}
 	for _, mode := range []exposure.Mode{exposure.ModeRouter, exposure.ModePassthrough, exposure.ModeHybrid} {
-		got := proxyInstructions(mode, many)
+		got := proxyInstructions(mode, many, "")
 		assert.Less(t, len(got), 600, got)
 		assert.Contains(t, got, "aggregating 200 MCP servers: server-with-a-long-name-000, ")
 		assert.Regexp(t, `server-with-a-long-name-\d{3} and 1\d\d more\. `, got)

@@ -314,7 +314,7 @@ func (h *Handler) handleInitialize(ctx context.Context, req *Request) (*Response
 			Name:    "leanproxy-mcp",
 			Version: version.Get().Version,
 		},
-		Instructions: proxyInstructions(mode, h.pool.ListServers()),
+		Instructions: proxyInstructions(mode, h.pool.ListServers(), h.routerCatalog(mode)),
 	}
 	// Resources and prompts are only advertised when an upstream serves
 	// them, or may (it has not finished its handshake: see
@@ -367,7 +367,11 @@ const maxInstructionsServerChars = 320
 // names only. The upstreams' own instructions are deliberately left out:
 // they are untrusted text, which would reach the model with the authority of
 // LeanProxy's instructions.
-func proxyInstructions(mode exposure.Mode, servers []string) string {
+//
+// catalog, when not empty, is the router's tool-name catalog
+// (routerCatalog): it replaces "find one with search_tools" by the names
+// themselves.
+func proxyInstructions(mode exposure.Mode, servers []string, catalog string) string {
 	servers = append([]string(nil), servers...)
 	sort.Strings(servers)
 
@@ -410,9 +414,93 @@ func proxyInstructions(mode exposure.Mode, servers []string) string {
 	case exposure.ModeHybrid:
 		b.WriteString(" Their tools are listed as <server>__<tool>; search_tools finds one by keyword.")
 	default:
-		b.WriteString(" Their tools are not listed: find one with search_tools, then call it with invoke_tool (server, tool, arguments).")
+		if catalog == "" {
+			b.WriteString(" Their tools are not listed: find one with search_tools, then call it with invoke_tool (server, tool, arguments).")
+			break
+		}
+		b.WriteString(" Their tools are called with invoke_tool (server, tool, arguments). Tool names by server: ")
+		b.WriteString(catalog)
+		b.WriteString(" To get a tool's parameters, call search_tools with its name as the query.")
 	}
 	return b.String()
+}
+
+// routerCatalog is the tool-name catalog of a router session's
+// instructions: "server: tool, tool; server: tool." for every server
+// whose tools are known, in server then name order, so the text is the
+// same on every run (a client then reads it from its prompt cache). It is
+// "" when the mode lists the tools itself, when no tool is known yet, when
+// the catalog is turned off, or when it does not fit in
+// exposure.catalog_chars: a partial catalog would hide tools.
+//
+// Tool pinning and the per-tool policy apply as for list_tools
+// (exposedTools). Only names made of [a-zA-Z0-9_.-] are listed: a name is
+// upstream text, and here it reaches the model inside LeanProxy's own
+// instructions. A server with any other name in its list is shown as
+// "(use list_tools)" instead.
+func (h *Handler) routerCatalog(mode exposure.Mode) string {
+	budget := h.exposure.Load().CatalogChars()
+	if mode != exposure.ModeRouter || budget <= 0 {
+		return ""
+	}
+	byServer := map[string][]string{}
+	unsafe := map[string]bool{}
+	var servers []string
+	for _, e := range h.exposedTools() {
+		if _, seen := byServer[e.server]; !seen {
+			if !catalogName(e.server) {
+				// A server name comes from the operator's config, but it
+				// is cheap to hold it to the same rule.
+				return ""
+			}
+			servers = append(servers, e.server)
+			byServer[e.server] = nil
+		}
+		if !catalogName(e.tool.Name) {
+			unsafe[e.server] = true
+			continue
+		}
+		byServer[e.server] = append(byServer[e.server], e.tool.Name)
+	}
+	if len(servers) == 0 {
+		return ""
+	}
+	sort.Strings(servers)
+	var b strings.Builder
+	for i, server := range servers {
+		if i > 0 {
+			b.WriteString("; ")
+		}
+		b.WriteString(server)
+		b.WriteString(": ")
+		if unsafe[server] {
+			b.WriteString("(use list_tools)")
+		} else {
+			names := byServer[server]
+			sort.Strings(names)
+			b.WriteString(strings.Join(names, ", "))
+		}
+		if b.Len() > budget {
+			return ""
+		}
+	}
+	b.WriteString(".")
+	return b.String()
+}
+
+// catalogName reports whether an upstream name may be written in the
+// instructions: 1 to 64 characters of [a-zA-Z0-9_.-].
+func catalogName(name string) bool {
+	if name == "" || len(name) > exposure.DefaultMaxNameLength {
+		return false
+	}
+	for i := 0; i < len(name); i++ {
+		c := name[i]
+		if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '_' || c == '-' || c == '.') {
+			return false
+		}
+	}
+	return true
 }
 
 func (h *Handler) handleToolsList(ctx context.Context, req *Request) (*Response, error) {

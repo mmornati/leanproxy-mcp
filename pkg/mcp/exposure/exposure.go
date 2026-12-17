@@ -17,6 +17,7 @@
 //	      mode: hybrid
 //	  always_load: []          # "server.tool" globs listed with _meta anthropic/alwaysLoad
 //	  max_name_length: 64      # cap of a namespaced tool name
+//	  catalog_chars: 1500      # router: budget of the tool-name catalog in the instructions (0: none)
 package exposure
 
 import (
@@ -123,7 +124,23 @@ type Config struct {
 	// MinMaxNameLength). Lower it when the client adds its own prefix and
 	// enforces 64 characters on the result.
 	MaxNameLength int `yaml:"max_name_length,omitempty"`
+	// CatalogChars is the budget, in characters, of the tool-name catalog
+	// a router session gets in the initialize instructions: the names of
+	// every upstream tool, by server, when they fit. It is the same text
+	// on every run, so a client reads it from its prompt cache, and it
+	// lets the model ask search_tools for a tool by its exact name (or
+	// call a tool it already knows) instead of exploring. Absent means
+	// DefaultCatalogChars; 0 turns the catalog off.
+	CatalogChars *int `yaml:"catalog_chars,omitempty"`
 }
+
+// Bounds of exposure.catalog_chars. Claude Code cuts a server's
+// instructions at 2,048 characters, hence the default: the catalog plus
+// the fixed sentences stay under that.
+const (
+	DefaultCatalogChars = 1500
+	MaxCatalogChars     = 8000
+)
 
 // Validate checks the block. A nil receiver is valid (the defaults).
 func (c *Config) Validate() error {
@@ -158,6 +175,9 @@ func (c *Config) Validate() error {
 	if c.MaxNameLength != 0 && (c.MaxNameLength < MinMaxNameLength || c.MaxNameLength > DefaultMaxNameLength) {
 		return fmt.Errorf("exposure.max_name_length must be between %d and %d, got %d", MinMaxNameLength, DefaultMaxNameLength, c.MaxNameLength)
 	}
+	if c.CatalogChars != nil && (*c.CatalogChars < 0 || *c.CatalogChars > MaxCatalogChars) {
+		return fmt.Errorf("exposure.catalog_chars must be between 0 and %d, got %d", MaxCatalogChars, *c.CatalogChars)
+	}
 	return nil
 }
 
@@ -169,6 +189,7 @@ type Resolver struct {
 	forced     Mode
 	alwaysLoad []string
 	maxLen     int
+	catalog    int
 }
 
 // NewResolver builds the resolver of cfg (nil: the defaults). forced, when
@@ -178,7 +199,7 @@ func NewResolver(cfg *Config, forced Mode) (*Resolver, error) {
 	if err := cfg.Validate(); err != nil {
 		return nil, err
 	}
-	r := &Resolver{fallback: ModeRouter, maxLen: DefaultMaxNameLength}
+	r := &Resolver{fallback: ModeRouter, maxLen: DefaultMaxNameLength, catalog: DefaultCatalogChars}
 	if forced != "" {
 		m, err := ParseMode(string(forced))
 		if err != nil {
@@ -201,6 +222,9 @@ func NewResolver(cfg *Config, forced Mode) (*Resolver, error) {
 		r.alwaysLoad = append(r.alwaysLoad, cfg.AlwaysLoad...)
 		if cfg.MaxNameLength != 0 {
 			r.maxLen = cfg.MaxNameLength
+		}
+		if cfg.CatalogChars != nil {
+			r.catalog = *cfg.CatalogChars
 		}
 	}
 	if builtin {
@@ -269,6 +293,15 @@ func (r *Resolver) MaxNameLength() int {
 		return DefaultMaxNameLength
 	}
 	return r.maxLen
+}
+
+// CatalogChars is the character budget of the router's tool-name catalog
+// (0: no catalog). A nil resolver has the default.
+func (r *Resolver) CatalogChars() int {
+	if r == nil {
+		return DefaultCatalogChars
+	}
+	return r.catalog
 }
 
 // Separator joins the server and the tool in a namespaced name.
