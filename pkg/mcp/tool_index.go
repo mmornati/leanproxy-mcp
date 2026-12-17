@@ -35,6 +35,11 @@ type FieldDescription struct {
 // LeanproxyTools are the gateway tools the proxy exposes in tools/list. The
 // recommended flow is search_tools -> invoke_tool; list_servers and
 // list_tools stay for browsing.
+//
+// search_tools and list_tools also accept detail="full" (schemas in the
+// result). It is deliberately not declared in their input schema: a model
+// that sees the option asks for it on most searches (16 of 19 in an
+// ifbench run), which brings back the cost the compact default removes.
 var LeanproxyTools = []ToolDefinition{
 	{
 		Name:        "search_tools",
@@ -53,8 +58,7 @@ var LeanproxyTools = []ToolDefinition{
 			"properties": {
 				"query": {"type": "string"},
 				"k": {"type": "integer", "default": 5, "maximum": 20},
-				"server": {"type": "string", "description": "optional filter"},
-				"detail": {"enum": ["summary", "full"]}
+				"server": {"type": "string", "description": "optional filter"}
 			},
 			"required": ["query"]
 		}`),

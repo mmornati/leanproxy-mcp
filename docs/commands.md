@@ -2486,7 +2486,7 @@ browsing.
 | `query` | string | Yes | What the model wants to do, in plain words |
 | `k` | integer | No | Number of hits (default 5, at most 20) |
 | `server` | string | No | Only search this server's tools |
-| `detail` | string | No | `summary` (default): one compact line per hit. `full`: also the JSON input schema of each hit |
+| `detail` | string | No | `summary` (default): one compact line per hit. `full`: also the JSON input schema of each hit. Not declared in the tool's input schema (a model that sees it asks for it on most searches); meant for programmatic clients |
 
 ### Response Format
 

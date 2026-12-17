@@ -1204,8 +1204,7 @@ func (h *Handler) withParameterHint(result json.RawMessage, serverName, toolName
 	if raw, present := members["content"]; present && json.Unmarshal(raw, &content) != nil {
 		return result
 	}
-	hint := "LeanProxy: parameters of " + formatToolLine(toolName, "", "[required] {optional}", required, optional, 0) +
-		". For the full JSON schema: search_tools with detail=\"full\"."
+	hint := "LeanProxy: parameters of " + formatToolLine(toolName, "", "[required] {optional}", required, optional, 0)
 	block, err := json.Marshal(map[string]string{"type": "text", "text": hint})
 	if err != nil {
 		return result

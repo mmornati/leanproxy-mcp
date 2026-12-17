@@ -10,6 +10,8 @@
   connected directly. The schemas are now sent on request: `detail: "full"` adds each tool's JSON
   input schema to the text and, from `2025-06-18`, the full tool objects as `structuredContent`.
   A client that read `structuredContent` from these two tools must now pass `detail: "full"`.
+  The argument is accepted but not declared in the tools' input schema: a model that sees it
+  asks for it on most searches.
 - The compact line shows a parameter's allowed values when it has a short enum
   (`state: OPEN|CLOSED`) and the item type of an array (`labels: array<string>`), in place of the
   bare JSON type.
