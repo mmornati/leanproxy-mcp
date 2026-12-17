@@ -1,5 +1,36 @@
 # Changelog
 
+## Changed in v1.4
+
+- **`search_tools` and `list_tools` answer with the compact line per tool only.** Since the
+  MCP `2025-06-18` support, both also returned the full tool objects as `structuredContent`,
+  about 3,000 characters per hit. A client puts the whole result in the model's context, where it
+  is new text on every run (written to the prompt cache, never read from it), so one search cost
+  more than listing every tool up front: the router measured 2.4 times the cost of the server
+  connected directly. The schemas are now sent on request: `detail: "full"` adds each tool's JSON
+  input schema to the text and, from `2025-06-18`, the full tool objects as `structuredContent`.
+  A client that read `structuredContent` from these two tools must now pass `detail: "full"`.
+- The compact line shows a parameter's allowed values when it has a short enum
+  (`state: OPEN|CLOSED`) and the item type of an array (`labels: array<string>`), in place of the
+  bare JSON type.
+
+## Added in v1.4
+
+- **The router names the upstream tools in its instructions.** A `router` session gets the name
+  of every upstream tool, by server, in the `initialize` instructions when they fit in
+  `exposure.catalog_chars` (1,500 characters by default, `0` turns it off). The text is the same
+  on every run, so it is read from the client's prompt cache, and the model can ask
+  `search_tools` for a tool by its exact name instead of exploring. Hidden tools (pinning,
+  policy) are not named, and only names made of `[a-zA-Z0-9_-]` are written. See
+  [`docs/configuration.md`](docs/configuration.md#tool-name-catalog).
+- **`exposure.mode: auto`.** The session gets `passthrough` when the upstream tool list is at
+  most `exposure.auto_max_tokens` (10,000 estimated tokens by default) and `router` above: a
+  small list is cheaper listed, a large one cheaper behind `search_tools`. `auto` is also
+  accepted in a client rule and by `--exposure`. `router` stays the default. See
+  [`docs/configuration.md`](docs/configuration.md#auto-passthrough-or-router-by-size).
+- An `invoke_tool` result the upstream marked as an error (`isError`) ends with the tool's
+  parameters, so the model can correct its arguments without another search.
+
 ## Added in v1.3
 
 - **OAuth sign-in for remote MCP servers.** An HTTP upstream configured with

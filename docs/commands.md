@@ -2328,7 +2328,7 @@ speaks MCP revisions `2024-11-05`, `2025-03-26`, `2025-06-18` and
 |-------|---------------|
 | `annotations.readOnlyHint` on the gateway tools in `tools/list` | `2025-03-26` |
 | `serverInfo.title` in the `initialize` result | `2025-06-18` |
-| `structuredContent` in `list_tools` and `search_tools` results | `2025-06-18` |
+| `structuredContent` in `list_tools` and `search_tools` results, with `detail: "full"` | `2025-06-18` |
 
 - Towards the upstream servers, the pool's handshake asks for the latest
   revision and accepts whatever the server answers; the answer and the
@@ -2347,9 +2347,11 @@ older client, whose JSON parser ignores fields it does not know.
 - `list_tools` and `search_tools` show the hints compactly in their text:
   `github_get_repo [read-only]: ...`, `github_delete_repo [destructive]: ...`
   (only an explicit `destructiveHint: true` is flagged).
-- For a client on `2025-06-18` or newer, both also return the full upstream
-  tool objects as `structuredContent`:
-  `{"tools": [{"server": "github", "tool": {...}}, ...]}`.
+- With `detail: "full"`, both add each tool's JSON input schema to the text
+  and, for a client on `2025-06-18` or newer, return the full upstream tool
+  objects as `structuredContent`:
+  `{"tools": [{"server": "github", "tool": {...}}, ...]}`. The default
+  (`summary`) is the compact text only.
 - `invoke_tool` (and a direct `tools/call`) returns the upstream's
   `CallToolResult` unchanged apart from redaction: `structuredContent`,
   `isError`, `_meta` and every content item type (`text`, `image`, `audio`,
@@ -2484,11 +2486,15 @@ browsing.
 | `query` | string | Yes | What the model wants to do, in plain words |
 | `k` | integer | No | Number of hits (default 5, at most 20) |
 | `server` | string | No | Only search this server's tools |
+| `detail` | string | No | `summary` (default): one compact line per hit. `full`: also the JSON input schema of each hit |
 
 ### Response Format
 
 One text block, one line per hit, best first, in the `list_tools` format
-(descriptions truncated to 200 characters). For the request above, against
+(descriptions truncated to 200 characters). A parameter is shown with its
+allowed values when it has a short enum (`state: OPEN|CLOSED`) and with its
+item type when it is an array (`labels: array<string>`), so the line is
+usually enough to call the tool. For the request above, against
 the harness catalog:
 
 ```
@@ -2498,9 +2504,17 @@ github_create_branch: Create a new branch in a GitHub repository from an existin
 
 Tools that declare behavior hints are tagged after their name:
 `[read-only]` (`readOnlyHint: true`) or `[destructive]`
-(`destructiveHint: true`). For a client on MCP `2025-06-18` or newer the
-result also carries the full tool objects as `structuredContent` (see
-[MCP protocol support](#mcp-protocol-support)).
+(`destructiveHint: true`).
+
+The default result carries no schema. A client puts the whole result in the
+model's context, where it is new text on every run: it is written to the
+prompt cache at full price, never read from it. Ask for `detail: "full"` only
+when the line is not enough: each hit then has a `schema:` line with its JSON
+input schema, and a client on MCP `2025-06-18` or newer also gets the full
+tool objects as `structuredContent` (see
+[MCP protocol support](#mcp-protocol-support)). When a call fails
+(`isError`), `invoke_tool` adds the tool's parameters to the result, so the
+model can correct its arguments without another search.
 
 Call a hit with `invoke_tool` (`server: "github"`, `tool: "create_issue"`).
 When nothing matches, the answer says so and suggests `list_servers` /
@@ -2564,11 +2578,13 @@ Each tool is displayed with:
   - `[required: type]` - Required parameters in brackets
   - `{optional: type}` - Optional parameters in braces
 
-For a client on MCP `2025-06-18` or newer, the result also has a
-`structuredContent` object with the full upstream tool objects (`title`,
+With `detail: "full"`, each tool also has a `schema:` line with its JSON
+input schema and, for a client on MCP `2025-06-18` or newer, the result has
+a `structuredContent` object with the full upstream tool objects (`title`,
 `outputSchema`, `annotations`, `icons`, `_meta`, ...):
-`{"tools": [{"server": "github", "tool": {...}}]}`. Upstream tool lists are
-fetched page by page (`nextCursor`, up to 20 pages).
+`{"tools": [{"server": "github", "tool": {...}}]}`. The default (`summary`)
+is the text only. Upstream tool lists are fetched page by page
+(`nextCursor`, up to 20 pages).
 
 Example:
 ```

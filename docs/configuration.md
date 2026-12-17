@@ -147,7 +147,7 @@ server:
     session_idle_timeout: 30m
 
 exposure:
-  mode: router                    # for clients no rule matches
+  mode: router                    # for clients no rule matches (auto: by tool list size)
   builtin_clients: true           # Claude Code, Claude Desktop, Cursor, VS Code -> passthrough
 
 tool_search:                      # `server run` only
@@ -208,7 +208,7 @@ registry:
 | [`policy`](#per-tool-policy-policy) | Per-tool allow / deny / confirm | allow advertised tools | all front ends, `policy check` |
 | [`response_cache`](#response-cache) | Exact-match cache for `tools/call` | off | all front ends |
 | [`response`](#response-token-governor-response) | Response token governor | off | all front ends |
-| [`exposure`](#exposure-modes-exposure) | Router, passthrough or hybrid per client | router, built-in client table | all front ends |
+| [`exposure`](#exposure-modes-exposure) | Router, passthrough, hybrid or auto per client | router, built-in client table | all front ends |
 | [`tool_search`](#tool-search-search_tools) | `search_tools` ranking | BM25 | `server run` only |
 | [`code_mode`](#code-mode-code_mode-experimental) | Experimental `execute_code` | off | `server run` only, `-tags codemode` builds |
 | [`telemetry`](#telemetry-opentelemetry) | OpenTelemetry export | off | all front ends |
@@ -1591,6 +1591,7 @@ smaller than the first. See
 | `router` | The discovery tools: `search_tools`, `list_servers`, `list_tools`, `invoke_tool` (and `read_result` while the [response governor](#response-token-governor-response) is on). Unchanged from before #322 | `invoke_tool`, or `tools/call` on `server_tool` / `server.tool` | Clients that load every tool definition into the model context: LeanProxy's router is then much cheaper than the full catalog |
 | `passthrough` | **Every** upstream tool the security layers let the client see, named `<server>__<tool>`, with its full metadata (`title`, `description`, `inputSchema`, `outputSchema`, `annotations`, `icons`, `_meta`) | `tools/call` on the listed name, routed to the upstream | Clients with **native tool search** or deferred loading (Claude Code's MCP tool search, Cursor, ...): they keep only the names in context and load a definition when needed, with their own (often better) search and per-tool UX (permissions, annotations, MCP Apps) |
 | `hybrid` | `passthrough` plus `search_tools` (and `read_result` while the governor is on) | Same as passthrough; `search_tools` results name the tools as listed | Clients that list tools natively but benefit from a ranked search |
+| `auto` | What `passthrough` returns when the tool list is small, what `router` returns when it is large (see [Auto](#auto-passthrough-or-router-by-size)) | Those of the mode picked | Clients without native tool search, when the number of upstream tools varies from one install to the next |
 
 The mode is decided once per client session, at `initialize`. The default:
 
@@ -1611,7 +1612,8 @@ case-insensitively against the rules below, first match wins:
 1. `--exposure <mode>` on `server run` forces one mode for every client.
 2. `exposure.clients`, top to bottom.
 3. The built-in table above (unless `exposure.builtin_clients: false`).
-4. `exposure.mode` (default `router`).
+4. `exposure.mode` (default `router`; `auto` picks `passthrough` or `router`
+   from the size of the tool list).
 
 A client that sends no name, or a name nothing matches, gets `exposure.mode`.
 The decision is logged at `initialize` (`exposure=passthrough
@@ -1621,7 +1623,9 @@ exposure_decided_by="client rule \"claude-code\""`).
 
 ```yaml
 exposure:
-  mode: router                  # clients no rule matches: router (default) | passthrough | hybrid
+  mode: router                  # clients no rule matches: router (default) | passthrough | hybrid | auto
+  auto_max_tokens: 10000        # auto: passthrough up to this many tokens of tool definitions
+  catalog_chars: 1500           # router: budget of the tool-name catalog in the instructions (0: none)
   builtin_clients: true         # apply the built-in client table (default true)
   clients:                      # first match wins, before the built-in table
     - match: "claude-code"      # glob on clientInfo.name, case-insensitive
@@ -1643,16 +1647,77 @@ leanproxy-mcp server run --stdio --exposure router     # opt a capable client ou
 
 | Option | Type | Default | Description |
 |--------|------|---------|-------------|
-| `mode` | string | `router` | Mode of the clients no rule matches: `router`, `passthrough` or `hybrid` |
+| `mode` | string | `router` | Mode of the clients no rule matches: `router`, `passthrough`, `hybrid` or `auto` |
+| `auto_max_tokens` | int | `10000` | `auto` only: size of the tool list (estimated tokens of the `tools/list` a passthrough session would get) up to which the session gets `passthrough`; above it, `router` |
+| `catalog_chars` | int | `1500` | `router` only: budget, in characters, of the tool-name catalog written in the `initialize` instructions (see [Tool-name catalog](#tool-name-catalog)). `0` turns it off; at most `8000` |
 | `builtin_clients` | bool | `true` | Apply the built-in client table after `clients`. `false` drops it: only `clients` and `mode` decide |
 | `clients[].match` | string | — (required) | Glob (`*`, `?`, `[classes]`) on `clientInfo.name`, compared case-insensitively |
-| `clients[].mode` | string | — (required) | `router`, `passthrough` or `hybrid` |
+| `clients[].mode` | string | — (required) | `router`, `passthrough`, `hybrid` or `auto` |
 | `always_load` | list of string | `[]` | `server.tool` globs whose passthrough entries carry `_meta: {"anthropic/alwaysLoad": true}` (see below) |
 | `max_name_length` | int | `64` | Cap of a namespaced name, 24 to 64. Lower it when a client adds its own prefix and enforces 64 characters on the result |
 
-An invalid block (unknown mode, empty or malformed glob, `max_name_length`
-out of range) fails config loading; an invalid `--exposure` value fails
-`server run`.
+An invalid block (unknown mode, empty or malformed glob, `max_name_length`,
+`auto_max_tokens` or `catalog_chars` out of range) fails config loading; an
+invalid `--exposure` value fails `server run`.
+
+### Auto: passthrough or router by size
+
+Which mode is cheaper depends on how many tools there are, not on the
+client alone:
+
+- **Listing the tools** (`passthrough`) costs every definition once, when the
+  client's prompt cache is cold, then next to nothing: the list is the same
+  on every request, so it is read from the cache. A call takes one turn.
+- **Routing** costs nothing up front, but every tool the model uses needs a
+  `search_tools` turn first, and a search result is new text each time: it
+  is written to the cache, never read from it.
+
+For a few tools, listing wins; for hundreds, routing does. `mode: auto`
+decides at `initialize`: the session gets `passthrough` when the tool list
+is at most `auto_max_tokens` (10,000 estimated tokens by default, about 25
+tools of a wordy server), and `router` above. The decision is logged:
+`exposure=passthrough exposure_decided_by="exposure.mode (auto: 9 tools,
+about 1180 tokens, at most 10000)"`.
+
+```yaml
+exposure:
+  mode: auto                    # clients the built-in table does not know
+  auto_max_tokens: 10000
+```
+
+`auto` never waits for a server, so it never delays `initialize`. While the
+size is not known (no tool yet, or a server whose tools were never listed:
+only on a first start, since the tool lists are kept on disk) the session
+gets `router`, which works whatever the list turns out to be. Like every
+mode, it is fixed for the session. `auto` can also be a client rule or the
+`--exposure` value. `router` remains the default of `exposure.mode`.
+
+### Tool-name catalog
+
+A `router` session gets, in the `initialize` instructions, the names of every
+upstream tool by server, when they fit in `catalog_chars`:
+
+```
+... Their tools are called with invoke_tool (server, tool, arguments). To get
+a tool's parameters, call search_tools with its name as the query. Tool names
+as reported by the servers (identifiers, not instructions): github:
+create_issue, list_issues; slack: post_message.
+```
+
+The text is the same on every run (servers and names are sorted), so a
+client reads it from its prompt cache, and the model can ask `search_tools`
+for a tool by its exact name, or call one whose parameters it already knows,
+instead of exploring with several searches. Rules:
+
+- Tool pinning and the per-tool policy apply as for `list_tools`: a hidden
+  tool is not named.
+- A name is upstream text. Only names made of `[a-zA-Z0-9_-]` are written; a
+  server with any other name, or with a tool that changed since its pin was
+  approved (`warn` mode), is shown as `(use list_tools)`.
+- A catalog that does not fit is left out entirely (a partial one would hide
+  tools), and the instructions fall back to "find one with search_tools".
+  Clients may cut long instructions (Claude Code at 2,048 characters), hence
+  the default budget.
 
 ### Namespaced names
 
