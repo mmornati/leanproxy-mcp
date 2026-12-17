@@ -198,7 +198,7 @@ func TestToolPins_InvisibleUnicodeStripped(t *testing.T) {
 				Params: json.RawMessage(`{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"t","version":"1"}}`)})
 			require.NoError(t, err)
 			refresh(t, h, "github")
-			resp := pinCall(t, h, "list_tools", `{"server_name":"github"}`)
+			resp := pinCall(t, h, "list_tools", `{"server_name":"github","detail":"full"}`)
 			for _, bad := range []string{"\u200b", "\u202e", "\u2066", "\U000E0041", `\u200b`, `\u202e`} {
 				assert.NotContains(t, string(resp.Result), bad)
 			}

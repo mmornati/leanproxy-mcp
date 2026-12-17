@@ -56,12 +56,14 @@ type searchToolsArgs struct {
 	Query  string   `json:"query"`
 	K      *float64 `json:"k"`
 	Server string   `json:"server"`
+	Detail string   `json:"detail"`
 }
 
 // handleSearchTools implements the search_tools gateway tool: a ranked
 // (BM25, optionally hybrid) search over the cached tools of every server.
 // The answer is one text block, one line per hit in the list_tools format
-// (server_tool: description [required] {optional}), best first.
+// (server_tool: description [required] {optional}), best first. Schemas
+// are only sent with detail=full (see parseListingDetail).
 func (h *Handler) handleSearchTools(ctx context.Context, req *Request, params ToolsCallParams) (*Response, error) {
 	var args searchToolsArgs
 	if len(params.Arguments) > 0 {
@@ -73,6 +75,10 @@ func (h *Handler) handleSearchTools(ctx context.Context, req *Request, params To
 	args.Server = strings.TrimSpace(args.Server)
 	if args.Query == "" {
 		return &Response{JSONRPC: JSONRPCVersion, Error: NewError(ErrCodeInvalidParams, "query is required: describe the task, e.g. \"open a pull request\"."), ID: req.ID}, nil
+	}
+	full, err := parseListingDetail(args.Detail)
+	if err != nil {
+		return &Response{JSONRPC: JSONRPCVersion, Error: NewError(ErrCodeInvalidParams, err.Error()), ID: req.ID}, nil
 	}
 	k := toolsearch.DefaultK
 	if args.K != nil {
@@ -120,7 +126,7 @@ func (h *Handler) handleSearchTools(ctx context.Context, req *Request, params To
 		lines = append(lines, w)
 	}
 	var structured []StructuredTool
-	if h.sessionFor(ctx).AtLeast(ProtocolVersion20250618) {
+	if full && h.sessionFor(ctx).AtLeast(ProtocolVersion20250618) {
 		structured = make([]StructuredTool, 0, len(hits))
 	}
 	for _, hit := range hits {
@@ -131,7 +137,11 @@ func (h *Handler) handleSearchTools(ctx context.Context, req *Request, params To
 			tool = Tool{Name: hit.Tool.Name, Description: hit.Tool.Description, InputSchema: hit.Tool.InputSchema}
 		}
 		confirm := h.policyConfirm(hit.Tool.Server, tool)
-		lines = append(lines, formatToolMarkedAs(tool, h.exposedToolName(ctx, hit.Tool.Server, hit.Tool.Name), searchDescChars, confirm))
+		line := formatToolMarkedAs(tool, h.exposedToolName(ctx, hit.Tool.Server, hit.Tool.Name), searchDescChars, confirm)
+		if full {
+			line += schemaLine(tool)
+		}
+		lines = append(lines, line)
 		if structured != nil {
 			structured = append(structured, StructuredTool{Server: hit.Tool.Server, Tool: tool, Policy: policyMark(confirm)})
 		}

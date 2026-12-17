@@ -369,13 +369,18 @@ func TestListAndSearchTools_AnnotationsAndStructuredContent(t *testing.T) {
 	initialize(t, h, modern, "2025-06-18")
 	initialize(t, h, legacy, "2024-11-05")
 
-	listTools := func(s *ClientSession) CallToolResult {
-		resp := call(t, h, s, MethodToolsCall, map[string]interface{}{"name": "list_tools", "arguments": map[string]string{"server_name": "gh"}})
+	listToolsDetail := func(s *ClientSession, detail string) CallToolResult {
+		args := map[string]string{"server_name": "gh"}
+		if detail != "" {
+			args["detail"] = detail
+		}
+		resp := call(t, h, s, MethodToolsCall, map[string]interface{}{"name": "list_tools", "arguments": args})
 		require.Nil(t, resp.Error)
 		var res CallToolResult
 		require.NoError(t, json.Unmarshal(resp.Result, &res))
 		return res
 	}
+	listTools := func(s *ClientSession) CallToolResult { return listToolsDetail(s, "") }
 	text := func(res CallToolResult) string {
 		var block ContentBlock
 		require.NoError(t, json.Unmarshal(res.Content[0], &block))
@@ -390,6 +395,16 @@ func TestListAndSearchTools_AnnotationsAndStructuredContent(t *testing.T) {
 
 	modernRes := listTools(modern)
 	assert.Equal(t, text(legacyRes), text(modernRes), "the text form is the same for every revision")
+	assert.Empty(t, modernRes.StructuredContent, "the default (summary) never carries the full tool objects")
+	assert.NotContains(t, text(modernRes), "schema:")
+
+	// detail=full: the schema in the text for every revision, the full
+	// tool objects as structuredContent from 2025-06-18.
+	legacyFull := listToolsDetail(legacy, "full")
+	assert.Contains(t, text(legacyFull), `schema: {"type":"object","properties":{"repo":{"type":"string"}},"required":["repo"]}`)
+	assert.Empty(t, legacyFull.StructuredContent, "no structuredContent before 2025-06-18")
+	modernRes = listToolsDetail(modern, "full")
+	assert.Equal(t, text(legacyFull), text(modernRes))
 	require.NotEmpty(t, modernRes.StructuredContent)
 	var structured struct {
 		Tools []struct {
@@ -402,20 +417,32 @@ func TestListAndSearchTools_AnnotationsAndStructuredContent(t *testing.T) {
 	assert.Equal(t, "gh", structured.Tools[0].Server)
 	assert.JSONEq(t, string(deleteRepo), string(structured.Tools[0].Tool), "the full upstream tool object is relayed")
 
-	search := func(s *ClientSession) CallToolResult {
-		resp := call(t, h, s, MethodToolsCall, map[string]interface{}{"name": "search_tools", "arguments": map[string]string{"query": "delete repository"}})
+	search := func(s *ClientSession, detail string) CallToolResult {
+		args := map[string]string{"query": "delete repository"}
+		if detail != "" {
+			args["detail"] = detail
+		}
+		resp := call(t, h, s, MethodToolsCall, map[string]interface{}{"name": "search_tools", "arguments": args})
 		require.Nil(t, resp.Error)
 		var res CallToolResult
 		require.NoError(t, json.Unmarshal(resp.Result, &res))
 		return res
 	}
-	legacySearch := search(legacy)
+	legacySearch := search(legacy, "")
 	assert.Contains(t, text(legacySearch), "gh_delete_repo [destructive]:")
 	assert.Empty(t, legacySearch.StructuredContent)
-	modernSearch := search(modern)
+	summarySearch := search(modern, "")
+	assert.Equal(t, text(legacySearch), text(summarySearch))
+	assert.Empty(t, summarySearch.StructuredContent, "the default (summary) never carries the full tool objects")
+	assert.Contains(t, text(search(legacy, "full")), `schema: {"type":"object","properties":{"repo":{"type":"string"}},"required":["repo"]}`)
+	modernSearch := search(modern, "full")
 	require.NoError(t, json.Unmarshal(modernSearch.StructuredContent, &structured))
 	require.NotEmpty(t, structured.Tools)
 	assert.JSONEq(t, string(deleteRepo), string(structured.Tools[0].Tool))
+
+	bad := call(t, h, modern, MethodToolsCall, map[string]interface{}{"name": "search_tools", "arguments": map[string]string{"query": "x", "detail": "everything"}})
+	require.NotNil(t, bad.Error)
+	assert.Contains(t, bad.Error.Message, "detail must be")
 }
 
 func TestTool_Hints(t *testing.T) {

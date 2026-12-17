@@ -337,7 +337,7 @@ func gatewayTool(def ToolDefinition, s *ClientSession) Tool {
 
 // hybridSearchDescription is search_tools' description in hybrid mode,
 // where the matches are called directly by the name shown.
-const hybridSearchDescription = "Find the best tools for a task across all servers. Returns the top matches with their input schema; call them directly by the name shown."
+const hybridSearchDescription = "Find the best tools for a task across all servers. Returns the top matches with their parameters; call them directly by the name shown."
 
 // exposedToolName is the name a session calls server's tool by: the
 // namespaced name in passthrough and hybrid, "server_tool" in router.

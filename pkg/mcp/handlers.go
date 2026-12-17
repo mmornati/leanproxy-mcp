@@ -1,6 +1,7 @@
 package mcp
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -599,10 +600,12 @@ func (h *Handler) handleLeanproxyTool(ctx context.Context, req *Request, params 
 func (h *Handler) handleListTools(ctx context.Context, req *Request, params ToolsCallParams) (*Response, error) {
 	var serverName string
 	var maxDescChars int
+	var detail string
 	if params.Arguments != nil {
 		var args map[string]interface{}
 		if err := json.Unmarshal(params.Arguments, &args); err == nil {
 			args = ApplyDefaults("list_tools", args)
+			detail, _ = args["detail"].(string)
 			if s, ok := args["server_name"].(string); ok {
 				serverName = s
 			}
@@ -624,6 +627,15 @@ func (h *Handler) handleListTools(ctx context.Context, req *Request, params Tool
 		return &Response{
 			JSONRPC: JSONRPCVersion,
 			Error:   NewError(ErrCodeInvalidParams, fmt.Sprintf("max_description_chars %s", msg)),
+			ID:      req.ID,
+		}, nil
+	}
+
+	full, err := parseListingDetail(detail)
+	if err != nil {
+		return &Response{
+			JSONRPC: JSONRPCVersion,
+			Error:   NewError(ErrCodeInvalidParams, err.Error()),
 			ID:      req.ID,
 		}, nil
 	}
@@ -718,6 +730,9 @@ func (h *Handler) handleListTools(ctx context.Context, req *Request, params Tool
 	formattedTools := make([]string, 0, len(tools))
 	for _, tool := range tools {
 		formatted := formatToolMarkedAs(tool, h.exposedToolName(ctx, serverName, tool.Name), maxDescChars, confirm[tool.Name])
+		if full {
+			formatted += schemaLine(tool)
+		}
 		formattedTools = append(formattedTools, formatted)
 	}
 
@@ -728,7 +743,7 @@ func (h *Handler) handleListTools(ctx context.Context, req *Request, params Tool
 		text = pinNotice + "\n" + text
 	}
 	var structured []StructuredTool
-	if h.sessionFor(ctx).AtLeast(ProtocolVersion20250618) {
+	if full && h.sessionFor(ctx).AtLeast(ProtocolVersion20250618) {
 		structured = make([]StructuredTool, 0, len(tools))
 		for _, tool := range tools {
 			structured = append(structured, StructuredTool{Server: serverName, Tool: tool, Policy: policyMark(confirm[tool.Name])})
@@ -737,10 +752,50 @@ func (h *Handler) handleListTools(ctx context.Context, req *Request, params Tool
 	return toolListingResult(ctx, req.ID, text, structured), nil
 }
 
+// Values of the `detail` argument of list_tools and search_tools.
+const (
+	listingDetailSummary = "summary"
+	listingDetailFull    = "full"
+)
+
+// parseListingDetail reads the `detail` argument of list_tools and
+// search_tools: "summary" (the default) is the compact line per tool
+// only; "full" adds each tool's JSON input schema to the text and, for
+// clients that negotiated 2025-06-18 or newer, the full tool objects as
+// structuredContent.
+//
+// Summary is the default because a client puts the whole result in the
+// model's context, where it is new text on every run (written to the
+// prompt cache, never read from it): full tool objects made one search
+// cost more than listing every tool upfront.
+func parseListingDetail(v string) (full bool, err error) {
+	switch strings.ToLower(strings.TrimSpace(v)) {
+	case "", listingDetailSummary:
+		return false, nil
+	case listingDetailFull:
+		return true, nil
+	default:
+		return false, fmt.Errorf("detail must be %q or %q, got %q", listingDetailSummary, listingDetailFull, v)
+	}
+}
+
+// schemaLine is the line added under a tool's compact line with
+// detail=full: its input schema as compact JSON ("" when it has none).
+func schemaLine(tool Tool) string {
+	if len(tool.InputSchema) == 0 {
+		return ""
+	}
+	var buf bytes.Buffer
+	if err := json.Compact(&buf, tool.InputSchema); err != nil {
+		return ""
+	}
+	return "\n  schema: " + buf.String()
+}
+
 // StructuredTool is one entry of the structuredContent list_tools and
-// search_tools return to clients that negotiated 2025-06-18 or newer: the
-// full upstream tool object (outputSchema, annotations, icons, _meta, ...)
-// and the server that owns it.
+// search_tools return with detail=full to clients that negotiated
+// 2025-06-18 or newer: the full upstream tool object (outputSchema,
+// annotations, icons, _meta, ...) and the server that owns it.
 type StructuredTool struct {
 	Server string `json:"server"`
 	Tool   Tool   `json:"tool"`
@@ -1022,9 +1077,55 @@ func (h *Handler) handleInvokeTool(ctx context.Context, req *Request, params Too
 
 	return &Response{
 		JSONRPC: JSONRPCVersion,
-		Result:  resp.Result,
+		Result:  h.withParameterHint(resp.Result, serverName, toolName),
 		ID:      req.ID,
 	}, nil
+}
+
+// withParameterHint adds, to an invoke_tool result the upstream marked as
+// an error (isError), one text block with the tool's parameters. A model
+// that called the tool from its compact search line, or from its name
+// alone, can then correct the arguments without another search. Any other
+// result is returned unchanged.
+func (h *Handler) withParameterHint(result json.RawMessage, serverName, toolName string) json.RawMessage {
+	if len(result) == 0 || !bytes.Contains(result, []byte(`"isError"`)) {
+		return result
+	}
+	var members map[string]json.RawMessage
+	if json.Unmarshal(result, &members) != nil {
+		return result
+	}
+	var isError bool
+	if json.Unmarshal(members["isError"], &isError) != nil || !isError {
+		return result
+	}
+	tool, ok := h.cachedTool(serverName, toolName)
+	if !ok {
+		return result
+	}
+	required, optional := parseInputSchema(tool.InputSchema)
+	if len(required) == 0 && len(optional) == 0 {
+		return result
+	}
+	var content []json.RawMessage
+	if raw, present := members["content"]; present && json.Unmarshal(raw, &content) != nil {
+		return result
+	}
+	hint := "LeanProxy: parameters of " + formatToolLine(toolName, "", "[required] {optional}", required, optional, 0) +
+		". For the full JSON schema: search_tools with detail=\"full\"."
+	block, err := json.Marshal(map[string]string{"type": "text", "text": hint})
+	if err != nil {
+		return result
+	}
+	members["content"], err = json.Marshal(append(content, block))
+	if err != nil {
+		return result
+	}
+	out, err := json.Marshal(members)
+	if err != nil {
+		return result
+	}
+	return out
 }
 
 // hasCachedTool reports whether the tool cache lists toolName on
@@ -1123,7 +1224,7 @@ func parseInputSchema(schema json.RawMessage) (required, optional []ParamInfo) {
 		if !ok {
 			continue
 		}
-		typeVal, _ := propMap["type"].(string)
+		typeVal := paramTypeHint(propMap)
 		descVal, _ := propMap["description"].(string)
 
 		param := ParamInfo{
@@ -1140,6 +1241,59 @@ func parseInputSchema(schema json.RawMessage) (required, optional []ParamInfo) {
 		}
 	}
 	return required, optional
+}
+
+// Bounds of the allowed values shown in place of a parameter's type.
+const (
+	maxEnumHintValues = 8
+	maxEnumHintChars  = 80
+)
+
+// paramTypeHint is the type shown for one parameter in a compact tool
+// line: its allowed values when the schema has a short string enum
+// ("OPEN|CLOSED"), the item type of an array ("array<string>"), else the
+// JSON type. It is what lets a model call the tool from the line alone,
+// without the full schema.
+func paramTypeHint(prop map[string]interface{}) string {
+	if hint := enumHint(prop["enum"]); hint != "" {
+		return hint
+	}
+	typeVal, _ := prop["type"].(string)
+	if typeVal == "array" {
+		if items, ok := prop["items"].(map[string]interface{}); ok {
+			if hint := enumHint(items["enum"]); hint != "" {
+				return "array<" + hint + ">"
+			}
+			if itemType, _ := items["type"].(string); itemType != "" {
+				return "array<" + itemType + ">"
+			}
+		}
+	}
+	return typeVal
+}
+
+// enumHint joins a short enum of plain strings with "|" ("" when the enum
+// is absent, long, or holds anything that could not be read back
+// unambiguously).
+func enumHint(v interface{}) string {
+	values, ok := v.([]interface{})
+	if !ok || len(values) == 0 || len(values) > maxEnumHintValues {
+		return ""
+	}
+	parts := make([]string, 0, len(values))
+	total := 0
+	for _, e := range values {
+		str, ok := e.(string)
+		if !ok || str == "" || strings.ContainsAny(str, "|,:[]{}<> \t\n") {
+			return ""
+		}
+		total += len(str) + 1
+		parts = append(parts, str)
+	}
+	if total > maxEnumHintChars {
+		return ""
+	}
+	return strings.Join(parts, "|")
 }
 
 func formatToolSearchResult(serverName, toolName, description string, required, optional []ParamInfo, maxDescChars int) string {

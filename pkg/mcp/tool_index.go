@@ -39,7 +39,7 @@ var LeanproxyTools = []ToolDefinition{
 	{
 		Name:        "search_tools",
 		ReadOnly:    true,
-		Description: "Find the best tools for a task across all servers. Returns the top matches with their input schema; call them with invoke_tool.",
+		Description: "Find the best tools for a task across all servers. Returns the top matches with their parameters; call them with invoke_tool.",
 		Categories:  []string{"discovery", "meta"},
 		Returns: ReturnSchema{
 			Type:        "object",
@@ -53,7 +53,8 @@ var LeanproxyTools = []ToolDefinition{
 			"properties": {
 				"query": {"type": "string"},
 				"k": {"type": "integer", "default": 5, "maximum": 20},
-				"server": {"type": "string", "description": "optional filter"}
+				"server": {"type": "string", "description": "optional filter"},
+				"detail": {"enum": ["summary", "full"], "description": "full: add schemas"}
 			},
 			"required": ["query"]
 		}`),
