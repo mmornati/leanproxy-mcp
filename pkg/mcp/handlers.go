@@ -303,7 +303,7 @@ func (h *Handler) handleInitialize(ctx context.Context, req *Request) (*Response
 	// Exposure mode (#322): passthrough and hybrid list the upstream tools,
 	// whose list changes with the upstreams (and the pins), hence
 	// listChanged; router's discovery tools never change.
-	mode, decidedBy := h.exposureModeFor(params.ClientInfo)
+	mode, decidedBy := h.exposureModeFor(ctx, params.ClientInfo)
 
 	result := InitializeResult{
 		ProtocolVersion: negotiated,

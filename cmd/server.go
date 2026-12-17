@@ -341,7 +341,9 @@ Exposure: clients with native tool search (Claude Code, Claude Desktop,
 Cursor, VS Code) get every upstream tool listed as <server>__<tool>
 (passthrough); any other client gets LeanProxy's discovery router
 (search_tools, invoke_tool, ...). --exposure forces one mode for every
-client; the exposure: config block sets it per client.`,
+client; the exposure: config block sets it per client. Mode auto picks
+passthrough for a small tool list and the router for a large one
+(exposure.auto_max_tokens).`,
 	RunE: runServerRun,
 }
 
@@ -374,7 +376,7 @@ func init() {
 	runCmd.Flags().BoolVar(&runFlags.noAuth, "no-auth", false, "Serve --http without a bearer token (only allowed on a loopback address)")
 	runCmd.Flags().DurationVar(&runFlags.idleExit, "idle-exit", 0, "With --http: stop once no client has been connected for this long (e.g. 10m); 0 keeps running. Used by `connect`, which starts the gateway on demand")
 	runFlags.endpoints.register(runCmd, "")
-	runCmd.Flags().StringVar(&runFlags.exposure, "exposure", "", "Force how the upstream tools are exposed to every client: router, passthrough or hybrid (default: per client, see exposure: in the config)")
+	runCmd.Flags().StringVar(&runFlags.exposure, "exposure", "", "Force how the upstream tools are exposed to every client: auto, router, passthrough or hybrid (default: per client, see exposure: in the config)")
 	serverCmd.AddCommand(runCmd)
 
 	var healthCmd = &cobra.Command{

@@ -472,3 +472,65 @@ func TestExposedMeta(t *testing.T) {
 		assert.JSONEq(t, c.want, string(got), c.in)
 	}
 }
+
+// TestExposure_Auto: with exposure.mode auto, a client no rule matches
+// gets passthrough while the tool list is small, and the router once it
+// is over exposure.auto_max_tokens. The mode of a session is decided at its
+// initialize and never changes afterwards.
+func TestExposure_Auto(t *testing.T) {
+	// The default limit: the test catalog (a handful of tools) is far
+	// under it.
+	e := newExposureEnv(t, &exposure.Config{Mode: exposure.ModeAuto}, "", nil)
+	ctx, s := e.open(t, "some-agent", ProtocolVersion20250618)
+	assert.Equal(t, exposure.ModePassthrough, s.ExposureMode())
+	tools, _ := e.list(t, ctx)
+	names := toolNames(tools)
+	assert.Contains(t, names, "github__create_issue")
+	assert.NotContains(t, names, "search_tools")
+
+	// The same catalog over a tiny limit: router.
+	e = newExposureEnv(t, &exposure.Config{Mode: exposure.ModeAuto, AutoMaxTokens: 10}, "", nil)
+	ctx, s = e.open(t, "some-agent", ProtocolVersion20250618)
+	assert.Equal(t, exposure.ModeRouter, s.ExposureMode())
+	tools, _ = e.list(t, ctx)
+	names = toolNames(tools)
+	assert.Contains(t, names, "search_tools")
+	assert.NotContains(t, names, "github__create_issue")
+	// The built-in table still wins for the clients it knows.
+	_, cc := e.open(t, "claude-code", ProtocolVersion20250618)
+	assert.Equal(t, exposure.ModePassthrough, cc.ExposureMode())
+
+	// auto can also be a client rule or the forced mode.
+	e = newExposureEnv(t, &exposure.Config{Mode: exposure.ModeRouter, AutoMaxTokens: 10,
+		Clients: []exposure.ClientRule{{Match: "claude-code", Mode: exposure.ModeAuto}}}, "", nil)
+	_, cc = e.open(t, "claude-code", ProtocolVersion20250618)
+	assert.Equal(t, exposure.ModeRouter, cc.ExposureMode())
+	e = newExposureEnv(t, nil, exposure.ModeAuto, nil)
+	_, s = e.open(t, "claude-code", ProtocolVersion20250618)
+	assert.Equal(t, exposure.ModePassthrough, s.ExposureMode())
+}
+
+// TestExposure_AutoUnknownSize: auto never guesses. With no tool, or a
+// server whose tools could not be listed, the session gets the router,
+// which works whatever the list turns out to be.
+func TestExposure_AutoUnknownSize(t *testing.T) {
+	fp := newFakeUpstreamPool(map[string]*fakeUpstream{
+		"up":   {caps: `{"tools":{}}`, tools: []json.RawMessage{json.RawMessage(`{"name":"ping","inputSchema":{"type":"object"}}`)}},
+		"down": {caps: `{"tools":{}}`, fail: map[string]bool{MethodToolsList: true}},
+	})
+	h := NewHandler(fp, quietLogger())
+	r, err := exposure.NewResolver(&exposure.Config{Mode: exposure.ModeAuto}, "")
+	require.NoError(t, err)
+	h.SetExposure(r)
+	h.PopulateToolCache(context.Background())
+
+	mode, why := h.exposureModeFor(context.Background(), ClientInfo{Name: "some-agent"})
+	assert.Equal(t, exposure.ModeRouter, mode)
+	assert.Contains(t, why, "tools of down not known yet")
+
+	empty := NewHandler(newFakeUpstreamPool(map[string]*fakeUpstream{}), quietLogger())
+	empty.SetExposure(r)
+	mode, why = empty.exposureModeFor(context.Background(), ClientInfo{Name: "some-agent"})
+	assert.Equal(t, exposure.ModeRouter, mode)
+	assert.Contains(t, why, "no upstream tool")
+}
