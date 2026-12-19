@@ -84,7 +84,7 @@ func TestToolPins_WarnMode(t *testing.T) {
 	first := strings.SplitN(text, "\n", 2)[0]
 	assert.Contains(t, first, "WARNING (tool pinning): github changed since approval: create_issue (changed, high-severity scanner finding)")
 	assert.Contains(t, first, "leanproxy-mcp tools pins diff github")
-	assert.Contains(t, text, "github_create_issue", "warn mode keeps the tool visible")
+	assert.Contains(t, text, "\ncreate_issue:", "warn mode keeps the tool visible")
 
 	_, text = callSearch(t, h, `{"query":"create issue"}`)
 	assert.Contains(t, text, "WARNING (tool pinning): not approved since they changed: github_create_issue (changed)")
@@ -105,12 +105,12 @@ func TestToolPins_BlockMode(t *testing.T) {
 	refresh(t, h, "github")
 
 	text := resultText(t, pinCall(t, h, "list_tools", `{"server_name":"github"}`))
-	assert.NotContains(t, text, "github_create_issue:", "blocked tool hidden from list_tools")
+	assert.NotContains(t, text, "create_issue:", "blocked tool hidden from list_tools")
 	assert.Contains(t, text, "Tool pinning: 1 tool(s) of github hidden until approved (new or changed since approval): create_issue.")
 	assert.Contains(t, text, "github tools (2)")
 
 	_, text = callSearch(t, h, `{"query":"create a new issue"}`)
-	assert.NotContains(t, text, "github_create_issue", "blocked tool hidden from search_tools")
+	assert.NotContains(t, text, "create_issue", "blocked tool hidden from search_tools")
 	assert.Contains(t, text, "matching tool(s) hidden by tool pinning until approved")
 
 	var sent []string
@@ -162,7 +162,7 @@ func TestToolPins_BlockMode(t *testing.T) {
 	resp = pinCall(t, h, "invoke_tool", `{"server":"github","tool":"create_issue","arguments":{}}`)
 	assert.Nil(t, resp.Error)
 	text = resultText(t, pinCall(t, h, "list_tools", `{"server_name":"github"}`))
-	assert.Contains(t, text, "github_create_issue")
+	assert.Contains(t, text, "\ncreate_issue:")
 	assert.NotContains(t, text, "Tool pinning")
 }
 
@@ -174,7 +174,7 @@ func TestToolPins_BlockModeHoldsPoisonedToolOnFirstUse(t *testing.T) {
 	require.NotNil(t, resp.Error)
 	assert.Contains(t, resp.Error.Message, "it is new and has not been approved")
 	text := resultText(t, pinCall(t, h, "list_tools", `{"server_name":"github"}`))
-	assert.NotContains(t, text, "github_create_issue:")
+	assert.NotContains(t, text, "create_issue:")
 }
 
 func TestToolPins_InvisibleUnicodeStripped(t *testing.T) {

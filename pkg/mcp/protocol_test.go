@@ -388,9 +388,9 @@ func TestListAndSearchTools_AnnotationsAndStructuredContent(t *testing.T) {
 	}
 
 	legacyRes := listTools(legacy)
-	assert.Contains(t, text(legacyRes), "gh_delete_repo [destructive]: Delete a repository forever [repo: string]")
-	assert.Contains(t, text(legacyRes), "gh_get_repo [read-only]: Read repository metadata")
-	assert.Contains(t, text(legacyRes), "gh_plain: No hints")
+	assert.Contains(t, text(legacyRes), "\ndelete_repo [destructive]: Delete a repository forever [repo: string]")
+	assert.Contains(t, text(legacyRes), "\nget_repo [read-only]: Read repository metadata")
+	assert.Contains(t, text(legacyRes), "\nplain: No hints")
 	assert.Empty(t, legacyRes.StructuredContent, "no structuredContent before 2025-06-18")
 
 	modernRes := listTools(modern)
@@ -429,7 +429,7 @@ func TestListAndSearchTools_AnnotationsAndStructuredContent(t *testing.T) {
 		return res
 	}
 	legacySearch := search(legacy, "")
-	assert.Contains(t, text(legacySearch), "gh_delete_repo [destructive]:")
+	assert.Contains(t, text(legacySearch), "delete_repo (server: gh) [destructive]:")
 	assert.Empty(t, legacySearch.StructuredContent)
 	summarySearch := search(modern, "")
 	assert.Equal(t, text(legacySearch), text(summarySearch))

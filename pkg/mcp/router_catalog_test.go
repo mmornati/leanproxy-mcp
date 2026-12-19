@@ -108,7 +108,7 @@ func TestRouterCatalog_NameSearch(t *testing.T) {
 	h.PopulateToolCache(context.Background())
 	for _, name := range []string{"list_pull_requests", "get_job_logs", "slack_post_message", "create_issue"} {
 		_, text := callSearch(t, h, `{"query":"`+name+`","k":1}`)
-		assert.Contains(t, strings.SplitN(text, "\n", 2)[0], "_"+name+":", "query %q", name)
+		assert.True(t, strings.HasPrefix(text, name+" (server: "), "query %q: %s", name, text)
 	}
 }
 

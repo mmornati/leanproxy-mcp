@@ -824,7 +824,7 @@ func (h *Handler) handleListTools(ctx context.Context, req *Request, params Tool
 
 	formattedTools := make([]string, 0, len(tools))
 	for _, tool := range tools {
-		formatted := formatToolMarkedAs(tool, h.exposedToolName(ctx, serverName, tool.Name), maxDescChars, confirm[tool.Name])
+		formatted := formatToolMarkedAs(tool, h.listedToolName(ctx, serverName, tool.Name), maxDescChars, confirm[tool.Name])
 		if full {
 			formatted += schemaLine(tool)
 		}
@@ -1395,8 +1395,8 @@ func formatToolSearchResult(serverName, toolName, description string, required, 
 }
 
 // formatToolLine renders one tool as `name [tags]: description [required]
-// {optional}`, name being how the client calls it (server_tool, or the
-// namespaced name in passthrough and hybrid). tags is the compact
+// {optional}`, name being how the client calls it (see listedToolName
+// and foundToolName). tags is the compact
 // annotation marker (annotationTags), or "".
 func formatToolLine(name, tags, description string, required, optional []ParamInfo, maxDescChars int) string {
 	var sb strings.Builder

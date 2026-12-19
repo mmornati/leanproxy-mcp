@@ -261,7 +261,7 @@ func TestExposure_HybridAddsSearchWithCallableNames(t *testing.T) {
 
 	text := resultText(t, e.do(ctx, toolsCall("search_tools", `{"query":"create an issue"}`)))
 	assert.Contains(t, text, "github__create_issue", "search results name the tools as the client calls them")
-	assert.NotContains(t, text, "github_create_issue:")
+	assert.NotContains(t, text, "(server: github)")
 }
 
 func TestExposure_ToolPinningHidesPendingToolsInEveryMode(t *testing.T) {
@@ -290,7 +290,8 @@ func TestExposure_ToolPinningHidesPendingToolsInEveryMode(t *testing.T) {
 
 			if mode == exposure.ModeRouter {
 				text := resultText(t, e.do(ctx, toolsCall("list_tools", `{"server_name":"github"}`)))
-				assert.NotContains(t, text, "github_create_issue:")
+				assert.Contains(t, text, "\nlist_pull_requests:")
+				assert.NotContains(t, text, "create_issue:")
 			} else {
 				listed, raw := e.list(t, ctx)
 				assert.NotContains(t, toolNames(listed), "github__create_issue")

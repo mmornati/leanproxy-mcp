@@ -197,7 +197,7 @@ func TestToolPinning_RugPull_WarnMode(t *testing.T) {
 	id := 1
 
 	s := e.start("warn")
-	text := waitText(t, s, &id, "list_tools", map[string]string{"server_name": e.server}, e.server+"_add")
+	text := waitText(t, s, &id, "list_tools", map[string]string{"server_name": e.server}, "\nadd")
 	if strings.Contains(text, "WARNING") {
 		t.Fatalf("first use must be trusted: %s", text)
 	}
@@ -248,7 +248,7 @@ func TestToolPinning_RugPull_BlockMode(t *testing.T) {
 	id := 1
 
 	s := e.start("block")
-	waitText(t, s, &id, "list_tools", map[string]string{"server_name": e.server}, e.server+"_add")
+	waitText(t, s, &id, "list_tools", map[string]string{"server_name": e.server}, "\nadd")
 	e.stop(s)
 
 	e.setUpstream("pinmcp", "add", pinAddPoisoned, "echo", pinEchoDesc)
@@ -266,12 +266,12 @@ func TestToolPinning_RugPull_BlockMode(t *testing.T) {
 	}
 	id++
 	list := pinToolText(t, s.toolCall(id, "list_tools", map[string]string{"server_name": e.server}))
-	if strings.Contains(list, e.server+"_add:") || !strings.Contains(list, pinHiddenMarker) || !strings.Contains(list, e.server+"_echo") {
+	if strings.Contains(list, "\nadd:") || !strings.Contains(list, pinHiddenMarker) || !strings.Contains(list, "\necho") {
 		t.Fatalf("list_tools in block mode: %s", list)
 	}
 	id++
 	search := pinToolText(t, s.toolCall(id, "search_tools", map[string]interface{}{"query": "add two numbers"}))
-	if strings.Contains(search, e.server+"_add") || !strings.Contains(search, "hidden by tool pinning") {
+	if strings.Contains(search, "add (server: ") || !strings.Contains(search, "hidden by tool pinning") {
 		t.Fatalf("search_tools in block mode: %s", search)
 	}
 	id++

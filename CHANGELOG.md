@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+- **The router shows a tool's name and its server apart.** In `router` mode, `search_tools` prints
+  `execute_sql (server: postgres): ...` and `list_tools` prints `execute_sql: ...`, instead of
+  `postgres_execute_sql: ...`. `invoke_tool` asks for the tool name without the server prefix, so
+  the joined form contradicted it and models copied it whole. `invoke_tool` still accepts a
+  repeated prefix, and `server_tool` / `server.tool` still work as direct call names. `passthrough`
+  and `hybrid` do not change.
+
 ## Changed in v1.4
 
 - **`search_tools` and `list_tools` answer with the compact line per tool only.** Since the

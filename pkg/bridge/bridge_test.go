@@ -314,11 +314,13 @@ func TestReadSSE(t *testing.T) {
 
 // wakeable is a gateway that is down until woken, at a fixed address.
 type wakeable struct {
-	t     *testing.T
-	addr  string
-	mu    sync.Mutex
-	srv   *httptest.Server
-	wakes int
+	t    *testing.T
+	addr string
+	mu   sync.Mutex
+	srv  *httptest.Server
+	// cancel ends the requests srv is serving, see stop.
+	cancel context.CancelFunc
+	wakes  int
 }
 
 func newWakeable(t *testing.T) *wakeable {
@@ -347,14 +349,21 @@ func (w *wakeable) wake(context.Context) error {
 	}
 	w.srv = httptest.NewUnstartedServer(&fakeGateway{t: w.t, sessions: map[string]bool{}})
 	w.srv.Listener = ln
+	ctx, cancel := context.WithCancel(context.Background())
+	w.cancel = cancel
+	w.srv.Config.BaseContext = func(net.Listener) context.Context { return ctx }
 	w.srv.Start()
 	return nil
 }
 
+// stop ends the gateway. Close waits for the requests being served, and the
+// bridge's listen stream may arrive after CloseClientConnections, so the
+// requests' context is canceled first: no stream can then outlive stop.
 func (w *wakeable) stop() {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	if w.srv != nil {
+		w.cancel()
 		w.srv.CloseClientConnections()
 		w.srv.Close()
 		w.srv = nil

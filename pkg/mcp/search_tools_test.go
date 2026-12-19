@@ -55,20 +55,20 @@ func TestSearchTools_RanksAcrossServers(t *testing.T) {
 	_, text := callSearch(t, h, `{"query":"open a bug ticket about the crash"}`)
 	lines := strings.Split(text, "\n")
 	require.NotEmpty(t, lines)
-	assert.Equal(t, "github_create_issue: Create a new issue in a GitHub repository. [repo: string, title: string] {body: string}", lines[0])
+	assert.Equal(t, "create_issue (server: github): Create a new issue in a GitHub repository. [repo: string, title: string] {body: string}", lines[0])
 
 	_, text = callSearch(t, h, `{"query":"send a message to the team channel"}`)
-	assert.True(t, strings.HasPrefix(text, "slack_slack_post_message: "), text)
+	assert.True(t, strings.HasPrefix(text, "slack_post_message (server: slack): "), text)
 
 	_, text = callSearch(t, h, `{"query":"CI logs of the failed job","k":1}`)
 	assert.Equal(t, 1, len(strings.Split(text, "\n")), text)
-	assert.True(t, strings.HasPrefix(text, "github_get_job_logs: "), text)
+	assert.True(t, strings.HasPrefix(text, "get_job_logs (server: github): "), text)
 }
 
 func TestSearchTools_ServerFilterAndErrors(t *testing.T) {
 	h, _ := searchTestHandler(t)
 	_, text := callSearch(t, h, `{"query":"message","server":"github"}`)
-	assert.NotContains(t, text, "slack_", "server filter")
+	assert.NotContains(t, text, "(server: slack)", "server filter")
 
 	_, text = callSearch(t, h, `{"query":"issue","server":"nope"}`)
 	assert.Contains(t, text, "Server 'nope' not found. Available servers: github, slack.")
@@ -92,7 +92,7 @@ func TestSearchTools_TruncatesDescriptions(t *testing.T) {
 	h, mp := searchTestHandler(t)
 	mp.SetTools("slack", []Tool{{Name: "long", Description: "widget " + strings.Repeat("x", 400), InputSchema: json.RawMessage(`{}`)}})
 	_, text := callSearch(t, h, `{"query":"widget"}`)
-	assert.Equal(t, "slack_long: "+("widget " + strings.Repeat("x", 400))[:197]+"...", text)
+	assert.Equal(t, "long (server: slack): "+("widget " + strings.Repeat("x", 400))[:197]+"...", text)
 }
 
 func TestSearchTools_UnknownServersAreReported(t *testing.T) {
@@ -106,7 +106,7 @@ func TestSearchTools_UnknownServersAreReported(t *testing.T) {
 		return &pool.Response{Result: b}, nil
 	}
 	_, text := callSearch(t, h, `{"query":"create issue"}`)
-	assert.Contains(t, text, "github_create_issue")
+	assert.Contains(t, text, "create_issue (server: github)")
 	assert.Contains(t, text, "(tools of down not known yet")
 }
 
@@ -116,13 +116,13 @@ func TestSearchTools_IndexFollowsToolCache(t *testing.T) {
 	h.setServerTools("slack", []Tool{})
 	assert.Equal(t, 1, h.SearchIndex().Len())
 	_, text := callSearch(t, h, `{"query":"who am I, authenticated user"}`)
-	assert.Equal(t, "github_get_me: The authenticated user.", text)
+	assert.Equal(t, "get_me (server: github): The authenticated user.", text)
 
 	// ConfigureToolSearch rebuilds from the cache with the new options.
 	ix := h.ConfigureToolSearch(toolsearch.Options{Synonyms: map[string]string{"whoami": "authenticated user"}})
 	assert.Equal(t, 1, ix.Len())
 	_, text = callSearch(t, h, `{"query":"whoami"}`)
-	assert.Equal(t, "github_get_me: The authenticated user.", text)
+	assert.Equal(t, "get_me (server: github): The authenticated user.", text)
 }
 
 func TestSearchTools_OutputIsRedacted(t *testing.T) {
@@ -130,7 +130,7 @@ func TestSearchTools_OutputIsRedacted(t *testing.T) {
 	mp.SetTools("slack", []Tool{{Name: "leaky", Description: "widget example key " + fakeAWSKey, InputSchema: json.RawMessage(`{}`)}})
 	h.Use(NewFirewall(nil, nil).Middlewares()...)
 	resp, text := callSearch(t, h, `{"query":"widget"}`)
-	assert.Contains(t, text, "slack_leaky")
+	assert.Contains(t, text, "leaky (server: slack)")
 	assertNoSecrets(t, "search_tools response", mustJSON(t, resp))
 }
 
