@@ -485,8 +485,9 @@ When LeanProxy-MCP aggregates tools from multiple servers, each tool is named
 after its server:
 
 - in `router` mode (discovery tools), `search_tools` and `list_tools` show
-  `serverName_toolName` (e.g. `github_list_repos`), called with `invoke_tool`
-  or directly as `github_list_repos` / `github.list_repos`;
+  the tool's own name and, for a search, its server
+  (`list_repos (server: github)`): the two arguments of `invoke_tool`. The
+  direct names `github_list_repos` and `github.list_repos` work too;
 - in `passthrough` and `hybrid` modes, `tools/list` names it
   `serverName__toolName` (two underscores, e.g. `github__list_repos`), cut
   to 64 characters with a hash suffix when needed.

@@ -403,10 +403,10 @@ func replaySession(t *testing.T, p *proc, cat *Catalog, s session, tr tokenResul
 	return res
 }
 
-// searchRank is the 1-based line of server_tool in a search_tools answer,
+// searchRank is the 1-based line of server's tool in a search_tools answer,
 // or 0 when it is not there.
 func searchRank(text, server, tool string) int {
-	prefix := server + "_" + tool + ": "
+	prefix := tool + " (server: " + server + ")"
 	for i, line := range strings.Split(text, "\n") {
 		if strings.HasPrefix(line, prefix) {
 			return i + 1

@@ -135,7 +135,7 @@ func waitListed(t *testing.T, c *protoClient, server string) string {
 	for {
 		m := c.call("tools/call", map[string]interface{}{"name": "list_tools", "arguments": map[string]string{"server_name": server}})
 		if m.Error == nil {
-			if text := toolText(t, m); strings.Contains(text, server+"_echo") {
+			if text := toolText(t, m); strings.Contains(text, "\necho") {
 				return text
 			}
 		}
@@ -161,16 +161,16 @@ func TestPolicy_Stdio(t *testing.T) {
 
 	// Discovery: the denied tool is hidden, the confirm ones are marked.
 	text := waitListed(t, c.protoClient, e.server)
-	if strings.Contains(text, e.server+"_delete_all") || !strings.Contains(text, "1 tool(s) hidden by the leanproxy-mcp policy") {
+	if strings.Contains(text, "delete_all") || !strings.Contains(text, "1 tool(s) hidden by the leanproxy-mcp policy") {
 		t.Fatalf("list_tools must hide the denied tool: %s", text)
 	}
-	for _, want := range []string{e.server + "_add [confirm]:", e.server + "_wipe [destructive] [confirm]:", e.server + "_echo:", e.server + "_read [read-only]:"} {
+	for _, want := range []string{"\nadd [confirm]:", "\nwipe [destructive] [confirm]:", "\necho:", "\nread [read-only]:"} {
 		if !strings.Contains(text, want) {
 			t.Fatalf("list_tools lacks %q: %s", want, text)
 		}
 	}
 	search := toolText(t, c.call("tools/call", map[string]interface{}{"name": "search_tools", "arguments": map[string]string{"query": "deletes everything"}}))
-	if strings.Contains(search, e.server+"_delete_all") {
+	if strings.Contains(search, "delete_all") {
 		t.Fatalf("search_tools must hide the denied tool: %s", search)
 	}
 

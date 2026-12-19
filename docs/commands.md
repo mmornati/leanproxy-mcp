@@ -2490,16 +2490,16 @@ browsing.
 
 ### Response Format
 
-One text block, one line per hit, best first, in the `list_tools` format
-(descriptions truncated to 200 characters). A parameter is shown with its
+One text block, one line per hit, best first, in the `list_tools` format plus
+the hit's server (descriptions truncated to 200 characters). A parameter is shown with its
 allowed values when it has a short enum (`state: OPEN|CLOSED`) and with its
 item type when it is an array (`labels: array<string>`), so the line is
 usually enough to call the tool. For the request above, against
 the harness catalog:
 
 ```
-github_create_issue: Create a new issue in a GitHub repository with a title, body, labels and assignees. [owner: string, repo: string, title: string] {assignees: string, body: string, labels: string}
-github_create_branch: Create a new branch in a GitHub repository from an existing ref. [owner: string] {branch: string, from_branch: string, repo: string}
+create_issue (server: github): Create a new issue in a GitHub repository with a title, body, labels and assignees. [owner: string, repo: string, title: string] {assignees: string, body: string, labels: string}
+create_branch (server: github): Create a new branch in a GitHub repository from an existing ref. [owner: string] {branch: string, from_branch: string, repo: string}
 ```
 
 Tools that declare behavior hints are tagged after their name:
@@ -2561,7 +2561,7 @@ LeanProxy-MCP supports a `list_tools` MCP method that lists all tools available 
   "result": {
     "content": [{
       "type": "text",
-      "text": "github tools (12):\ngithub_create_issue: Create a new issue... [title: string, body: string] {labels: string}\ngithub_list_issues: List repository issues... [owner: string, repo: string] {state: string}\n..."
+      "text": "github tools (12):\ncreate_issue: Create a new issue... [title: string, body: string] {labels: string}\nlist_issues: List repository issues... [owner: string, repo: string] {state: string}\n..."
     }]
   }
 }

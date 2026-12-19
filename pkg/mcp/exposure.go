@@ -382,13 +382,26 @@ func gatewayTool(def ToolDefinition, s *ClientSession) Tool {
 // where the matches are called directly by the name shown.
 const hybridSearchDescription = "Find the best tools for a task across all servers. Returns the top matches with their parameters; call them directly by the name shown."
 
-// exposedToolName is the name a session calls server's tool by: the
-// namespaced name in passthrough and hybrid, "server_tool" in router.
-func (h *Handler) exposedToolName(ctx context.Context, server, tool string) string {
+// listedToolName is how list_tools shows server's tool to a session: the
+// namespaced name the client calls in passthrough and hybrid, the tool's own
+// name in router, where invoke_tool takes the server separately.
+func (h *Handler) listedToolName(ctx context.Context, server, tool string) string {
 	if h.ExposureMode(ctx).ListsUpstreamTools() {
 		return exposure.ToolName(server, tool, h.exposure.Load().MaxNameLength())
 	}
-	return server + "_" + tool
+	return tool
+}
+
+// foundToolName is how search_tools shows a hit: like listedToolName, plus
+// the server in router, since the hits come from several servers. The two
+// invoke_tool arguments are shown apart: a joined "server_tool" was copied
+// whole into its tool argument.
+func (h *Handler) foundToolName(ctx context.Context, server, tool string) string {
+	name := h.listedToolName(ctx, server, tool)
+	if h.ExposureMode(ctx).ListsUpstreamTools() {
+		return name
+	}
+	return name + " (server: " + server + ")"
 }
 
 // exposureSignature fingerprints the exposed list (names and markers), to

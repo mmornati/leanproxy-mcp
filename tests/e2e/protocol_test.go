@@ -278,7 +278,7 @@ func TestProtocolUpgrade_Stdio(t *testing.T) {
 			t.Fatalf("tools/list has annotations for 2024-11-05: %s", tl.raw)
 		}
 		lt := c.call("tools/call", map[string]interface{}{"name": "list_tools", "arguments": map[string]string{"server_name": a}})
-		if !strings.Contains(toolText(t, lt), a+"_delete_repo [destructive]:") || strings.Contains(lt.raw, "structuredContent") {
+		if !strings.Contains(toolText(t, lt), "\ndelete_repo [destructive]:") || strings.Contains(lt.raw, "structuredContent") {
 			t.Fatalf("list_tools for 2024-11-05: %s", lt.raw)
 		}
 	})
@@ -311,7 +311,7 @@ func TestProtocolUpgrade_Stdio(t *testing.T) {
 		// in structuredContent (the upstream paginates one tool per page).
 		lt := c.call("tools/call", map[string]interface{}{"name": "list_tools", "arguments": map[string]string{"server_name": a, "detail": "full"}})
 		text := toolText(t, lt)
-		for _, want := range []string{a + " tools (5)", a + "_delete_repo [destructive]: Delete a repository [repo: string]", a + "_get_repo [read-only]:"} {
+		for _, want := range []string{a + " tools (5)", "\ndelete_repo [destructive]: Delete a repository [repo: string]", "\nget_repo [read-only]:"} {
 			if !strings.Contains(text, want) {
 				t.Fatalf("list_tools text lacks %q:\n%s", want, text)
 			}
@@ -336,7 +336,7 @@ func TestProtocolUpgrade_Stdio(t *testing.T) {
 
 		// search_tools carries the same structured objects.
 		st := c.call("tools/call", map[string]interface{}{"name": "search_tools", "arguments": map[string]string{"query": "delete repository", "detail": "full"}})
-		if !strings.Contains(toolText(t, st), "_delete_repo [destructive]:") || !strings.Contains(st.raw, `"structuredContent":{"tools":[`) {
+		if !strings.Contains(toolText(t, st), "delete_repo (server: "+a+") [destructive]:") || !strings.Contains(st.raw, `"structuredContent":{"tools":[`) {
 			t.Fatalf("search_tools = %s", st.raw)
 		}
 

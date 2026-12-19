@@ -207,12 +207,12 @@ func TestPolicy_DenyGlobHidesAndRefuses(t *testing.T) {
 	assert.Empty(t, e.sentCalls())
 
 	text := resultText(t, e.do(context.Background(), toolsCall("list_tools", `{"server_name":"github"}`)))
-	assert.NotContains(t, text, "github_create_issue")
+	assert.NotContains(t, text, "create_issue")
 	assert.Contains(t, text, "github tools (2)")
 	assert.Contains(t, text, "(1 tool(s) hidden by the leanproxy-mcp policy")
 
 	_, text = callSearch(t, e.h, `{"query":"create a new issue"}`)
-	assert.NotContains(t, text, "github_create_issue")
+	assert.NotContains(t, text, "create_issue")
 	assert.Contains(t, text, "matching tool(s) hidden by the leanproxy-mcp policy")
 }
 
@@ -223,7 +223,7 @@ func TestPolicy_DefaultDenyAllowList(t *testing.T) {
 	assert.Nil(t, e.do(context.Background(), toolsCall("github_list_pull_requests", `{}`)).Error)
 	text := resultText(t, e.do(context.Background(), toolsCall("list_tools", `{"server_name":"github"}`)))
 	assert.Contains(t, text, "github tools (1)")
-	assert.Contains(t, text, "github_list_pull_requests")
+	assert.Contains(t, text, "\nlist_pull_requests:")
 }
 
 func TestPolicy_DiscoveryMarksConfirm(t *testing.T) {
@@ -236,12 +236,12 @@ func TestPolicy_DiscoveryMarksConfirm(t *testing.T) {
 	require.NoError(t, err)
 	resp := e.do(context.Background(), toolsCall("list_tools", `{"server_name":"fs","detail":"full"}`))
 	text := resultText(t, resp)
-	assert.Contains(t, text, "fs_remove [destructive] [confirm]: Delete a file.")
-	assert.Contains(t, text, "fs_read [read-only]: Read a file.")
+	assert.Contains(t, text, "\nremove [destructive] [confirm]: Delete a file.")
+	assert.Contains(t, text, "\nread [read-only]: Read a file.")
 	assert.Contains(t, string(resp.Result), `"policy":"confirm"`)
 
 	_, text = callSearch(t, e.h, `{"query":"delete a file"}`)
-	assert.Contains(t, text, "fs_remove [destructive] [confirm]")
+	assert.Contains(t, text, "remove (server: fs) [destructive] [confirm]")
 }
 
 // elicitingClient answers each elicitation/create with decision (or leaves

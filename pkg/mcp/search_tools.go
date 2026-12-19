@@ -62,7 +62,7 @@ type searchToolsArgs struct {
 // handleSearchTools implements the search_tools gateway tool: a ranked
 // (BM25, optionally hybrid) search over the cached tools of every server.
 // The answer is one text block, one line per hit in the list_tools format
-// (server_tool: description [required] {optional}), best first. Schemas
+// (name: description [required] {optional}, see foundToolName), best first. Schemas
 // are only sent with detail=full (see parseListingDetail).
 func (h *Handler) handleSearchTools(ctx context.Context, req *Request, params ToolsCallParams) (*Response, error) {
 	var args searchToolsArgs
@@ -137,7 +137,7 @@ func (h *Handler) handleSearchTools(ctx context.Context, req *Request, params To
 			tool = Tool{Name: hit.Tool.Name, Description: hit.Tool.Description, InputSchema: hit.Tool.InputSchema}
 		}
 		confirm := h.policyConfirm(hit.Tool.Server, tool)
-		line := formatToolMarkedAs(tool, h.exposedToolName(ctx, hit.Tool.Server, hit.Tool.Name), searchDescChars, confirm)
+		line := formatToolMarkedAs(tool, h.foundToolName(ctx, hit.Tool.Server, hit.Tool.Name), searchDescChars, confirm)
 		if full {
 			line += schemaLine(tool)
 		}

@@ -155,7 +155,7 @@ func execCodeRaw(t *testing.T, s *stdioSession, id int, code string) (string, bo
 // (the policy refuses calls to a tool it has not seen listed).
 func (e *codeModeEnv) waitListed(s *stdioSession, id *int, want string) {
 	e.t.Helper()
-	waitText(e.t, s, id, "list_tools", map[string]string{"server_name": e.server}, e.server+"_"+want)
+	waitText(e.t, s, id, "list_tools", map[string]string{"server_name": e.server}, "\n"+want)
 }
 
 func TestCodeMode_EndToEnd(t *testing.T) {
