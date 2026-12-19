@@ -3,27 +3,27 @@ class LeanproxyMcp < Formula
   homepage "https://github.com/mmornati/leanproxy-mcp"
   license "MIT"
 
-  version "1.4"
+  version "1.4.1"
 
   on_macos do
     on_arm do
-      url "https://github.com/mmornati/leanproxy-mcp/releases/download/v1.4/leanproxy-mcp_1.4_darwin_arm64.tar.gz"
-      sha256 "b42e674040477744cb440ea9787ee5f8bb9e0d41e3e66e7a6d0be6cacb23e60e"
+      url "https://github.com/mmornati/leanproxy-mcp/releases/download/v1.4.1/leanproxy-mcp_1.4.1_darwin_arm64.tar.gz"
+      sha256 "f2c043049ddebbdfa5dbe7167d6e1fee412ccc5730072a1501df6ed0b1097de4"
     end
     on_intel do
-      url "https://github.com/mmornati/leanproxy-mcp/releases/download/v1.4/leanproxy-mcp_1.4_darwin_amd64.tar.gz"
-      sha256 "49be9964c1f8c3eb2657da9bb41cb65f9ff9899210285de4cc1e3cb7d2ff5699"
+      url "https://github.com/mmornati/leanproxy-mcp/releases/download/v1.4.1/leanproxy-mcp_1.4.1_darwin_amd64.tar.gz"
+      sha256 "c3e4d9dba8ec63ad8131b2308e89b916cb187958efd1e71de040acf9083ec106"
     end
   end
 
   on_linux do
     on_arm do
-      url "https://github.com/mmornati/leanproxy-mcp/releases/download/v1.4/leanproxy-mcp_1.4_linux_arm64.tar.gz"
-      sha256 "933ff61c2711c00123883a4f0834b6071b31c8653e4365867c4512631f76a2d2"
+      url "https://github.com/mmornati/leanproxy-mcp/releases/download/v1.4.1/leanproxy-mcp_1.4.1_linux_arm64.tar.gz"
+      sha256 "1e86696efff450efb9d275812ee5239ca79be841ee40337aca00c222a6701c42"
     end
     on_intel do
-      url "https://github.com/mmornati/leanproxy-mcp/releases/download/v1.4/leanproxy-mcp_1.4_linux_amd64.tar.gz"
-      sha256 "d9ea55f52dcc5531716edb7ee1650b84124a3abc462ca4e95e81f509dfcdbbeb"
+      url "https://github.com/mmornati/leanproxy-mcp/releases/download/v1.4.1/leanproxy-mcp_1.4.1_linux_amd64.tar.gz"
+      sha256 "e28fab39256346ae7adc90a2007ef3b4acf312fa02fc43db47a3dee3cde1e206"
     end
   end
 
