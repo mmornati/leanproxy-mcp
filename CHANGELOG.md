@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## Changed in v1.4.1
 
 - **The router shows a tool's name and its server apart.** In `router` mode, `search_tools` prints
   `execute_sql (server: postgres): ...` and `list_tools` prints `execute_sql: ...`, instead of
