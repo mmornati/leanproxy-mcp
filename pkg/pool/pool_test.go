@@ -712,6 +712,11 @@ func TestHelperProcess(t *testing.T) {
 	// escalate to SIGKILL instead of wedging forever.
 	if os.Getenv("GO_HELPER_IGNORE_SIGTERM") == "1" {
 		signal.Ignore(syscall.SIGTERM)
+		if ready := os.Getenv("GO_HELPER_READY_FILE"); ready != "" {
+			if err := os.WriteFile(ready, nil, 0o600); err != nil {
+				os.Exit(1)
+			}
+		}
 		for {
 			runtime.Gosched()
 		}
