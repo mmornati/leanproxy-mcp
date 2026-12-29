@@ -526,9 +526,12 @@ func (p *Pinner) emit(ev Event) {
 }
 
 func eventSummary(ev Event, mode Mode) string {
-	held := ""
-	if mode == ModeBlock {
-		held = "; blocked until approved"
+	held, changedHeld := "", ""
+	switch mode {
+	case ModeBlock:
+		held, changedHeld = "; blocked until approved", "; blocked until approved"
+	case ModeWarn:
+		changedHeld = "; blocked until approved"
 	}
 	switch ev.Kind {
 	case EventServerPinned:
@@ -536,7 +539,7 @@ func eventSummary(ev Event, mode Mode) string {
 	case EventToolAdded:
 		return "new tool" + held
 	case EventToolChanged:
-		return "tool definition changed since it was approved" + held
+		return "tool definition changed since it was approved" + changedHeld
 	case EventToolRemoved:
 		return "pinned tool no longer listed"
 	case EventToolReverted:
@@ -651,8 +654,17 @@ func (p *Pinner) Observed(server string) bool {
 	return ok
 }
 
-// Check returns a tool's status and whether the policy refuses it (block
-// mode, and the tool is new, changed, or its server's identity changed).
+// Enforcing reports whether the mode can withhold tools (warn, block).
+func (p *Pinner) Enforcing() bool {
+	return p != nil && (p.mode == ModeWarn || p.mode == ModeBlock)
+}
+
+// Check returns a tool's status and whether the policy refuses it:
+//
+//   - block: the tool is new or changed, or its server's identity changed;
+//   - warn:  the tool's definition changed after it was approved, or the
+//     scanner has a high-severity finding on its pending definition;
+//   - audit, off: never.
 func (p *Pinner) Check(server, tool string) (Status, bool) {
 	if p == nil || p.mode == ModeOff {
 		return StatusUnknown, false
@@ -661,9 +673,27 @@ func (p *Pinner) Check(server, tool string) (Status, bool) {
 	if si == nil {
 		return StatusUnknown, false
 	}
-	status := si.tools[tool].Status
-	blocked := p.mode == ModeBlock && (si.identityPending || status == StatusNew || status == StatusChanged)
-	return status, blocked
+	u := si.tools[tool]
+	pending := u.Status == StatusNew || u.Status == StatusChanged
+	switch p.mode {
+	case ModeBlock:
+		return u.Status, si.identityPending || pending
+	case ModeWarn:
+		return u.Status, u.Status == StatusChanged || (pending && u.Severity == SeverityHigh)
+	}
+	return u.Status, false
+}
+
+// Refusal is the error a refused call to server's tool gets: why, and the
+// commands that review and approve it.
+func (p *Pinner) Refusal(server, tool string) string {
+	status, _ := p.Check(server, tool)
+	identity := p.mode == ModeBlock && p.IdentityPending(server)
+	high := false
+	if si := p.index().servers[server]; si != nil {
+		high = si.tools[tool].Severity == SeverityHigh
+	}
+	return blockedMessage(server, tool, status, identity, high)
 }
 
 // IdentityPending reports whether server's serverInfo name changed and
@@ -721,12 +751,20 @@ func (p *Pinner) Servers() []string {
 
 // BlockedMessage is the error a refused tool call gets.
 func BlockedMessage(server, tool string, status Status, identity bool) string {
+	return blockedMessage(server, tool, status, identity, false)
+}
+
+func blockedMessage(server, tool string, status Status, identity, high bool) string {
 	reason := "its definition changed since it was approved"
 	switch {
 	case identity:
 		reason = "its server's identity (serverInfo name) changed since it was approved"
+	case status == StatusNew && high:
+		reason = "it is new and the scanner found a high-severity issue in its description or schema"
 	case status == StatusNew:
 		reason = "it is new and has not been approved"
+	case high:
+		reason = "its definition changed since it was approved, and the scanner found a high-severity issue in the new one"
 	}
 	return fmt.Sprintf("tool %s/%s is blocked by tool pinning: %s. Review it with `leanproxy-mcp tools pins diff %s`, then approve it with `%s`.",
 		server, tool, reason, server, approveHint(server, tool, identity))

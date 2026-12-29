@@ -23,10 +23,15 @@ import (
 //     drift is detected on startup, tools/list_changed and restarts;
 //   - list_tools and search_tools hide the tools the policy blocks and
 //     carry a one-line warning about the ones awaiting approval;
-//   - its Middleware refuses calls to blocked tools (block mode) in both
-//     front ends, whatever form the call takes: tools/call with a
-//     namespaced name, invoke_tool (stdio's gateway tool or serve's
-//     method) and serve's namespaced "server.tool" methods.
+//   - its Middleware refuses calls to blocked tools in both front ends,
+//     whatever form the call takes: tools/call with a namespaced name,
+//     invoke_tool (stdio's gateway tool or serve's method) and serve's
+//     namespaced "server.tool" methods.
+//
+// What is blocked depends on the mode (toolpin.Pinner.Check): in warn
+// mode, the default, a tool whose definition changed after approval and a
+// tool with a high-severity scanner finding; in block mode every pending
+// tool; in audit mode nothing.
 //
 // Invisible and bidi characters are stripped from tool metadata before it
 // reaches a client in every mode (sanitizeTools), pinning on or off.
@@ -95,14 +100,14 @@ func (g *ToolPins) Summary() string {
 	return fmt.Sprintf("tool pinning: mode %s, pins in %s", p.Mode(), p.Store().Path())
 }
 
-// Middleware refuses, in block mode, calls to tools that are new, changed
-// or whose server's identity changed, with a JSON-RPC error naming the
-// approval command. The upstream is not called.
+// Middleware refuses calls to the tools the pinning policy blocks (see
+// toolpin.Pinner.Check), with a JSON-RPC error that says why and names the
+// commands that review and approve the tool. The upstream is not called.
 func (g *ToolPins) Middleware() Middleware {
 	return func(next Next) Next {
 		return func(ctx context.Context, req *Request) (*Response, error) {
 			p := g.Pinner()
-			if p == nil || p.Mode() != toolpin.ModeBlock || req == nil {
+			if !p.Enforcing() || req == nil {
 				return next(ctx, req)
 			}
 			server, tool, ok := g.target(p, req)
@@ -120,7 +125,7 @@ func (g *ToolPins) Middleware() Middleware {
 			if !blocked {
 				return next(ctx, req)
 			}
-			identity := p.IdentityPending(server)
+			identity := p.Mode() == toolpin.ModeBlock && p.IdentityPending(server)
 			RecordToolPinEvent(ctx, "call_blocked", server)
 			if telemetryActive.Load() {
 				trace.SpanFromContext(ctx).SetAttributes(
@@ -131,7 +136,7 @@ func (g *ToolPins) Middleware() Middleware {
 			if identity {
 				approveTool = "" // approve the server (--all)
 			}
-			resp := errorResponse(req, ErrCodeInvalidRequest, toolpin.BlockedMessage(server, tool, status, identity))
+			resp := errorResponse(req, ErrCodeInvalidRequest, p.Refusal(server, tool))
 			resp.Error.Data, _ = json.Marshal(map[string]string{
 				"reason":  "tool_pinning",
 				"server":  server,
@@ -173,14 +178,14 @@ func (h *Handler) SetToolPins(g *ToolPins) {
 	h.pins.Store(g)
 }
 
-// awaitPinned makes sure, in block mode, that servers' current tool lists
+// awaitPinned makes sure, when the mode can block, that servers' current tool lists
 // were compared with the pins by this process before a decision is made
 // from them: it refreshes the servers not compared yet, in parallel, waiting
 // at most searchColdWait. A server that cannot be reached keeps the pin
 // file's verdict.
 func (h *Handler) awaitPinned(ctx context.Context, servers []string) {
 	p := h.pinner()
-	if p == nil || p.Mode() != toolpin.ModeBlock {
+	if !p.Enforcing() {
 		return
 	}
 	var pending []string
@@ -281,9 +286,9 @@ func sanitizeTools(tools []Tool) []Tool {
 	return out
 }
 
-// pinView applies the pinning policy to server's tools for discovery:
-// in block mode the blocked tools are removed; the returned notice is the
-// one-line warning (or hidden-tools note) to show, "" when none.
+// pinView applies the pinning policy to server's tools for discovery: the
+// tools the mode blocks are removed, and the returned notice says which
+// were hidden and which others still await approval ("" when none).
 func (h *Handler) pinView(server string, tools []Tool) ([]Tool, string) {
 	p := h.pinner()
 	if p == nil {
@@ -293,9 +298,10 @@ func (h *Handler) pinView(server string, tools []Tool) ([]Tool, string) {
 	if len(pending) == 0 && !identity {
 		return tools, ""
 	}
-	if p.Mode() == toolpin.ModeBlock {
-		visible := make([]Tool, 0, len(tools))
-		var hidden []string
+	visible := tools
+	var hidden []string
+	if p.Enforcing() {
+		visible = make([]Tool, 0, len(tools))
 		for _, t := range tools {
 			if _, blocked := p.Check(server, t.Name); blocked {
 				hidden = append(hidden, t.Name)
@@ -304,19 +310,42 @@ func (h *Handler) pinView(server string, tools []Tool) ([]Tool, string) {
 			visible = append(visible, t)
 		}
 		if len(hidden) == 0 {
-			return tools, ""
+			visible = tools
 		}
-		reason := "new or changed since approval"
-		if identity {
-			reason = "the server's identity changed since approval"
-		}
-		return visible, fmt.Sprintf("Tool pinning: %d tool(s) of %s hidden until approved (%s): %s. Review with `leanproxy-mcp tools pins diff %s`.",
-			len(hidden), server, reason, strings.Join(hidden, ", "), server)
 	}
-	return tools, pinWarning(server, pending, identity)
+	var notices []string
+	if len(hidden) > 0 {
+		reason := "changed since approval, or flagged by the scanner"
+		switch {
+		case p.Mode() == toolpin.ModeBlock && identity:
+			reason = "the server's identity changed since approval"
+		case p.Mode() == toolpin.ModeBlock:
+			reason = "new or changed since approval"
+		}
+		notices = append(notices, fmt.Sprintf("Tool pinning: %d tool(s) of %s hidden until approved (%s): %s. Review with `leanproxy-mcp tools pins diff %s`, approve with `leanproxy-mcp tools pins approve %s <tool>|--all`.",
+			len(hidden), server, reason, strings.Join(hidden, ", "), server, server))
+	}
+	if p.Mode() != toolpin.ModeBlock {
+		// The tools that stay visible while awaiting approval.
+		isHidden := make(map[string]bool, len(hidden))
+		for _, n := range hidden {
+			isHidden[n] = true
+		}
+		rest := pending[:0:0]
+		for _, u := range pending {
+			if !isHidden[u.Tool] {
+				rest = append(rest, u)
+			}
+		}
+		if len(rest) > 0 || identity {
+			notices = append(notices, pinWarning(server, rest, identity))
+		}
+	}
+	return visible, strings.Join(notices, "\n")
 }
 
-// pinWarning is warn mode's one-line warning for a server.
+// pinWarning is the one-line warning about a server's tools that await
+// approval and are still usable.
 func pinWarning(server string, pending []toolpin.Unapproved, identity bool) string {
 	parts := make([]string, 0, len(pending)+1)
 	if identity {
@@ -337,7 +366,7 @@ func pinWarning(server string, pending []toolpin.Unapproved, identity bool) stri
 // nothing is blocked).
 func (h *Handler) pinExclude() func(server, name string) bool {
 	p := h.pinner()
-	if p == nil || p.Mode() != toolpin.ModeBlock || !p.HasPending() {
+	if !p.Enforcing() || !p.HasPending() {
 		return nil
 	}
 	return func(server, name string) bool {

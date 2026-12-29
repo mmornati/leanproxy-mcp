@@ -246,7 +246,7 @@ func (h *Handler) exposedTools() []exposedTool {
 		tools, confirm, _ := h.policyView(server, tools)
 		var warned map[string]bool
 		identity := false
-		if p != nil && p.Mode() == toolpin.ModeWarn {
+		if p != nil && p.Mode() != toolpin.ModeBlock {
 			pending, id := p.Unapproved(server)
 			identity = id
 			for _, u := range pending {

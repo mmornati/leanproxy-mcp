@@ -123,11 +123,11 @@ func TestExposureConfig_CatalogChars(t *testing.T) {
 	assert.Equal(t, exposure.DefaultCatalogChars, nilResolver.CatalogChars())
 }
 
-// TestRouterCatalog_PinWarning: in warn mode a tool that changed since its
+// TestRouterCatalog_PinWarning: in audit mode a tool that changed since its
 // approval is announced by list_tools and search_tools; its server's names
 // are not written in the instructions, where no warning would go with them.
 func TestRouterCatalog_PinWarning(t *testing.T) {
-	h, mp, _ := pinTestHandler(t, toolpin.ModeWarn)
+	h, mp, _ := pinTestHandler(t, toolpin.ModeAudit)
 	refresh(t, h, "github", "slack")
 	r, err := exposure.NewResolver(&exposure.Config{Mode: exposure.ModeRouter}, "")
 	require.NoError(t, err)

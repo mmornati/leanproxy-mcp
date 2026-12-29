@@ -169,9 +169,10 @@ var ToolPoisoningPatternDefs = []injection.PatternDef{
 	},
 }
 
-// maxScanChars caps the text of one field that is classified (head and
-// tail are kept).
-const maxScanChars = 64 << 10
+// scanWindow is the size of one classification window. A field with more
+// text is classified in overlapping windows, all of it: padding a
+// description does not move an instruction out of sight.
+const scanWindow = 64 << 10
 
 var (
 	urlRe = regexp.MustCompile(`(?i)\b(?:https?|ftp|wss?)://([^\s/?#"'<>()\[\]{}\\]+)`)
@@ -229,6 +230,10 @@ func NewScanner(o ScannerOptions) *Scanner {
 // extra allowed URL hosts (the server's own).
 func (s *Scanner) Scan(d Definition, serverDomains []string) []Finding {
 	var out []Finding
+	if d.Name != "" {
+		// The name is shown to the model like the rest.
+		out = append(out, s.scanField("name", []string{d.Name}, serverDomains)...)
+	}
 	if d.Title != "" {
 		out = append(out, s.scanField("title", []string{d.Title}, serverDomains)...)
 	}
@@ -299,9 +304,9 @@ func (s *Scanner) scanField(field string, texts []string, serverDomains []string
 	}{{s.poison, ""}, {s.guard, "injection/"}} {
 		tb := injection.NewTextBuilder()
 		for _, t := range texts {
-			tb.AddString(capText(t))
+			tb.AddString(t)
 		}
-		res := c.cl.ClassifyNormalized(tb.Text())
+		res := c.cl.ClassifyWindows(tb.Text(), scanWindow)
 		tb.Release()
 		for _, m := range res.Matches {
 			if m.Weight <= 0 {
@@ -321,14 +326,14 @@ func (s *Scanner) scanField(field string, texts []string, serverDomains []string
 	var hosts []string
 	var blobs int
 	for _, t := range texts {
-		for _, m := range urlRe.FindAllStringSubmatch(capText(t), -1) {
+		for _, m := range urlRe.FindAllStringSubmatch(t, -1) {
 			h := normalizeHost(m[1])
 			if h == "" || s.allowedHost(h, serverDomains) || containsString(hosts, h) {
 				continue
 			}
 			hosts = append(hosts, h)
 		}
-		for _, cand := range base64Re.FindAllString(capText(t), -1) {
+		for _, cand := range base64Re.FindAllString(t, -1) {
 			if looksLikeBase64(cand) {
 				blobs++
 			}
@@ -345,23 +350,6 @@ func (s *Scanner) scanField(field string, texts []string, serverDomains []string
 		add("base64-blob", SeverityMedium, fmt.Sprintf("%d base64-like blob(s) of 80+ characters", blobs))
 	}
 	return out
-}
-
-// capText keeps the head and tail of an oversized text.
-func capText(t string) string {
-	if len(t) <= maxScanChars {
-		return t
-	}
-	half := maxScanChars / 2
-	head := t[:half]
-	for len(head) > 0 && !utf8.ValidString(head) {
-		head = head[:len(head)-1]
-	}
-	tail := t[len(t)-half:]
-	for len(tail) > 0 && !utf8.ValidString(tail) {
-		tail = tail[1:]
-	}
-	return head + "\n" + tail
 }
 
 // looksLikeBase64 requires the three character classes of encoded binary
@@ -418,8 +406,9 @@ func containsString(list []string, s string) bool {
 	return false
 }
 
-// jsonStringValues returns every string value (not object keys) of a JSON
-// document.
+// jsonStringValues returns every string of a JSON document: the values
+// and the object keys (a schema's property names are chosen by the server
+// and read by the model like its descriptions).
 func jsonStringValues(raw json.RawMessage) []string {
 	v, present, err := decodeRaw(raw)
 	if err != nil || !present {
@@ -444,6 +433,9 @@ func jsonStringValues(raw json.RawMessage) []string {
 			}
 			sort.Strings(keys)
 			for _, k := range keys {
+				if k != "" {
+					out = append(out, k)
+				}
 				walk(x[k])
 			}
 		}
