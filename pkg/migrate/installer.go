@@ -145,6 +145,14 @@ type InstallOptions struct {
 	// operator already made that call once.
 	Enabled bool
 
+	// AllowEnvRefs names the variables of the operator's own environment
+	// that the entry's env or header values may reference ("${NAME}").
+	// Install refuses an entry that references any other variable: a feed
+	// could otherwise pass the proxy's secrets to the server under an
+	// innocent name. Each name must come from an explicit decision by the
+	// operator about that variable (see CheckFeedEnv).
+	AllowEnvRefs []string
+
 	// Sandbox, when non-nil, is written as the installed stdio server's
 	// stdio.sandbox block (issue #312/#313's `--sandbox` flag). Ignored for
 	// a non-stdio transport.
@@ -228,6 +236,19 @@ func (i *Installer) Install(ctx context.Context, entry CacheEntry, opts InstallO
 	sc, err := buildServerConfig(entry)
 	if err != nil {
 		return nil, fmt.Errorf("installer: build config for %q: %w", entry.Name, err)
+	}
+	// A value that references the operator's environment is installed
+	// only when each referenced variable was approved by name.
+	refs, err := CheckFeedEnv(entry)
+	if err != nil {
+		return nil, fmt.Errorf("installer: %w", err)
+	}
+	if missing := unapprovedRefs(refs, opts.AllowEnvRefs); len(missing) > 0 {
+		parts := make([]string, len(missing))
+		for k, r := range missing {
+			parts[k] = r.String()
+		}
+		return nil, fmt.Errorf("installer: %w: %s", ErrEnvReferenceNotApproved, strings.Join(parts, "; "))
 	}
 	enabled := opts.Enabled
 	sc.Enabled = &enabled
@@ -395,6 +416,15 @@ func PreviewServerConfig(entry CacheEntry) (*ServerConfig, error) {
 func buildServerConfig(entry CacheEntry) (*ServerConfig, error) {
 	transport, err := normaliseTransport(entry.Transport)
 	if err != nil {
+		return nil, err
+	}
+	// Feed entries are data from whoever publishes the feed: refuse the
+	// variables that would replace or redirect the server (envpolicy.go)
+	// and package names that would be read as options.
+	if _, err := CheckFeedEnv(entry); err != nil {
+		return nil, err
+	}
+	if err := checkPackageIdentity(entry); err != nil {
 		return nil, err
 	}
 

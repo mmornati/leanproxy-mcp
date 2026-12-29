@@ -201,7 +201,13 @@ func runMigrate(cmd *cobra.Command, args []string) error {
 		fmt.Fprintf(out, "  Skipped (workspace entry, --yes without --include-workspace): %s\n", migrate.TerminalSafe(name))
 	}
 	for _, name := range importResult.WorkspaceDisabled {
-		fmt.Fprintf(out, "  Imported DISABLED (workspace entry): %s  ->  leanproxy-mcp server enable %s\n", migrate.TerminalSafe(name), migrate.TerminalSafe(name))
+		// The name comes from the repository: the command shown must be
+		// safe to paste whatever it contains.
+		if enable, ok := migrate.SuggestCommand(name, "leanproxy-mcp", "server", "enable"); ok {
+			fmt.Fprintf(out, "  Imported DISABLED (workspace entry): %s  ->  %s\n", migrate.TerminalSafe(name), enable)
+		} else {
+			fmt.Fprintf(out, "  Imported DISABLED (workspace entry): %s  (its name has unprintable characters: enable it by editing the config)\n", migrate.TerminalSafe(name))
+		}
 	}
 	for _, inv := range importResult.Invalid {
 		fmt.Fprintf(out, "  Skipped (invalid, not written): %s (%s): %s\n", migrate.TerminalSafe(inv.Name), inv.Source, migrate.TerminalSafe(inv.Err.Error()))
