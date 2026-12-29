@@ -92,10 +92,18 @@ func ListenAndServeConfig(cfg Config, logger *slog.Logger) (*http.Server, error)
 	allowedHosts := httpsec.AllowedHosts(host, actualPort, cfg.AllowedHosts)
 	handler := httpsec.ValidateHost(allowedHosts)(mux)
 
+	// /metrics is one small JSON document per request, nothing streams:
+	// every phase of a connection is bounded, and an idle keep-alive
+	// connection is closed instead of holding a file descriptor for as
+	// long as the proxy runs.
 	srv := &http.Server{
 		Addr:              ln.Addr().String(),
 		Handler:           handler,
 		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       10 * time.Second,
+		WriteTimeout:      30 * time.Second,
+		IdleTimeout:       60 * time.Second,
+		MaxHeaderBytes:    64 << 10,
 	}
 
 	go func() {
