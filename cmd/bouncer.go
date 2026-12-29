@@ -39,9 +39,6 @@ var validatePatternsCmd = &cobra.Command{
 		if !cfg.IsEnabled() {
 			fmt.Fprintln(cmd.OutOrStdout(), "Warning: bouncer.enabled is false; secret redaction is OFF")
 		}
-		if cfg.ShouldAlwaysCallSidecar() {
-			fmt.Fprintln(cmd.OutOrStdout(), "Note: bouncer.sidecar_always_call is true; the sidecar LLM will run on every request")
-		}
 		if cfg.EntropyEnabled() {
 			fmt.Fprintln(cmd.OutOrStdout(), "Note: bouncer.entropy_detection is true; the high-entropy detector is on")
 		}
