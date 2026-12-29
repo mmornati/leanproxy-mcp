@@ -56,6 +56,9 @@ type HTTPClientServer struct {
 	authHeader string
 	// conn records connection outcomes for Snapshot.
 	conn connStatus
+	// listenFailures thins out the log of a listening stream that keeps
+	// failing to open (see transportLogger).
+	listenFailures listenFailures
 }
 
 type httpClientCleanup struct {
@@ -64,9 +67,8 @@ type httpClientCleanup struct {
 }
 
 func NewHTTPClientServer(name string, config *migrate.ServerConfig, logger *slog.Logger) *HTTPClientServer {
-	if logger == nil {
-		logger = slog.Default()
-	}
+	// Whatever this server logs is scrubbed of URL secrets and bounded.
+	logger = upstreamLogger(logger)
 
 	var authHeader string
 	if config.HTTP != nil && config.HTTP.Auth != nil {
@@ -282,7 +284,7 @@ func (s *HTTPClientServer) setState(state ServerState) {
 
 func (s *HTTPClientServer) buildClient(ctx context.Context) (*client.Client, *oauthstore.Store, *managedOAuthTokens, error) {
 	baseURL := s.config.HTTP.URL
-	s.logger.Debug("http_pool: creating StreamableHTTP client", "server", s.name, "url", baseURL)
+	s.logger.Debug("http_pool: creating StreamableHTTP client", "server", s.name, "url", logURL(baseURL))
 
 	headers := make(map[string]string)
 	if s.config.HTTP != nil && s.config.HTTP.Headers != nil {
@@ -299,10 +301,23 @@ func (s *HTTPClientServer) buildClient(ctx context.Context) (*client.Client, *oa
 	// always installed, telemetry enabled or not: with telemetry disabled
 	// the global propagator is the SDK's default no-op, so injection is a
 	// cheap no-op (see telemetry.WrapTransport).
-	httpClient := &http.Client{Transport: telemetry.WrapTransport(http.DefaultTransport)}
+	//
+	// A redirect is followed only to the origin of the configured URL:
+	// net/http would otherwise re-send the configured headers, and on
+	// 307/308 the request body, to whatever host the upstream names.
+	httpClient := &http.Client{
+		Transport:     telemetry.WrapTransport(http.DefaultTransport),
+		CheckRedirect: oauthutil.SameOriginRedirectPolicy,
+	}
 	opts := []transport.StreamableHTTPCOption{
 		transport.WithHTTPHeaders(headers),
 		transport.WithHTTPBasicClient(httpClient),
+		// mcp-go logs each failed attempt to open the listening stream
+		// with the upstream's whole error body: bound it, and say it less
+		// and less often while it keeps failing.
+		transport.WithHTTPLogger(transportLogger(s.logger, s.name, &s.listenFailures)),
+		// Same deprecation as WithContinuousListening below.
+		transport.WithContinuousListeningBackoff(listenRetryInitial, listenRetryMax), //nolint:staticcheck // SA1019: see below
 		// Open the GET stream: a server may send its server-to-client
 		// requests and notifications there rather than on the response
 		// stream of the call that triggered them (#308). A server without
@@ -399,7 +414,9 @@ func (s *HTTPClientServer) buildClient(ctx context.Context) (*client.Client, *oa
 			return fail(fmt.Errorf("http_pool: invalid stored OAuth resource: %w", err))
 		}
 		if credentials.AuthServerMetadataURL != "" {
-			if err := oauthutil.ValidateSecureURL(credentials.AuthServerMetadataURL); err != nil {
+			// A saved (discovered) metadata URL must suit where the resource
+			// lives; one the operator configured is trusted as written.
+			if err := oauthutil.ValidateEndpointURL(baseURL, credentials.AuthServerMetadataURL, authCfg.AuthServerMetadataURL, authCfg.CredentialsIssuer); err != nil {
 				return fail(fmt.Errorf("http_pool: insecure OAuth metadata URL: %w", err))
 			}
 		}
@@ -545,6 +562,7 @@ func (s *HTTPClientServer) connect(ctx context.Context) (*client.Client, error) 
 	s.oauthTokens = oauthTokens
 	s.mu.Unlock()
 	s.inbound.Store(inbound)
+	s.listenFailures.reset()
 	s.setState(StateRunning)
 	gen := s.generation.Add(1)
 	s.initResult.Store(fromMCPInitializeResult(initRes, gen))
@@ -609,8 +627,11 @@ func (s *HTTPClientServer) rawRequestActive(ctx context.Context, method string, 
 	})
 }
 
+// httpServerCloseTimeout bounds the close of one server.
+const httpServerCloseTimeout = 85 * time.Second
+
 func (s *HTTPClientServer) Close() error {
-	ctx, cancel := context.WithTimeout(context.Background(), 85*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), httpServerCloseTimeout)
 	defer cancel()
 	if err := s.lockReconnect(ctx); err != nil {
 		return fmt.Errorf("http_pool: wait to close %s: %w", s.name, err)
@@ -676,7 +697,7 @@ func NewHTTPClientPool(logger *slog.Logger) *HTTPClientPool {
 	ctx, cancel := context.WithCancel(context.Background())
 	return &HTTPClientPool{
 		servers:      make(map[string]*HTTPClientServer),
-		logger:       logger,
+		logger:       upstreamLogger(logger),
 		ctx:          ctx,
 		cancel:       cancel,
 		rateLimiters: newServerRateLimiters(),
@@ -705,7 +726,8 @@ func (p *HTTPClientPool) StartServer(ctx context.Context, config *migrate.Server
 	// positive requests_per_second (see pkg/pool/ratelimit.go).
 	p.rateLimiters.set(config.Name, config.RateLimit)
 
-	p.logger.Info("http_pool: server created", "name", config.Name, "url", config.HTTP.URL)
+	p.logger.Info("http_pool: server created", "name", config.Name, "url", logURL(config.HTTP.URL))
+	warnCleartextCredentials(p.logger, "http_pool", config)
 
 	go func() {
 		initCtx, cancel := context.WithTimeout(p.ctx, 30*time.Second)
@@ -911,23 +933,72 @@ func (p *HTTPClientPool) ServerInitializeResult(name string) (*InitializeResult,
 	return res, res != nil
 }
 
+// httpPoolCloseTimeout bounds HTTPClientPool.Close as a whole. One server
+// may take up to httpServerCloseTimeout to drain its calls and finish an
+// OAuth refresh; they are closed at the same time, so the pool does not
+// need longer than the slowest of them.
+var httpPoolCloseTimeout = httpServerCloseTimeout + 5*time.Second
+
+// Close closes every server, all at once, and waits for them at most
+// httpPoolCloseTimeout. The pool's lock is not held meanwhile: status and
+// snapshot readers keep answering during a slow shutdown. A server that
+// failed to close, or is still closing when the time is up, stays
+// registered and is reported in the error.
 func (p *HTTPClientPool) Close() error {
 	p.cancel()
 
-	p.mu.Lock()
-	defer p.mu.Unlock()
-
-	var closeErr error
+	p.mu.RLock()
+	servers := make([]*HTTPClientServer, 0, len(p.servers))
 	for _, server := range p.servers {
-		if err := server.Close(); err != nil {
-			closeErr = errors.Join(closeErr, fmt.Errorf("http_pool: close server %s: %w", server.name, err))
+		servers = append(servers, server)
+	}
+	p.mu.RUnlock()
+
+	type outcome struct {
+		server *HTTPClientServer
+		err    error
+	}
+	results := make(chan outcome, len(servers))
+	for _, server := range servers {
+		go func() { results <- outcome{server, server.Close()} }()
+	}
+
+	timeout := time.NewTimer(httpPoolCloseTimeout)
+	defer timeout.Stop()
+	closed := make(map[*HTTPClientServer]bool, len(servers))
+	var closeErr error
+wait:
+	for range servers {
+		select {
+		case res := <-results:
+			if res.err != nil {
+				closeErr = errors.Join(closeErr, fmt.Errorf("http_pool: close server %s: %w", res.server.name, res.err))
+				continue
+			}
+			closed[res.server] = true
+		case <-timeout.C:
+			break wait
 		}
 	}
-	if closeErr != nil {
-		return closeErr
+
+	p.mu.Lock()
+	for name, server := range p.servers {
+		if closed[server] {
+			delete(p.servers, name)
+		}
 	}
-	p.servers = make(map[string]*HTTPClientServer)
-	return nil
+	p.mu.Unlock()
+
+	var late []string
+	for _, server := range servers {
+		if !closed[server] {
+			late = append(late, server.name)
+		}
+	}
+	if closeErr == nil && len(late) > 0 {
+		closeErr = fmt.Errorf("http_pool: %d server(s) did not close within %s: %s", len(late), httpPoolCloseTimeout, strings.Join(late, ", "))
+	}
+	return closeErr
 }
 
 func (p *HTTPClientPool) ServerCount() int {

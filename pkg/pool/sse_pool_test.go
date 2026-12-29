@@ -64,14 +64,24 @@ func TestSSEServerSetState(t *testing.T) {
 		StateIdle,
 		StateBusy,
 		StateStopping,
-		StateStopped,
 		StateError,
+		// Last: StateStopped is final (see below).
+		StateStopped,
 	}
 
 	for _, expectedState := range tests {
 		server.setState(expectedState)
 		if server.getState() != expectedState {
 			t.Errorf("expected state=%s, got %s", expectedState, server.getState())
+		}
+	}
+
+	// A closed server stays closed: a call still in flight must not mark
+	// it disconnected, which the next request would take as "reconnect".
+	for _, late := range []ServerState{StateDisconnected, StateError, StateRunning} {
+		server.setState(late)
+		if server.getState() != StateStopped {
+			t.Errorf("setState(%s) took a stopped server to %s", late, server.getState())
 		}
 	}
 }
