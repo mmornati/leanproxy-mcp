@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"log/slog"
 	"os"
@@ -117,10 +118,10 @@ func TestHandleInitialize(t *testing.T) {
 		Method:  "initialize",
 		ID:      float64(1),
 	}
-	initialized := false
-	resp := handleInitialize(req, &initialized)
+	srv := newServer(slog.Default(), nil)
+	resp := srv.HandleRequest(context.Background(), req)
 
-	if !initialized {
+	if !srv.Initialized() {
 		t.Error("expected initialized to be true")
 	}
 	if resp == nil {
@@ -148,7 +149,7 @@ func TestHandlePing(t *testing.T) {
 		Method:  "ping",
 		ID:      float64(1),
 	}
-	resp := handlePing(req)
+	resp := newServer(slog.Default(), nil).HandleRequest(context.Background(), req)
 	if resp == nil {
 		t.Fatal("expected non-nil response")
 	}
@@ -170,8 +171,8 @@ func TestHandleRequest_UnknownMethod(t *testing.T) {
 		Method:  "unknown_method",
 		ID:      float64(1),
 	}
-	initialized := true
-	resp := handleRequest(nil, logger, nil, req, &initialized)
+	srv := newServer(logger, nil)
+	resp := srv.HandleRequest(context.Background(), req)
 	if resp == nil {
 		t.Fatal("expected non-nil response")
 	}
@@ -190,31 +191,12 @@ func TestHandleRequest_Initialized(t *testing.T) {
 		JSONRPC: "2.0",
 		Method:  "notifications/initialized",
 	}
-	initialized := false
-	resp := handleRequest(nil, logger, nil, req, &initialized)
+	srv := newServer(logger, nil)
+	resp := srv.HandleRequest(context.Background(), req)
 	if resp != nil {
 		t.Fatal("expected nil response for notification")
 	}
-	if !initialized {
+	if !srv.Initialized() {
 		t.Error("expected initialized to be true")
-	}
-}
-
-func TestTrimNewline(t *testing.T) {
-	tests := []struct {
-		input []byte
-		want  []byte
-	}{
-		{[]byte("hello\n"), []byte("hello")},
-		{[]byte("hello\r\n"), []byte("hello")},
-		{[]byte("hello"), []byte("hello")},
-		{[]byte(""), []byte("")},
-		{[]byte("\n"), []byte("")},
-	}
-	for _, tt := range tests {
-		got := trimNewline(tt.input)
-		if string(got) != string(tt.want) {
-			t.Errorf("trimNewline(%q) = %q, want %q", string(tt.input), string(got), string(tt.want))
-		}
 	}
 }
