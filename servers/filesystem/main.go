@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
+	"strconv"
 	"strings"
 
 	"github.com/mmornati/leanproxy-mcp/internal/stdioserver"
@@ -21,17 +22,37 @@ func main() {
 	slog.SetDefault(logger)
 
 	allowedRoots := getAllowedRoots()
-	client, err := filesystemtools.NewFilesystemClient(logger, allowedRoots)
+	opts := getOptions()
+	client, err := filesystemtools.NewFilesystemClientWithOptions(logger, allowedRoots, opts)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "ERROR: %v\n", err)
 		fmt.Fprintf(os.Stderr, "Set LEANPROXY_FILESYSTEM_ROOTS environment variable with a comma-separated list of allowed directories.\n")
 		fmt.Fprintf(os.Stderr, "Example: LEANPROXY_FILESYSTEM_ROOTS=/workspace/project,/workspace/data\n")
 		os.Exit(1)
 	}
-	defer client.Close()
+	defer func() { _ = client.Close() }()
+
+	if opts.ReadOnly {
+		fmt.Fprintln(os.Stderr, "filesystem server running in read-only mode: write_file is disabled; set LEANPROXY_FILESYSTEM_READ_ONLY=false to enable it")
+	} else {
+		fmt.Fprintln(os.Stderr, "WARNING: filesystem server running with LEANPROXY_FILESYSTEM_READ_ONLY=false: write_file can create and overwrite files under the allowed root (never inside .git, never through symbolic links)")
+	}
 
 	srv := newServer(logger, client)
 	srv.Run("filesystem")
+}
+
+// getOptions reads LEANPROXY_FILESYSTEM_READ_ONLY the way the Postgres and
+// Redis servers read theirs: read-only unless explicitly set to a false
+// value, and an unparsable value keeps the safe default.
+func getOptions() filesystemtools.Options {
+	opts := filesystemtools.DefaultOptions()
+	if ro := os.Getenv("LEANPROXY_FILESYSTEM_READ_ONLY"); ro != "" {
+		if b, err := strconv.ParseBool(ro); err == nil {
+			opts.ReadOnly = b
+		}
+	}
+	return opts
 }
 
 func getAllowedRoots() []string {

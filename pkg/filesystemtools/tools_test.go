@@ -16,7 +16,9 @@ func tempRoot(t *testing.T) (*FilesystemClient, string, func()) {
 		t.Fatalf("failed to create temp dir: %v", err)
 	}
 
-	client, err := NewFilesystemClient(slog.Default(), []string{dir})
+	// Writes enabled, so the existing write_file tests keep exercising it;
+	// security_test.go covers the read-only default.
+	client, err := NewFilesystemClientWithOptions(slog.Default(), []string{dir}, Options{ReadOnly: false})
 	if err != nil {
 		os.RemoveAll(dir)
 		t.Fatalf("failed to create filesystem client: %v", err)
