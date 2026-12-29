@@ -76,6 +76,7 @@ func (s *OpenCodeScanner) Scan(ctx context.Context) ([]DiscoveredServer, error) 
 			continue
 		}
 		discovered.Enabled = &enabled
+		discovered.SourcePath = path
 		servers = append(servers, discovered)
 	}
 

@@ -246,6 +246,7 @@ func convertServerMap(raw json.RawMessage, source, path, key string) ([]Discover
 			errs = append(errs, fmt.Errorf("%s: %w", path, err))
 			continue
 		}
+		srv.SourcePath = path
 		servers = append(servers, srv)
 	}
 	return servers, errs

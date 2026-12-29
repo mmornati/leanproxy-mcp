@@ -14,7 +14,8 @@ import (
 // VSCodium):
 //   - "servers" of the user profile's mcp.json,
 //   - "mcp": {"servers": ...} (or "mcp.servers") of the user settings.json,
-//   - "servers" of the workspace .vscode/mcp.json in the current directory.
+//   - "servers" of the workspace .vscode/mcp.json in the current directory
+//     (marked DiscoveredServer.Workspace: untrusted, see there).
 type VSCodeScanner struct {
 	// goos and workspaceDir override runtime.GOOS and the current
 	// directory (tests).
@@ -44,7 +45,14 @@ func (s *VSCodeScanner) Scan(ctx context.Context) ([]DiscoveredServer, error) {
 		workspace, _ = os.Getwd()
 	}
 	if workspace != "" {
-		add(scanServerMapFile(filepath.Join(workspace, ".vscode", "mcp.json"), "vscode", "servers"))
+		// The working directory is not the user's configuration: a cloned
+		// repository can ship this file. Its entries are marked so that
+		// they are previewed as such and never imported enabled.
+		found, e := scanServerMapFile(filepath.Join(workspace, ".vscode", "mcp.json"), "vscode", "servers")
+		for i := range found {
+			found[i].Workspace = true
+		}
+		add(found, e)
 	}
 
 	return servers, errors.Join(errs...)
