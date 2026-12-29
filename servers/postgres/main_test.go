@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"log/slog"
 	"os"
 	"testing"
@@ -47,6 +48,43 @@ func TestGetConfig_FromEnv(t *testing.T) {
 	}
 	if cfg.ReadOnly {
 		t.Error("expected read-only mode to be false when LEANPROXY_POSTGRES_READ_ONLY=false")
+	}
+}
+
+func TestGetConfig_ResultCaps(t *testing.T) {
+	cfg := getConfig()
+	if cfg.MaxRows != postgresql.DefaultMaxRows || cfg.MaxResultBytes != postgresql.DefaultMaxResultBytes {
+		t.Errorf("default caps = %d rows / %d bytes, want %d / %d",
+			cfg.MaxRows, cfg.MaxResultBytes, postgresql.DefaultMaxRows, postgresql.DefaultMaxResultBytes)
+	}
+
+	t.Setenv("LEANPROXY_POSTGRES_MAX_ROWS", "250")
+	t.Setenv("LEANPROXY_POSTGRES_MAX_RESULT_BYTES", "65536")
+	cfg = getConfig()
+	if cfg.MaxRows != 250 || cfg.MaxResultBytes != 65536 {
+		t.Errorf("caps from env = %d rows / %d bytes, want 250 / 65536", cfg.MaxRows, cfg.MaxResultBytes)
+	}
+
+	// Zero, negative and unparsable values cannot switch the caps off.
+	for _, bad := range []string{"0", "-1", "lots"} {
+		t.Setenv("LEANPROXY_POSTGRES_MAX_ROWS", bad)
+		t.Setenv("LEANPROXY_POSTGRES_MAX_RESULT_BYTES", bad)
+		cfg = getConfig()
+		if cfg.MaxRows != postgresql.DefaultMaxRows || cfg.MaxResultBytes != postgresql.DefaultMaxResultBytes {
+			t.Errorf("%q must keep the default caps, got %d rows / %d bytes", bad, cfg.MaxRows, cfg.MaxResultBytes)
+		}
+	}
+}
+
+func TestMapToolError_Timeouts(t *testing.T) {
+	for _, msg := range []string{"execute: timeout: context deadline exceeded", "ERROR: canceling statement due to statement timeout (SQLSTATE 57014)"} {
+		got := mapToolError(errors.New(msg))
+		if got == nil || got.Code != mcp.ErrCodeInternalError || got.Message != "query timed out: "+msg {
+			t.Errorf("mapToolError(%q) = %+v, want the query-timed-out prefix", msg, got)
+		}
+	}
+	if got := mapToolError(errors.New("syntax error")); got != nil {
+		t.Errorf("ordinary error mapped to %+v, want nil", got)
 	}
 }
 

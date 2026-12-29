@@ -61,6 +61,18 @@ func getConfig() postgresql.Config {
 		}
 	}
 
+	if mr := os.Getenv("LEANPROXY_POSTGRES_MAX_ROWS"); mr != "" {
+		if n, err := strconv.Atoi(mr); err == nil && n > 0 {
+			cfg.MaxRows = n
+		}
+	}
+
+	if mb := os.Getenv("LEANPROXY_POSTGRES_MAX_RESULT_BYTES"); mb != "" {
+		if n, err := strconv.ParseInt(mb, 10, 64); err == nil && n > 0 {
+			cfg.MaxResultBytes = n
+		}
+	}
+
 	if ro := os.Getenv("LEANPROXY_POSTGRES_READ_ONLY"); ro != "" {
 		if b, err := strconv.ParseBool(ro); err == nil {
 			cfg.ReadOnly = b
