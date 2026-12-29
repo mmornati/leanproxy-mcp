@@ -349,23 +349,10 @@ func (st *injectionState) checkResponse(ctx context.Context, req *Request, resp 
 //   - log      → unchanged.
 func (st *injectionState) checkError(ctx context.Context, req *Request, k scanKind, resp *Response) *Response {
 	e := resp.Error
-	tb := injection.NewTextBuilder()
-	defer tb.Release()
-	// The same decoding as results: a message or data that is itself a
-	// JSON document is opened.
-	addText(tb, []byte(e.Message), 0)
-	var segs []segment
-	dataOK := false
-	if len(e.Data) > 0 {
-		if segs, dataOK = collectSegments(e.Data, scanError, false); dataOK {
-			buildScanText(tb, e.Data, segs)
-		} else {
-			addText(tb, e.Data, 0)
-		}
-	}
-	res := classifyText(st.classifier, tb.Text(), st.maxScan)
+	text, segs, dataOK := st.errorText(e)
+	res := classifyText(st.classifier, text, st.maxScan)
 	if res.RiskScore > 0 {
-		res = st.referee.Review(ctx, res, tb.Text(), st.classifier)
+		res = st.referee.Review(ctx, res, text, st.classifier)
 	}
 	if res.RiskScore == 0 {
 		return resp
@@ -389,6 +376,19 @@ func (st *injectionState) checkError(ctx context.Context, req *Request, k scanKi
 		default:
 			out.Data = nil
 		}
+		// Detection reads the error the way a result is read (nested
+		// JSON opened, encodings undone); the span replacement works on
+		// the raw strings. When it removed nothing, or what is left
+		// still scores, the whole error text is replaced.
+		unchanged := out.Message == e.Message && bytes.Equal(out.Data, e.Data)
+		if !unchanged {
+			left, _, _ := st.errorText(&out)
+			unchanged = classifyText(st.classifier, left, st.maxScan).RiskScore > 0
+		}
+		if unchanged {
+			out.Message = InjectionRedacted
+			out.Data = nil
+		}
 	case injection.ActionBlock, injection.ActionQuarantine:
 		out.Message = fmt.Sprintf("BLOCKED: LeanProxy withheld the error returned by this %s: it contains text that looks like instructions to the AI (risk %d/100; matched: %s).",
 			noun, res.RiskScore, strings.ReplaceAll(matchNames(res), ",", ", "))
@@ -399,6 +399,24 @@ func (st *injectionState) checkError(ctx context.Context, req *Request, k scanKi
 	c := *resp
 	c.Error = &out
 	return &c
+}
+
+// errorText is the text of an error as the classifier reads it: the
+// message and the data, decoded like a result (a message or data that is
+// itself a JSON document is opened). segs are the data's string segments
+// when it parsed (dataOK).
+func (st *injectionState) errorText(e *Error) (text []byte, segs []segment, dataOK bool) {
+	tb := injection.NewTextBuilder()
+	defer tb.Release()
+	addText(tb, []byte(e.Message), 0)
+	if len(e.Data) > 0 {
+		if segs, dataOK = collectSegments(e.Data, scanError, false); dataOK {
+			buildScanText(tb, e.Data, segs)
+		} else {
+			addText(tb, e.Data, 0)
+		}
+	}
+	return bytes.Clone(tb.Text()), segs, dataOK
 }
 
 // redactString replaces the matching spans of a plain string. When no span

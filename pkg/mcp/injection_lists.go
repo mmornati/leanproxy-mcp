@@ -124,25 +124,42 @@ var scannerOwnRules = map[string]bool{
 	"base64-blob": true, "long-description": true, "combined-signals": true,
 }
 
-// poisoningFlag returns the high-severity scanner finding that withholds
-// an entry ("" when none). The scanner also runs the guard's patterns
-// ("injection/<name>"): those were just judged under the operator's
-// response policy and do not count here, alone or as the only
-// contributors to combined-signals.
+// poisoningFlag returns why the poisoning scan withholds an entry ("" when
+// it does not):
+//
+//   - a high-severity finding of the scanner itself (hidden characters) or
+//     of a poisoning pattern;
+//   - two or more pattern findings of medium severity or higher, at least
+//     one of them a poisoning pattern.
+//
+// The scanner also runs the guard's patterns ("injection/<name>"). Those
+// were just judged under the operator's response policy: they count
+// toward the two, but never decide alone.
 func poisoningFlag(findings []toolpin.Finding) string {
-	poisonPattern := false
+	patterns, poison := 0, ""
 	for _, f := range findings {
-		if !scannerOwnRules[f.Rule] && !strings.HasPrefix(f.Rule, "injection/") && f.Severity.AtLeast(toolpin.SeverityMedium) {
-			poisonPattern = true
+		if !f.Severity.AtLeast(toolpin.SeverityMedium) {
+			continue
 		}
-	}
-	for _, f := range findings {
+		injectionRule := strings.HasPrefix(f.Rule, "injection/")
 		switch {
-		case f.Severity != toolpin.SeverityHigh, strings.HasPrefix(f.Rule, "injection/"):
-		case f.Rule == "combined-signals" && !poisonPattern:
-		default:
+		case f.Rule == "combined-signals":
+			continue // derived from the others, counted here directly
+		case scannerOwnRules[f.Rule]:
+			if f.Severity == toolpin.SeverityHigh {
+				return "poisoning scan: " + f.Rule
+			}
+			continue
+		case !injectionRule && f.Severity == toolpin.SeverityHigh:
 			return "poisoning scan: " + f.Rule
 		}
+		patterns++
+		if !injectionRule && poison == "" {
+			poison = f.Rule
+		}
+	}
+	if patterns >= 2 && poison != "" {
+		return "poisoning scan: " + poison + " with other findings"
 	}
 	return ""
 }
