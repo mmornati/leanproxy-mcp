@@ -26,9 +26,10 @@ type rule struct {
 	// redact (see SecretPattern.refine).
 	refine refineFunc
 	// anchored and anchorBack: see SecretPattern.anchored.
-	anchored   *regexp.Regexp
-	anchorBack *[256]bool
-	anchorSpan int
+	anchored     *regexp.Regexp
+	anchorBack   *[256]bool
+	anchorSpan   int
+	cutAmbiguous func(short []byte, loc []int) bool
 }
 
 // entropyKeywords gate the generic high-entropy detector: a candidate
@@ -328,6 +329,10 @@ func (r *Redactor) compileRules() {
 			ru.refine = meta.refine
 			ru.lines = meta.lines
 			ru.anchored, ru.anchorBack, ru.anchorSpan = meta.anchored, meta.anchorBack, meta.anchorSpan
+			ru.cutAmbiguous = meta.cutAmbiguous
+			if r.plain {
+				ru.lines, ru.anchored = 0, nil
+			}
 			for _, kw := range meta.Keywords {
 				if len(kw) < 2 {
 					// No position for single-byte keywords.
@@ -522,14 +527,24 @@ type winState struct {
 	// rejEnd and rej (anchored rules) are the end of the outermost match
 	// that refine rejected and how many attempts were made inside it.
 	rejEnd, rej int
+	// lineTries (anchored rules) counts the attempts made on the whole of
+	// the current line; plainEnd is the end of a line that was handed to
+	// the plain pattern once that budget was spent.
+	lineTries, plainEnd int
 }
 
-var newWinState = winState{start: -1, end: -1, lineEnd: -1, keyEnd: -1, rejEnd: -1}
+var newWinState = winState{start: -1, end: -1, lineEnd: -1, keyEnd: -1, rejEnd: -1, plainEnd: -1}
 
 const (
-	// maxKeyNameLen is the longest configuration key name an anchored rule
-	// considers. A longer run of name bytes is not a key.
+	// maxKeyNameLen is how far back from the end of a name an anchored
+	// rule starts its attempt. A longer run of name bytes is tried from
+	// its last maxKeyNameLen bytes (the keyword that makes it a credential
+	// name is at its end).
 	maxKeyNameLen = 256
+	// maxLineTries is how many attempts an anchored rule makes on the
+	// whole of one line before it hands the rest of the line to the plain
+	// pattern (see runAnchored).
+	maxLineTries = 4
 	// maxNestedAttempts bounds how many times a rule is retried inside one
 	// match that its shape check rejected (see appendNested).
 	maxNestedAttempts = 8
@@ -604,15 +619,28 @@ func (r *Redactor) runWindows(st *scratch, s []byte, dst []span) []span {
 // from the keyword to the start of the name it is part of and tries the
 // anchored pattern there, on the rest of the line.
 //
-// The name is the whole run of anchorBack bytes around the keyword; it is
-// located once (later keywords inside the same run are skipped) and a run
-// longer than maxKeyNameLen is not tried at all, so megabytes of
-// "tokentokentoken" cost one pass. A keyword inside an accepted match is
-// skipped; one inside a match that refine rejected is tried, since the
-// rejected value can itself hold an assignment ("note=\"x password=...\""),
-// but at most maxNestedAttempts times per rejected match.
+// It finds what the plain pattern finds on the whole text (the tests check
+// this against newPlainRedactor), and keeps the work linear:
+//
+//   - The name is the whole run of anchorBack bytes around the keyword. It
+//     is located once (later keywords inside the same run are skipped), so
+//     megabytes of "tokentokentoken" cost one pass. A run longer than
+//     maxKeyNameLen is tried from its last maxKeyNameLen bytes.
+//   - A keyword inside an accepted match is skipped; one inside a match
+//     that refine rejected is tried, since the rejected value can itself
+//     hold an assignment ("note=\"x password=...\""), but at most
+//     maxNestedAttempts times per rejected match.
+//   - The first attempt looks at anchorSpan bytes only. Its answer is
+//     final only when it is a match that ends before the bound and that
+//     the cut cannot have shortened (cutAmbiguous): a failure, a match
+//     touching the bound or a match preferred alternatives of which were
+//     cut off (a password longer than the slice, a closing quote beyond
+//     it) may be an effect of the cut, so the whole line is tried. At most maxLineTries such attempts are made per
+//     line; after that the plain pattern runs once over the rest of the
+//     line and the line is done. A line therefore costs a bounded number
+//     of passes whatever it holds.
 func (ru *rule) runAnchored(w *winState, s []byte, pos int, dst []span) []span {
-	if pos < w.keyEnd || pos < w.end {
+	if pos < w.keyEnd || pos < w.end || pos < w.plainEnd {
 		return dst
 	}
 	if pos < w.rejEnd {
@@ -634,23 +662,25 @@ func (ru *rule) runAnchored(w *winState, s []byte, pos int, dst []span) []span {
 	}
 	w.keyEnd = end
 	if end-start > maxKeyNameLen {
-		return dst
+		start = end - maxKeyNameLen
 	}
 	if pos >= w.lineEnd {
 		w.lineEnd = lineEnd(s, pos)
+		w.lineTries = 0
 	}
-	// First look at a bounded slice: an attempt that fails then costs at
-	// most anchorSpan bytes, however long the line is. A match that
-	// reaches the end of the slice may be longer, so it alone is taken
-	// again on the whole line; it then either consumes what it covers or
-	// counts as a rejected match, whose retries are bounded.
 	line := s[start:w.lineEnd]
 	if ru.anchorSpan > 0 && len(line) > ru.anchorSpan {
 		short := line[:ru.anchorSpan]
-		if loc := ru.anchored.FindSubmatchIndex(short); loc == nil {
-			return dst
-		} else if loc[1] < len(short) {
+		if loc := ru.anchored.FindSubmatchIndex(short); loc != nil && loc[1] < len(short) &&
+			(ru.cutAmbiguous == nil || !ru.cutAmbiguous(short, loc)) {
 			line = short
+		} else {
+			if w.lineTries >= maxLineTries {
+				dst = ru.appendSpans(line, start, len(s), dst)
+				w.plainEnd = w.lineEnd
+				return dst
+			}
+			w.lineTries++
 		}
 	}
 	loc := ru.anchored.FindSubmatchIndex(line)

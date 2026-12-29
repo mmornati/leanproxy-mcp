@@ -38,6 +38,14 @@ func TestScanTimeIsLinearOnAdversarialText(t *testing.T) {
 		"aws key name every line":     "aws_secret_access_key\n",
 		"env file every line":         "X_TOKEN=\n",
 		"zero width everywhere":       "to\u200bken=",
+		// Attempts that have to be retried on the whole line: a quote that
+		// stays open beyond the bounded slice, a DSN password longer than
+		// it, a name longer than maxKeyNameLen.
+		"far closing quote one line":   `secret="a1b2c3d4;` + strings.Repeat("y ", 300),
+		"far closing quote long lines": strings.Repeat(`secret="a1b2c3d4;`+strings.Repeat("y ", 300), 8) + "\n",
+		"long dsn password one line":   "postgres://u:" + strings.Repeat("p", 300) + "/ ",
+		"long names one line":          strings.Repeat("x", 300) + "_token ",
+		"spaces before operator":       "password" + strings.Repeat(" ", 600),
 	}
 	small, large := 256<<10, 1<<20
 	slowest := 5 * time.Second
@@ -71,9 +79,11 @@ func TestScanTimeIsLinearOnAdversarialText(t *testing.T) {
 	}
 }
 
-// TestLongNameIsNotAKey: a run of name characters longer than
-// maxKeyNameLen is skipped, and a normal key right after it still works.
-func TestLongNameIsNotAKey(t *testing.T) {
+// TestLongNames: a run of name characters longer than maxKeyNameLen costs
+// one pass, a normal key right after it still works, and a long name that
+// ends in a credential word is still a key (see also
+// TestAnchoredRuleRetriesBeyondTheShortSlice).
+func TestLongNames(t *testing.T) {
 	g := newFakeGen(4201)
 	pw := g.shortPassword()
 	r := builtinRedactor()

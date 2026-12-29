@@ -66,8 +66,15 @@ type SecretPattern struct {
 	// anchorSpan is how many bytes from the start of the name one attempt
 	// of anchored looks at. It bounds the cost of an attempt that fails
 	// (a DSN with no "@", a quote that never closes); a match that runs
-	// into the limit is retried on the whole line, so no match is cut.
+	// into the limit, and a failure, are retried on the whole line, so no
+	// match is cut.
 	anchorSpan int
+	// cutAmbiguous, when set, is asked about a match found on the bounded
+	// slice that ends before the bound. It reports whether an alternative
+	// the pattern prefers could still have been running at the cut, in
+	// which case the whole line would give a different (longer) match and
+	// must be tried.
+	cutAmbiguous func(short []byte, loc []int) bool
 }
 
 // byteSet builds a membership table from ranges ("az", "AZ", "09") and
@@ -378,6 +385,7 @@ var BuiltInPatterns = []SecretPattern{
 		anchored:     regexp.MustCompile(`\A(?i)(` + credentialAssignmentKey + `)` + credentialAssignmentTail),
 		anchorBack:   identBytes,
 		anchorSpan:   512,
+		cutAmbiguous: openQuoteAtCut,
 	},
 	{
 		Name:         "url-signature-param",

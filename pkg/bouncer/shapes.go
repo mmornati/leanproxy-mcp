@@ -703,3 +703,28 @@ func isCodeExpression(v []byte) bool {
 	}
 	return false
 }
+
+// openQuoteAtCut is cutAmbiguous for credential-assignment. The pattern
+// prefers a quoted value ("...", '...') over a bare one. On a truncated
+// slice whose closing quote lies beyond the cut, the quoted alternative
+// cannot finish and the bare one matches instead, stopping at the first
+// ";", "&" or space: the match is shorter than the one the whole line
+// gives. That is the case when the bare group matched right after an
+// opening quote that has no closing quote, and no line end, before the
+// cut.
+func openQuoteAtCut(short []byte, loc []int) bool {
+	const bare = 4 * 2
+	if len(loc) <= bare+1 || loc[bare] <= 0 {
+		return false
+	}
+	q := short[loc[bare]-1]
+	if q != '"' && q != '\'' {
+		return false
+	}
+	for _, c := range short[loc[bare]:] {
+		if c == q || c == '\n' || c == '\r' {
+			return false
+		}
+	}
+	return true
+}

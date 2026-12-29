@@ -66,7 +66,12 @@ type RedactionMeta struct {
 }
 
 type Redactor struct {
-	patterns     []*regexp.Regexp
+	patterns []*regexp.Regexp
+	// plain makes every rule run its pattern over the whole text (after the
+	// keyword gate), without line windows or keyword anchoring. It is the
+	// reference the optimized paths are checked against in tests; see
+	// newPlainRedactor.
+	plain        bool
 	rules        []rule
 	always       []int
 	kw           *kwMatcher
@@ -103,6 +108,17 @@ func NewRedactorWithOptions(patterns []*regexp.Regexp, opts RedactorOptions) *Re
 		bufferSize:   4096,
 		maxOverlap:   defaultMaxOverlap,
 	}
+	r.compileRules()
+	return r
+}
+
+// newPlainRedactor builds a redactor that applies the same patterns and
+// shape checks with the simplest execution: each rule whose keyword occurs
+// runs its pattern over the whole text. It is slower and is the reference
+// for the differential tests (the optimized engine must redact at least
+// what this one does).
+func newPlainRedactor(patterns []*regexp.Regexp) *Redactor {
+	r := &Redactor{patterns: patterns, plain: true, bufferSize: 4096, maxOverlap: defaultMaxOverlap}
 	r.compileRules()
 	return r
 }

@@ -191,3 +191,30 @@ func BenchmarkRedactBytesMixed1MiB(b *testing.B) {
 		_, _ = r.RedactBytes(data)
 	}
 }
+
+// The same payloads through the plain reference engine (keyword gate, then
+// each pattern over the whole text): what a design without line windows
+// and keyword anchoring costs.
+func BenchmarkPlainRedactJSONMixed1MiB(b *testing.B) {
+	data := buildMixedJSON(mixedBenchSize)
+	r := newPlainRedactor(PatternsToRegexps(BuiltInPatterns))
+	quietLogs(b)
+	b.SetBytes(int64(len(data)))
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if _, _, err := r.RedactJSON(data); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func BenchmarkPlainRedactTextMixed1MiB(b *testing.B) {
+	text := buildMixedText(mixedBenchSize)
+	r := newPlainRedactor(PatternsToRegexps(BuiltInPatterns))
+	quietLogs(b)
+	b.SetBytes(int64(len(text)))
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		_ = r.RedactText(text)
+	}
+}
