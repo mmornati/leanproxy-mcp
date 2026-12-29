@@ -4,7 +4,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
-	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -34,30 +33,15 @@ func TestStory_14_1_MetricsEndpoint_JSONShape(t *testing.T) {
 servers: []
 `)
 
-	pidFile := filepath.Join(testDir, "leanproxy.pid")
-	logFile := filepath.Join(testDir, "leanproxy.log")
-	persistLog := "/tmp/leanproxy-e2e-metrics.log"
-	if err := startServe(t, []string{
-		"--config", configPath,
-		"--listen", "127.0.0.1:0",
+	p := startGateway(t, configPath,
 		"--metrics-bind", fmt.Sprintf("127.0.0.1:%d", port),
 		"--dashboard-bind", "off",
-		"--upstream", "http://127.0.0.1:1",
-	}, pidFile, logFile); err != nil {
-		t.Fatalf("failed to start serve: %v", err)
-	}
-	defer stopServe(t, pidFile, logFile)
-	defer func() {
-		if data, err := os.ReadFile(logFile); err == nil {
-			os.WriteFile(persistLog, data, 0644)
-		}
-	}()
+	)
 
 	url := fmt.Sprintf("http://127.0.0.1:%d/metrics", port)
 	resp, body := waitForHTTP(t, url, 15*time.Second)
 	if resp.StatusCode != http.StatusOK {
-		log, _ := os.ReadFile(logFile)
-		t.Fatalf("GET /metrics returned %d, body=%s\nlog:\n%s", resp.StatusCode, body, string(log))
+		t.Fatalf("GET /metrics returned %d, body=%s\nlog:\n%s", resp.StatusCode, body, p.logs.String())
 	}
 
 	var parsed map[string]interface{}
@@ -96,18 +80,10 @@ func TestStory_14_1_MetricsEndpoint_DisabledByFlag(t *testing.T) {
 servers: []
 `)
 
-	pidFile := filepath.Join(testDir, "leanproxy.pid")
-	logFile := filepath.Join(testDir, "leanproxy.log")
-	if err := startServe(t, []string{
-		"--config", configPath,
-		"--listen", "127.0.0.1:0",
+	startGateway(t, configPath,
 		"--metrics-bind", "off",
 		"--dashboard-bind", "off",
-		"--upstream", "http://127.0.0.1:1",
-	}, pidFile, logFile); err != nil {
-		t.Fatalf("failed to start serve: %v", err)
-	}
-	defer stopServe(t, pidFile, logFile)
+	)
 
 	time.Sleep(2 * time.Second)
 
@@ -134,18 +110,10 @@ func TestStory_18_1_Dashboard_IndexHTML(t *testing.T) {
 servers: []
 `)
 
-	pidFile := filepath.Join(testDir, "leanproxy.pid")
-	logFile := filepath.Join(testDir, "leanproxy.log")
-	if err := startServe(t, []string{
-		"--config", configPath,
-		"--listen", "127.0.0.1:0",
+	startGateway(t, configPath,
 		"--metrics-bind", "off",
 		"--dashboard-bind", fmt.Sprintf("127.0.0.1:%d", port),
-		"--upstream", "http://127.0.0.1:1",
-	}, pidFile, logFile); err != nil {
-		t.Fatalf("failed to start serve: %v", err)
-	}
-	defer stopServe(t, pidFile, logFile)
+	)
 
 	resp, body := waitForHTTP(t, fmt.Sprintf("http://127.0.0.1:%d/", port), 10*time.Second)
 	if resp.StatusCode != http.StatusOK {
@@ -183,18 +151,10 @@ func TestStory_18_1_Dashboard_JSONAPI(t *testing.T) {
 servers: []
 `)
 
-	pidFile := filepath.Join(testDir, "leanproxy.pid")
-	logFile := filepath.Join(testDir, "leanproxy.log")
-	if err := startServe(t, []string{
-		"--config", configPath,
-		"--listen", "127.0.0.1:0",
+	startGateway(t, configPath,
 		"--metrics-bind", "off",
 		"--dashboard-bind", fmt.Sprintf("127.0.0.1:%d", port),
-		"--upstream", "http://127.0.0.1:1",
-	}, pidFile, logFile); err != nil {
-		t.Fatalf("failed to start serve: %v", err)
-	}
-	defer stopServe(t, pidFile, logFile)
+	)
 
 	resp, body := waitForHTTP(t, fmt.Sprintf("http://127.0.0.1:%d/api/dashboard/json", port), 10*time.Second)
 	if resp.StatusCode != http.StatusOK {
@@ -225,19 +185,11 @@ func TestStory_18_1_Dashboard_NonLoopbackRequiresToken(t *testing.T) {
 servers: []
 `)
 
-	pidFile := filepath.Join(testDir, "leanproxy.pid")
-	logFile := filepath.Join(testDir, "leanproxy.log")
-	if err := startServe(t, []string{
-		"--config", configPath,
-		"--listen", "127.0.0.1:0",
+	startGateway(t, configPath,
 		"--metrics-bind", "off",
 		"--dashboard-bind", fmt.Sprintf("0.0.0.0:%d", port),
 		"--dashboard-token", "supersecret-dashboard-token",
-		"--upstream", "http://127.0.0.1:1",
-	}, pidFile, logFile); err != nil {
-		t.Fatalf("failed to start serve: %v", err)
-	}
-	defer stopServe(t, pidFile, logFile)
+	)
 
 	// Wait for the dashboard to be up (using the token: issue #316 removed
 	// the loopback bypass, so an unauthenticated request no longer works
@@ -323,18 +275,10 @@ func TestStory_18_1_Dashboard_DisabledByFlag(t *testing.T) {
 servers: []
 `)
 
-	pidFile := filepath.Join(testDir, "leanproxy.pid")
-	logFile := filepath.Join(testDir, "leanproxy.log")
-	if err := startServe(t, []string{
-		"--config", configPath,
-		"--listen", "127.0.0.1:0",
+	startGateway(t, configPath,
 		"--metrics-bind", "off",
 		"--dashboard-bind", "off",
-		"--upstream", "http://127.0.0.1:1",
-	}, pidFile, logFile); err != nil {
-		t.Fatalf("failed to start serve: %v", err)
-	}
-	defer stopServe(t, pidFile, logFile)
+	)
 
 	time.Sleep(2 * time.Second)
 	resp, err := http.Get(fmt.Sprintf("http://127.0.0.1:%d/", port))
@@ -358,18 +302,10 @@ func TestStory_18_2_Drilldown_ServersEndpoint(t *testing.T) {
 servers: []
 `)
 
-	pidFile := filepath.Join(testDir, "leanproxy.pid")
-	logFile := filepath.Join(testDir, "leanproxy.log")
-	if err := startServe(t, []string{
-		"--config", configPath,
-		"--listen", "127.0.0.1:0",
+	startGateway(t, configPath,
 		"--metrics-bind", "off",
 		"--dashboard-bind", fmt.Sprintf("127.0.0.1:%d", port),
-		"--upstream", "http://127.0.0.1:1",
-	}, pidFile, logFile); err != nil {
-		t.Fatalf("failed to start serve: %v", err)
-	}
-	defer stopServe(t, pidFile, logFile)
+	)
 
 	resp, body := waitForHTTP(t, fmt.Sprintf("http://127.0.0.1:%d/api/dashboard/servers", port), 10*time.Second)
 	if resp.StatusCode != http.StatusOK {
@@ -383,7 +319,7 @@ servers: []
 }
 
 // Story 20.12 (issue #316): dashboard & metrics hardening. A non-loopback
-// bind without a token refuses to start the whole `serve` process, rather
+// bind without a token refuses to start the whole proxy, rather
 // than just skipping the endpoint with a warning.
 
 func TestStory_20_12_Dashboard_NonLoopbackBindRefusesWithoutToken(t *testing.T) {
@@ -399,9 +335,8 @@ servers: []
 `)
 
 	stdout, stderr, exitCode := runBinaryWithTimeout([]string{
-		"serve",
+		"server", "run", "--http", "127.0.0.1:0",
 		"--config", configPath,
-		"--listen", "127.0.0.1:0",
 		"--metrics-bind", "off",
 		"--dashboard-bind", fmt.Sprintf("0.0.0.0:%d", port),
 	}, 10*time.Second)
@@ -427,9 +362,8 @@ servers: []
 `)
 
 	stdout, stderr, exitCode := runBinaryWithTimeout([]string{
-		"serve",
+		"server", "run", "--http", "127.0.0.1:0",
 		"--config", configPath,
-		"--listen", "127.0.0.1:0",
 		"--dashboard-bind", "off",
 		"--metrics-bind", fmt.Sprintf("0.0.0.0:%d", port),
 	}, 10*time.Second)
@@ -454,19 +388,11 @@ func TestStory_20_12_Metrics_TokenRequired(t *testing.T) {
 servers: []
 `)
 
-	pidFile := filepath.Join(testDir, "leanproxy.pid")
-	logFile := filepath.Join(testDir, "leanproxy.log")
-	if err := startServe(t, []string{
-		"--config", configPath,
-		"--listen", "127.0.0.1:0",
+	startGateway(t, configPath,
 		"--metrics-bind", fmt.Sprintf("127.0.0.1:%d", port),
 		"--metrics-token", "metricssecret-token-0123",
 		"--dashboard-bind", "off",
-		"--upstream", "http://127.0.0.1:1",
-	}, pidFile, logFile); err != nil {
-		t.Fatalf("failed to start serve: %v", err)
-	}
-	defer stopServe(t, pidFile, logFile)
+	)
 
 	url := fmt.Sprintf("http://127.0.0.1:%d/metrics", port)
 
@@ -493,25 +419,4 @@ servers: []
 	if resp2.StatusCode != http.StatusOK {
 		t.Errorf("status with token = %d, want 200", resp2.StatusCode)
 	}
-}
-
-// stopServe reads the pidfile written by startServe and sends SIGTERM.
-// Used as the deferred cleanup so tests don't leave orphan processes.
-func stopServe(t *testing.T, pidFile, logFile string) {
-	t.Helper()
-	data, err := os.ReadFile(pidFile)
-	if err != nil {
-		return
-	}
-	var pid int
-	if _, err := fmt.Sscanf(string(data), "%d", &pid); err != nil || pid == 0 {
-		return
-	}
-	proc, err := os.FindProcess(pid)
-	if err != nil {
-		return
-	}
-	_ = proc.Signal(os.Interrupt)
-	time.Sleep(300 * time.Millisecond)
-	_ = proc.Kill()
 }

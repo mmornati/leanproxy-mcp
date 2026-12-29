@@ -1,10 +1,8 @@
 package e2e
 
 import (
-	"bufio"
 	"encoding/json"
 	"fmt"
-	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -257,107 +255,49 @@ func TestServerLifecycle_Stdio(t *testing.T) {
 	}
 }
 
-func TestServerLifecycle_Serve(t *testing.T) {
-	binDir := t.TempDir()
-	proxyBin, fakeBin := buildLifecycleBinaries(t, binDir)
-	dir := t.TempDir()
-	prefix := fmt.Sprintf("lcs%d", os.Getpid())
+// TestServerLifecycle_StreamableHTTP: `server run --http` accepts clients at
+// once although one upstream hangs and one is slow, and respawns a killed
+// child with exactly one new handshake.
+func TestServerLifecycle_StreamableHTTP(t *testing.T) {
+	proxyBin, fakeBin := buildLifecycleBinaries(t, t.TempDir())
+	prefix := fmt.Sprintf("lch%d", os.Getpid())
 	ok := prefix + "ok"
-	cfg := writeLifecycleConfig(t, dir, prefix, fakeBin)
-	addr := fmt.Sprintf("127.0.0.1:%d", freePort(t))
+	cfg := writeLifecycleConfig(t, t.TempDir(), prefix, fakeBin)
 
-	logs := &syncBuffer{}
-	cmd := exec.Command(proxyBin, "serve", "--config", cfg, "--listen", addr, "--metrics-bind", "off", "--dashboard-bind", "off")
-	cmd.Env = append(os.Environ(), "LEANPROXY_CONFIG="+cfg)
-	cmd.Stdout = logs
-	cmd.Stderr = logs
-	start := time.Now()
-	if err := cmd.Start(); err != nil {
-		t.Fatalf("start serve: %v", err)
-	}
-	t.Cleanup(func() {
-		_ = cmd.Process.Signal(syscall.SIGTERM)
-		done := make(chan struct{})
-		go func() { _ = cmd.Wait(); close(done) }()
-		select {
-		case <-done:
-		case <-time.After(15 * time.Second):
-			_ = cmd.Process.Kill()
-			<-done
-		}
-		if t.Failed() {
-			t.Logf("serve logs:\n%s", logs.String())
-		}
+	var p *httpProxy
+	var c *protoClient
+	d := timed(func() {
+		p = startHTTPProxy(t, proxyBin, cfg, nil)
+		_, c = newHTTPProto(t, p.url)
+		protoInitialize(t, c, "2025-06-18")
 	})
+	if d > lifecycleFast {
+		t.Fatalf("start and initialize took %v", d)
+	}
+	t.Logf("started and initialized in %v", d)
 
-	var conn net.Conn
-	for {
-		c, err := net.DialTimeout("tcp", addr, 100*time.Millisecond)
-		if err == nil {
-			conn = c
-			break
-		}
-		if time.Since(start) > lifecycleFast {
-			t.Fatalf("serve did not accept connections within %v: %v", lifecycleFast, err)
-		}
-		time.Sleep(10 * time.Millisecond)
+	stats := func() protoMsg {
+		return c.call("tools/call", map[string]interface{}{"name": ok + ".stats", "arguments": map[string]string{}})
 	}
-	defer conn.Close()
-	t.Logf("serve accepted a connection %v after start", time.Since(start))
-	if _, err := conn.Write(serveAuthLine()); err != nil {
-		t.Fatalf("authenticate: %v", err)
+	m := stats()
+	if m.Error != nil {
+		t.Fatalf("stats: %s", m.raw)
 	}
-
-	reader := bufio.NewReader(conn)
-	call := func(id int, tool string, args interface{}) map[string]json.RawMessage {
-		t.Helper()
-		req, _ := json.Marshal(map[string]interface{}{"jsonrpc": "2.0", "id": id, "method": "tools/call",
-			"params": map[string]interface{}{"name": tool, "arguments": args}})
-		_ = conn.SetDeadline(time.Now().Add(30 * time.Second))
-		if _, err := conn.Write(append(req, '\n')); err != nil {
-			t.Fatalf("write: %v", err)
-		}
-		line, err := reader.ReadBytes('\n')
-		if err != nil {
-			t.Fatalf("read: %v", err)
-		}
-		var resp map[string]json.RawMessage
-		if err := json.Unmarshal(line, &resp); err != nil {
-			t.Fatalf("invalid response %s: %v", line, err)
-		}
-		return resp
-	}
-
-	// The healthy server's tools become routable once the background
-	// refresh has seen them (nothing was cached for this server before).
-	var resp map[string]json.RawMessage
-	deadline := time.Now().Add(20 * time.Second)
-	for id := 1; ; id++ {
-		resp = call(id, ok+".stats", map[string]interface{}{})
-		if resp["error"] == nil {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatalf("%s never became routable: %s", ok, resp["error"])
-		}
-		time.Sleep(50 * time.Millisecond)
-	}
-	oldPID := fakePID(t, resp["result"])
+	oldPID := fakePID(t, m.Result)
 	if err := syscall.Kill(oldPID, syscall.SIGKILL); err != nil {
 		t.Fatalf("kill %d: %v", oldPID, err)
 	}
-	deadline = time.Now().Add(20 * time.Second)
-	for id := 100; ; id++ {
-		resp = call(id, ok+".stats", map[string]interface{}{})
-		if resp["error"] == nil && fakePID(t, resp["result"]) != oldPID {
+	deadline := time.Now().Add(20 * time.Second)
+	for {
+		if m = stats(); m.Error == nil && fakePID(t, m.Result) != oldPID {
 			break
 		}
 		if time.Now().After(deadline) {
-			t.Fatalf("no call succeeded on a respawned child: %v", resp)
+			t.Fatalf("no call succeeded on a respawned child: %s", m.raw)
 		}
 		time.Sleep(50 * time.Millisecond)
 	}
-	if n := initializeCount(logs.String(), ok); n != 2 {
+	if n := initializeCount(p.logs.String(), ok); n != 2 {
 		t.Fatalf("%s: %d initialize handshakes, want 2 (one per process generation)", ok, n)
 	}
 }

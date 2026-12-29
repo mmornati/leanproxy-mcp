@@ -1,23 +1,18 @@
 package e2e
 
 import (
-	"bufio"
 	"encoding/json"
 	"fmt"
-	"net"
 	"net/http"
 	"net/http/httptest"
-	"os"
-	"os/exec"
 	"strings"
-	"syscall"
 	"testing"
 	"time"
 )
 
 // End-to-end coverage for issue #321: in-session dedup of repeated results,
 // and optional local-LLM summarization, on the real binary, through
-// `server run --stdio` and `server run --http`, plus `serve`.
+// `server run --stdio` and `server run --http`.
 
 const governorDedupOn = `response:
   enabled: true
@@ -166,63 +161,5 @@ func TestResponseGovernorSummarize_TimeoutFallsBackToTruncation(t *testing.T) {
 	}
 	if !strings.Contains(text, "tokens omitted — call read_result with id=") {
 		t.Fatalf("expected the ordinary truncation fallback: %.300q", text)
-	}
-}
-
-func TestResponseGovernorDedup_Serve(t *testing.T) {
-	proxyBin, bigBin := buildGovernorBinaries(t)
-	cfg := writeGovernorConfig(t, bigBin, governorDedupOn)
-	addr := fmt.Sprintf("127.0.0.1:%d", freePort(t))
-	logs := &syncBuffer{}
-	cmd := exec.Command(proxyBin, "serve", "--config", cfg, "--listen", addr, "--metrics-bind", "off", "--dashboard-bind", "off")
-	cmd.Env = append(os.Environ(), "HOME="+t.TempDir())
-	cmd.Stdout, cmd.Stderr = logs, logs
-	if err := cmd.Start(); err != nil {
-		t.Fatalf("start serve: %v", err)
-	}
-	t.Cleanup(func() {
-		_ = cmd.Process.Signal(syscall.SIGTERM)
-		done := make(chan struct{})
-		go func() { _ = cmd.Wait(); close(done) }()
-		select {
-		case <-done:
-		case <-time.After(15 * time.Second):
-			_ = cmd.Process.Kill()
-			<-done
-		}
-		if t.Failed() {
-			t.Logf("serve logs:\n%s", logs.String())
-		}
-	})
-	waitForPort(t, addr)
-	conn, err := net.DialTimeout("tcp", addr, 5*time.Second)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = conn.Close() })
-	if _, err := conn.Write(serveAuthLine()); err != nil {
-		t.Fatal(err)
-	}
-	r := bufio.NewReaderSize(conn, 1<<20)
-	c := &protoClient{t: t,
-		send: func(b []byte) error { _, err := conn.Write(b); return err },
-		next: func(d time.Duration) (string, bool) {
-			_ = conn.SetReadDeadline(time.Now().Add(d))
-			line, err := r.ReadString('\n')
-			if err != nil {
-				return "", false
-			}
-			return strings.TrimRight(line, "\n"), true
-		},
-	}
-	protoInitialize(t, c, "2025-06-18")
-
-	r1 := decodeToolResult(t, govViaNamespaced(c, "big", "big_text"))
-	if len(r1.Content) < 1 || strings.Contains(r1.Content[0].Text, "identical to the result of") {
-		t.Fatalf("first call: %+v", r1)
-	}
-	r2 := decodeToolResult(t, govViaNamespaced(c, "big", "big_text"))
-	if !strings.Contains(r2.Content[0].Text, "identical to the result of") {
-		t.Fatalf("dedup must behave the same under serve: %+v", r2)
 	}
 }

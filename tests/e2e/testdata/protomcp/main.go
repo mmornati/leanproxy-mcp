@@ -76,7 +76,7 @@ type peer struct {
 	lastCancel string
 	caps       json.RawMessage
 	// listRelay lists the relay tools in tools/list (--list-relay-tools),
-	// so a router-based front end (serve) can route them.
+	// so the unknown-tool policy lets them through.
 	listRelay bool
 }
 

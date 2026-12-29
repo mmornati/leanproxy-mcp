@@ -1,15 +1,12 @@
 package e2e
 
 import (
-	"bufio"
 	"encoding/json"
 	"fmt"
-	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
-	"syscall"
 	"testing"
 	"time"
 )
@@ -409,110 +406,51 @@ func TestProtocolUpgrade_Stdio(t *testing.T) {
 	})
 }
 
-// TestProtocolUpgrade_Serve drives the same features through `serve`, plus
-// its simple gateway mode's byte-faithful invoke_tool arguments.
-func TestProtocolUpgrade_Serve(t *testing.T) {
+// TestProtocolUpgrade_StreamableHTTP: two sessions that negotiated different
+// revisions, connected at once to `server run --http`.
+func TestProtocolUpgrade_StreamableHTTP(t *testing.T) {
 	proxyBin, fakeBin := buildProtoBinaries(t)
-	cfg, a, b := writeProtoConfig(t, fmt.Sprintf("ps%d", os.Getpid()), fakeBin)
-	addr := fmt.Sprintf("127.0.0.1:%d", freePort(t))
+	cfg, a, b := writeProtoConfig(t, fmt.Sprintf("ph%d", os.Getpid()), fakeBin)
+	p := startHTTPProxy(t, proxyBin, cfg, nil)
 
-	logs := &syncBuffer{}
-	cmd := exec.Command(proxyBin, "serve", "--config", cfg, "--listen", addr, "--metrics-bind", "off", "--dashboard-bind", "off")
-	cmd.Stdout = logs
-	cmd.Stderr = logs
-	if err := cmd.Start(); err != nil {
-		t.Fatalf("start serve: %v", err)
-	}
-	t.Cleanup(func() {
-		_ = cmd.Process.Signal(syscall.SIGTERM)
-		done := make(chan struct{})
-		go func() { _ = cmd.Wait(); close(done) }()
-		select {
-		case <-done:
-		case <-time.After(15 * time.Second):
-			_ = cmd.Process.Kill()
-			<-done
-		}
-		if t.Failed() {
-			t.Logf("serve logs:\n%s", logs.String())
-		}
-	})
-	waitForPort(t, addr)
-
-	dial := func() *protoClient {
-		conn, err := net.DialTimeout("tcp", addr, 5*time.Second)
-		if err != nil {
-			t.Fatal(err)
-		}
-		t.Cleanup(func() { _ = conn.Close() })
-		if _, err := conn.Write(serveAuthLine()); err != nil {
-			t.Fatal(err)
-		}
-		// The auth line is a notification: no answer.
-		r := bufio.NewReader(conn)
-		return &protoClient{
-			t: t,
-			send: func(b []byte) error {
-				_, err := conn.Write(b)
-				return err
-			},
-			next: func(d time.Duration) (string, bool) {
-				_ = conn.SetReadDeadline(time.Now().Add(d))
-				line, err := r.ReadString('\n')
-				if err != nil {
-					return "", false
-				}
-				return strings.TrimRight(line, "\n"), true
-			},
-		}
-	}
-
-	modern, legacy := dial(), dial()
+	modernH, modern := newHTTPProto(t, p.url)
+	legacyH, legacy := newHTTPProto(t, p.url)
 	if res := protoInitialize(t, modern, "2025-06-18"); string(res["protocolVersion"]) != `"2025-06-18"` || !strings.Contains(string(res["capabilities"]), `"resources":{"subscribe":true,"listChanged":true}`) {
-		t.Fatalf("serve initialize = %v", res)
+		t.Fatalf("initialize = %v", res)
 	}
 	if res := protoInitialize(t, legacy, "2024-11-05"); string(res["protocolVersion"]) != `"2024-11-05"` {
-		t.Fatalf("serve legacy initialize = %v", res)
+		t.Fatalf("legacy initialize = %v", res)
 	}
+	modernH.openGet()
+	legacyH.openGet()
 
 	rl := modern.call("resources/list", nil)
 	if !strings.Contains(rl.raw, `leanproxy://`+a+`/file:///`+a+`/notes.txt`) || !strings.Contains(rl.raw, `leanproxy://`+b+`/file:///`+b+`/big.txt`) {
-		t.Fatalf("serve resources/list = %s", rl.raw)
+		t.Fatalf("resources/list = %s", rl.raw)
 	}
-	// Read twice: never answered from a cache (each read reaches the
-	// upstream; both are redacted).
+	// Read twice: both answers are redacted.
 	for i := 0; i < 2; i++ {
 		rr := modern.call("resources/read", map[string]string{"uri": "leanproxy://" + a + "/file:///" + a + "/notes.txt"})
 		if rr.Error != nil || !strings.Contains(rr.raw, "from "+a) || strings.Contains(rr.raw, protoAWSKey) {
-			t.Fatalf("serve resources/read = %s", rr.raw)
+			t.Fatalf("resources/read = %s", rr.raw)
 		}
 	}
 	pg := legacy.call("prompts/get", map[string]interface{}{"name": a + ".greet", "arguments": map[string]string{"who": "Bob"}})
 	if pg.Error != nil || !strings.Contains(pg.raw, "Hello Bob from "+a) {
-		t.Fatalf("serve prompts/get = %s", pg.raw)
+		t.Fatalf("prompts/get = %s", pg.raw)
 	}
 
-	// Simple gateway mode relays invoke_tool arguments byte for byte
-	// (#307 carry-over: they used to go through a map and lose precision).
-	inv := modern.call("invoke_tool", json.RawMessage(`{"server_name":"`+a+`","tool_name":"echo","arguments":{"id":9007199254740993}}`))
-	deadline := time.Now().Add(20 * time.Second)
-	for inv.Error != nil && time.Now().Before(deadline) {
-		// The server's tools become known to the router after its first
-		// background refresh.
-		time.Sleep(100 * time.Millisecond)
-		inv = modern.call("invoke_tool", json.RawMessage(`{"server_name":"`+a+`","tool_name":"echo","arguments":{"id":9007199254740993}}`))
+	// Arguments and rich results are relayed without losing precision.
+	inv := modern.call("tools/call", json.RawMessage(`{"name":"invoke_tool","arguments":{"server":"`+a+`","tool":"echo","arguments":{"id":9007199254740993}}}`))
+	if inv.Error != nil || !strings.Contains(inv.raw, `9007199254740993`) {
+		t.Fatalf("invoke_tool = %s", inv.raw)
 	}
-	if inv.Error != nil || !strings.Contains(inv.raw, `9007199254740993`) || strings.Contains(inv.raw, `9007199254740992`) {
-		t.Fatalf("serve invoke_tool = %s", inv.raw)
-	}
-
-	// A routed backend tool call keeps big integers and rich results.
 	tc := modern.call("tools/call", map[string]interface{}{"name": b + ".rich", "arguments": map[string]interface{}{}})
 	if tc.Error != nil || !strings.Contains(tc.raw, `"structuredContent":{"id":9007199254740993`) || !strings.Contains(tc.raw, `"type":"resource_link"`) || strings.Contains(tc.raw, protoAWSKey) {
-		t.Fatalf("serve tools/call rich = %s", tc.raw)
+		t.Fatalf("tools/call rich = %s", tc.raw)
 	}
 
-	// The list change is pushed to every initialized connection.
+	// The list change is pushed to every initialized session.
 	modern.call("tools/call", map[string]interface{}{"name": b + ".notify_resources", "arguments": map[string]interface{}{}})
 	if !modern.waitNote("notifications/resources/list_changed", 10*time.Second) || !legacy.waitNote("notifications/resources/list_changed", 10*time.Second) {
 		t.Fatalf("list_changed not pushed: modern %v legacy %v", modern.notes, legacy.notes)

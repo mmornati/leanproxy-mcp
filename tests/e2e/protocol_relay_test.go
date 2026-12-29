@@ -1,15 +1,11 @@
 package e2e
 
 import (
-	"bufio"
 	"encoding/json"
 	"fmt"
-	"net"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
-	"syscall"
 	"testing"
 	"time"
 )
@@ -110,15 +106,11 @@ func protoInitializeWith(t *testing.T, c *protoClient, caps map[string]interface
 }
 
 // relayFrontEnd builds the tools/call params that invoke a protomcp tool:
-// through invoke_tool on stdio, through the namespaced tool name on serve.
+// through invoke_tool on both front ends.
 type relayFrontEnd func(server, tool string) map[string]interface{}
 
 func viaInvokeTool(server, tool string) map[string]interface{} {
 	return map[string]interface{}{"name": "invoke_tool", "arguments": map[string]interface{}{"server": server, "tool": tool}}
-}
-
-func viaNamespacedTool(server, tool string) map[string]interface{} {
-	return map[string]interface{}{"name": server + "." + tool, "arguments": map[string]interface{}{}}
 }
 
 // call invokes tool on server, with _meta when meta is set.
@@ -332,85 +324,4 @@ func TestProtocolRelay_Stdio(t *testing.T) {
 		protoInitializeWith(t, c, map[string]interface{}{})
 		checkIncapable(t, c, viaInvokeTool, a)
 	})
-}
-
-func TestProtocolRelay_Serve(t *testing.T) {
-	proxyBin, fakeBin := buildProtoBinaries(t)
-	cfg, a, b := writeRelayConfig(t, fmt.Sprintf("rv%d", os.Getpid()), fakeBin)
-	addr := fmt.Sprintf("127.0.0.1:%d", freePort(t))
-
-	logs := &syncBuffer{}
-	cmd := exec.Command(proxyBin, "serve", "--config", cfg, "--listen", addr, "--metrics-bind", "off", "--dashboard-bind", "off")
-	cmd.Stdout = logs
-	cmd.Stderr = logs
-	if err := cmd.Start(); err != nil {
-		t.Fatalf("start serve: %v", err)
-	}
-	t.Cleanup(func() {
-		_ = cmd.Process.Signal(syscall.SIGTERM)
-		done := make(chan struct{})
-		go func() { _ = cmd.Wait(); close(done) }()
-		select {
-		case <-done:
-		case <-time.After(15 * time.Second):
-			_ = cmd.Process.Kill()
-			<-done
-		}
-		if t.Failed() {
-			t.Logf("serve logs:\n%s", logs.String())
-		}
-	})
-	waitForPort(t, addr)
-
-	dial := func() *protoClient {
-		conn, err := net.DialTimeout("tcp", addr, 5*time.Second)
-		if err != nil {
-			t.Fatal(err)
-		}
-		t.Cleanup(func() { _ = conn.Close() })
-		if _, err := conn.Write(serveAuthLine()); err != nil {
-			t.Fatal(err)
-		}
-		r := bufio.NewReader(conn)
-		return &protoClient{
-			t: t,
-			send: func(b []byte) error {
-				_, err := conn.Write(b)
-				return err
-			},
-			next: func(d time.Duration) (string, bool) {
-				_ = conn.SetReadDeadline(time.Now().Add(d))
-				line, err := r.ReadString('\n')
-				if err != nil {
-					return "", false
-				}
-				return strings.TrimRight(line, "\n"), true
-			},
-		}
-	}
-
-	capable, incapable := dial(), dial()
-	protoInitializeWith(t, capable, relayCaps)
-	protoInitializeWith(t, incapable, map[string]interface{}{})
-
-	// The relay tools become routable after the first background refresh.
-	deadline := time.Now().Add(20 * time.Second)
-	for {
-		res := relayFrontEnd(viaNamespacedTool).call(capable, b, "client_caps", nil)
-		if res.Error == nil {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatalf("relay tools never routable: %s", res.raw)
-		}
-		time.Sleep(100 * time.Millisecond)
-	}
-
-	// While the capable client is idle, the incapable one's call must not
-	// be routed to it.
-	checkIncapable(t, incapable, viaNamespacedTool, a)
-	if n := len(requestsOf(capable, 0, "elicitation/create")); n != 0 {
-		t.Fatalf("another connection's elicitation reached the capable client (%d)", n)
-	}
-	checkRelay(t, capable, viaNamespacedTool, a, b)
 }

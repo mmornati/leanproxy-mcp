@@ -1,21 +1,14 @@
 package e2e
 
 import (
-	"bufio"
 	"encoding/json"
-	"fmt"
-	"net"
-	"os"
-	"os/exec"
 	"strings"
-	"syscall"
 	"testing"
-	"time"
 )
 
 // End-to-end coverage for issue #320 (field projection): the real binary
 // with the bigmcp upstream returning wide GitHub-like objects and arrays,
-// through `server run --stdio`, `server run --http` and `serve`:
+// through `server run --stdio` and `server run --http`:
 //
 //   - the github.* drop pack shrinks a 30-issue listing, keeps valid JSON
 //     and exact numbers, and adds a note and (2025-06-18) a resource_link;
@@ -81,8 +74,8 @@ func projLinks(r projToolResult) []string {
 }
 
 // projectionScenario runs the acceptance criteria on client c (a session
-// that negotiated 2025-06-18). withFields: the front end has invoke_tool.
-func projectionScenario(t *testing.T, c *protoClient, call governorFrontEnd, withFields bool) {
+// that negotiated 2025-06-18).
+func projectionScenario(t *testing.T, c *protoClient, call governorFrontEnd) {
 	t.Helper()
 	secret := "ghp_" + strings.Repeat("a1B2", 9)
 
@@ -189,9 +182,6 @@ func projectionScenario(t *testing.T, c *protoClient, call governorFrontEnd, wit
 		t.Fatalf("want a truncation marker, a projection note and 2 links: %+v", hr.Content[1:])
 	}
 
-	if !withFields {
-		return
-	}
 	// fields: applied, and not forwarded upstream.
 	f := decodeProjResult(t, c.call("tools/call", map[string]interface{}{"name": "invoke_tool", "arguments": map[string]interface{}{
 		"server": "big", "tool": "wide_issues", "arguments": map[string]interface{}{"state": "open"}, "fields": []string{"[].number", "[].labels[].name"}}}))
@@ -224,7 +214,7 @@ func TestResponseProjection_Stdio(t *testing.T) {
 	proxyBin, bigBin := buildGovernorBinaries(t)
 	c := startProtoStdio(t, proxyBin, writeGovernorConfig(t, bigBin, projectionOn))
 	protoInitialize(t, c, "2025-06-18")
-	projectionScenario(t, c, govViaInvoke, true)
+	projectionScenario(t, c, govViaInvoke)
 
 	// tools/list documents fields on invoke_tool while the governor is on.
 	tl := c.call("tools/list", nil)
@@ -261,7 +251,7 @@ func TestResponseProjection_StreamableHTTP(t *testing.T) {
 	_, other := newHTTPProto(t, p.url)
 	protoInitialize(t, c, "2025-06-18")
 	protoInitialize(t, other, "2025-06-18")
-	projectionScenario(t, c, govViaInvoke, true)
+	projectionScenario(t, c, govViaInvoke)
 
 	// Another session cannot read the full copy.
 	r := decodeProjResult(t, govViaInvoke(c, "big", "wide_issues"))
@@ -270,57 +260,4 @@ func TestResponseProjection_StreamableHTTP(t *testing.T) {
 	if !x.IsError {
 		t.Fatalf("another session read the full result: %+v", x)
 	}
-}
-
-func TestResponseProjection_Serve(t *testing.T) {
-	proxyBin, bigBin := buildGovernorBinaries(t)
-	cfg := writeGovernorConfig(t, bigBin, projectionOn)
-	addr := fmt.Sprintf("127.0.0.1:%d", freePort(t))
-	logs := &syncBuffer{}
-	cmd := exec.Command(proxyBin, "serve", "--config", cfg, "--listen", addr, "--metrics-bind", "off", "--dashboard-bind", "off")
-	cmd.Env = append(os.Environ(), "HOME="+t.TempDir())
-	cmd.Stdout, cmd.Stderr = logs, logs
-	if err := cmd.Start(); err != nil {
-		t.Fatalf("start serve: %v", err)
-	}
-	t.Cleanup(func() {
-		_ = cmd.Process.Signal(syscall.SIGTERM)
-		done := make(chan struct{})
-		go func() { _ = cmd.Wait(); close(done) }()
-		select {
-		case <-done:
-		case <-time.After(15 * time.Second):
-			_ = cmd.Process.Kill()
-			<-done
-		}
-		if t.Failed() {
-			t.Logf("serve logs:\n%s", logs.String())
-		}
-	})
-	waitForPort(t, addr)
-	conn, err := net.DialTimeout("tcp", addr, 5*time.Second)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = conn.Close() })
-	if _, err := conn.Write(serveAuthLine()); err != nil {
-		t.Fatal(err)
-	}
-	rd := bufio.NewReaderSize(conn, 1<<20)
-	c := &protoClient{t: t,
-		send: func(b []byte) error { _, err := conn.Write(b); return err },
-		next: func(d time.Duration) (string, bool) {
-			_ = conn.SetReadDeadline(time.Now().Add(d))
-			line, err := rd.ReadString('\n')
-			if err != nil {
-				return "", false
-			}
-			return strings.TrimRight(line, "\n"), true
-		},
-	}
-	protoInitialize(t, c, "2025-06-18")
-	// serve's gateway has no real invoke_tool (it answers a forwarding
-	// stub, before and after this change), so fields is not exercised
-	// there; configured projections behave the same.
-	projectionScenario(t, c, govViaNamespaced, false)
 }

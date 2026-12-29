@@ -143,18 +143,6 @@ func TestServer_AddCommand(t *testing.T) {
 	t.Logf("Exit code: %d, stderr: %s", exitCode, stderr)
 }
 
-func TestServe_BasicStart(t *testing.T) {
-	if testing.Short() {
-		t.Skip("Skipping in short mode")
-	}
-
-	if !binaryAvailable() {
-		t.Skip("Binary not in tests/e2e/")
-	}
-
-	t.Skip("Skipping serve test - requires running server")
-}
-
 func TestCache_Commands(t *testing.T) {
 	if !binaryAvailable() {
 		t.Skip("Binary not in tests/e2e/")
