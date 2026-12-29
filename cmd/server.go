@@ -755,9 +755,7 @@ func runServerRun(cmd *cobra.Command, args []string) error {
 	// default (built-in patterns when there is no bouncer block).
 	firewall := mcp.NewFirewall(cfg.Bouncer, cfg.Injection)
 
-	// Response cache (issue #299), off by default. It MUST be installed
-	// outermost, ahead of the firewall middlewares: see the ordering
-	// explanation on mcp.ResponseCache.
+	// Response cache (issue #299), off by default.
 	respCache := mcp.NewResponseCache(cfg.ResponseCache)
 	respCache.SetToolSource(handler)
 
@@ -772,7 +770,14 @@ func runServerRun(cmd *cobra.Command, args []string) error {
 	// Call log: the last tool calls (who, what, how long, how it ended),
 	// for the dashboard. In memory only, never arguments or results.
 	callLog := mcp.NewCallLog(0)
-	handler.Use(tracedMiddlewares(handler, respCache, firewall, pins, pol, gov, handler.CallLogMiddleware(callLog))...)
+	handler.Use(mcp.Pipeline{
+		CallLog:  callLog,
+		Governor: gov,
+		Pins:     pins,
+		Policy:   pol,
+		Cache:    respCache,
+		Firewall: firewall,
+	}.Middlewares(handler)...)
 	// Code mode (#325, experimental, -tags codemode only): innermost, so
 	// execute_code itself and every tool call its program makes pass
 	// every stage above.

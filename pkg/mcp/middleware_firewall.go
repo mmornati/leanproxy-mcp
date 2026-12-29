@@ -50,6 +50,16 @@ func (f *Firewall) Middlewares() []Middleware {
 	}
 }
 
+// stages returns Middlewares, in the same order, named and traced.
+func (f *Firewall) stages() []pipelineStage {
+	names := [...]string{"redact_response", "redact_request", "injection"}
+	out := make([]pipelineStage, 0, len(names))
+	for i, mw := range f.Middlewares() {
+		out = append(out, pipelineStage{names[i], Traced(names[i], mw)})
+	}
+	return out
+}
+
 // Summary is the one-line startup status of the firewall, e.g.
 // "redaction enabled, 42 patterns; injection disabled" or
 // "... ; injection enabled (requests and responses)".
