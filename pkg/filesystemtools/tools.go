@@ -3,6 +3,7 @@ package filesystemtools
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"io/fs"
@@ -10,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 )
 
 const (
@@ -20,6 +22,32 @@ const (
 	toolSearchFiles  = "search_files"
 	toolReadMultiple = "read_multiple_files"
 )
+
+const (
+	// maxInlineFileSize is how much of one file a read returns; a larger
+	// file is cut there and reported with "truncated": true.
+	maxInlineFileSize = 1 << 20
+
+	// MaxReadMultiplePaths caps how many paths one read_multiple_files call
+	// accepts. A longer list is rejected outright rather than silently cut.
+	MaxReadMultiplePaths = 50
+	// maxReadMultipleBytes caps the total content one read_multiple_files
+	// call returns; files past the budget are reported in "errors".
+	maxReadMultipleBytes = 8 << 20
+
+	// MaxSearchMatches, MaxSearchEntries and searchBudget bound one
+	// search_files call by matches returned, directory entries visited and
+	// wall-clock time. Hitting any of them sets "truncated": true.
+	MaxSearchMatches = 1000
+	MaxSearchEntries = 100000
+	searchBudget     = 10 * time.Second
+)
+
+// writeTools are the tools that mutate the filesystem. They are neither
+// advertised nor callable while the client is read-only.
+var writeTools = map[string]bool{
+	toolWriteFile: true,
+}
 
 type ToolDefinition struct {
 	Name        string          `json:"name"`
@@ -41,12 +69,34 @@ func init() {
 }
 
 type FilesystemClient struct {
-	logger *slog.Logger
-	root   *os.Root
-	roots  []string
+	logger   *slog.Logger
+	root     *os.Root
+	roots    []string
+	readOnly bool
 }
 
+// Options tunes a FilesystemClient.
+type Options struct {
+	// ReadOnly disables every tool that mutates the filesystem (write_file):
+	// such tools are neither advertised nor callable. Defaults to true: the
+	// server only becomes able to write when an operator explicitly opts out
+	// via LEANPROXY_FILESYSTEM_READ_ONLY=false.
+	ReadOnly bool
+}
+
+// DefaultOptions returns the safe defaults: read-only.
+func DefaultOptions() Options {
+	return Options{ReadOnly: true}
+}
+
+// NewFilesystemClient builds a client with DefaultOptions, i.e. read-only.
 func NewFilesystemClient(logger *slog.Logger, allowedRoots []string) (*FilesystemClient, error) {
+	return NewFilesystemClientWithOptions(logger, allowedRoots, DefaultOptions())
+}
+
+// NewFilesystemClientWithOptions builds a client rooted at the first allowed
+// root.
+func NewFilesystemClientWithOptions(logger *slog.Logger, allowedRoots []string, opts Options) (*FilesystemClient, error) {
 	if len(allowedRoots) == 0 {
 		return nil, fmt.Errorf("filesystem.allowed_roots is required — set at least one allowed root directory in config")
 	}
@@ -70,13 +120,20 @@ func NewFilesystemClient(logger *slog.Logger, allowedRoots []string) (*Filesyste
 	logger.Info("filesystem client initialized",
 		"allowed_roots", roots,
 		"primary_root", rootDir,
+		"read_only", opts.ReadOnly,
 	)
 
 	return &FilesystemClient{
-		logger: logger,
-		root:   r,
-		roots:  roots,
+		logger:   logger,
+		root:     r,
+		roots:    roots,
+		readOnly: opts.ReadOnly,
 	}, nil
+}
+
+// IsReadOnly reports whether the write tools are disabled.
+func (c *FilesystemClient) IsReadOnly() bool {
+	return c.readOnly
 }
 
 func (c *FilesystemClient) AllowedRoots() []string {
@@ -88,10 +145,24 @@ func (c *FilesystemClient) Close() error {
 }
 
 func (c *FilesystemClient) GetTools() []ToolDefinition {
+	all := allTools()
+	if !c.readOnly {
+		return all
+	}
+	tools := make([]ToolDefinition, 0, len(all))
+	for _, tool := range all {
+		if !writeTools[tool.Name] {
+			tools = append(tools, tool)
+		}
+	}
+	return tools
+}
+
+func allTools() []ToolDefinition {
 	return []ToolDefinition{
 		{
 			Name:        toolReadFile,
-			Description: "Read the contents of a file. For files over 1MB, content is streamed. Path is resolved relative to the allowed roots.",
+			Description: "Read the contents of a regular file. Only the first 1MB is returned; a larger file is reported with truncated: true. Path is resolved relative to the allowed roots.",
 			InputSchema: json.RawMessage(`{
 				"type": "object",
 				"properties": {
@@ -102,7 +173,7 @@ func (c *FilesystemClient) GetTools() []ToolDefinition {
 		},
 		{
 			Name:        toolWriteFile,
-			Description: "Write content to a file. Creates parent directories if they don't exist. Path is resolved relative to the allowed roots.",
+			Description: "Write content to a regular file. Creates parent directories if they don't exist. Path is resolved relative to the allowed roots. Paths inside a .git directory, paths through symbolic links and non-regular files are refused.",
 			InputSchema: json.RawMessage(`{
 				"type": "object",
 				"properties": {
@@ -136,7 +207,7 @@ func (c *FilesystemClient) GetTools() []ToolDefinition {
 		},
 		{
 			Name:        toolSearchFiles,
-			Description: "Search for files matching a glob pattern within the allowed root.",
+			Description: "Search for files matching a glob pattern within the allowed root. Returns at most 1000 matches; truncated: true means the search stopped early.",
 			InputSchema: json.RawMessage(`{
 				"type": "object",
 				"properties": {
@@ -148,7 +219,7 @@ func (c *FilesystemClient) GetTools() []ToolDefinition {
 		},
 		{
 			Name:        toolReadMultiple,
-			Description: "Read multiple files in a single call. All paths are resolved relative to the allowed roots.",
+			Description: "Read multiple regular files in a single call (at most 50 paths). All paths are resolved relative to the allowed roots.",
 			InputSchema: json.RawMessage(`{
 				"type": "object",
 				"properties": {
@@ -166,7 +237,9 @@ func (c *FilesystemClient) GetTools() []ToolDefinition {
 
 func (c *FilesystemClient) CallTool(ctx context.Context, name string, args json.RawMessage) (interface{}, error) {
 	handler, ok := filesystemTools[name]
-	if !ok {
+	if !ok || (c.readOnly && writeTools[name]) {
+		// A write tool in read-only mode is reported exactly like a tool
+		// that does not exist: it is not part of this server's surface.
 		return nil, fmt.Errorf("unknown tool: %s", name)
 	}
 	return handler(ctx, args, c.root)
@@ -208,9 +281,99 @@ type ReadFileResult struct {
 	Truncated bool   `json:"truncated,omitempty"`
 }
 
-const maxInlineFileSize = 1 << 20 // 1MB - beyond this, we warn about streaming
+// openRegularFile opens cleanPath for reading only if it is a regular file.
+//
+// Opening a FIFO for reading blocks until a writer appears, a device node
+// can block or have side effects, and a socket cannot be opened at all, so
+// the type is checked with a stat before the open. The open itself is
+// non-blocking where the platform supports it and the type is checked again
+// on the open descriptor, which closes the window in which the path could be
+// swapped for a FIFO between the two.
+func openRegularFile(root *os.Root, cleanPath, displayPath string) (*os.File, fs.FileInfo, error) {
+	info, err := root.Stat(cleanPath)
+	if err != nil {
+		return nil, nil, fmt.Errorf("open file: %w", err)
+	}
+	if err := requireRegular(info, displayPath); err != nil {
+		return nil, nil, err
+	}
 
-func handleReadFile(ctx context.Context, args json.RawMessage, root *os.Root) (interface{}, error) {
+	// #nosec G304 -- the path is confined to the allowed root by os.Root
+	f, err := root.OpenFile(cleanPath, os.O_RDONLY|openNonblock, 0)
+	if err != nil {
+		return nil, nil, fmt.Errorf("open file: %w", err)
+	}
+	info, err = f.Stat()
+	if err == nil {
+		err = requireRegular(info, displayPath)
+	} else {
+		err = fmt.Errorf("stat file: %w", err)
+	}
+	if err != nil {
+		_ = f.Close()
+		return nil, nil, err
+	}
+	return f, info, nil
+}
+
+func requireRegular(info fs.FileInfo, displayPath string) error {
+	if info.IsDir() {
+		return fmt.Errorf("%q is a directory, not a file", displayPath)
+	}
+	if !info.Mode().IsRegular() {
+		return fmt.Errorf("%q is not a regular file (%s); only regular files can be read or written", displayPath, describeMode(info.Mode()))
+	}
+	return nil
+}
+
+func describeMode(mode fs.FileMode) string {
+	switch {
+	case mode&fs.ModeNamedPipe != 0:
+		return "named pipe"
+	case mode&fs.ModeSocket != 0:
+		return "socket"
+	case mode&fs.ModeCharDevice != 0:
+		return "character device"
+	case mode&fs.ModeDevice != 0:
+		return "block device"
+	case mode&fs.ModeSymlink != 0:
+		return "symbolic link"
+	case mode.IsDir():
+		return "directory"
+	default:
+		return "special file"
+	}
+}
+
+// readRegularFile returns at most limit bytes of a regular file.
+func readRegularFile(root *os.Root, cleanPath, displayPath string, limit int64) (ReadFileResult, error) {
+	f, info, err := openRegularFile(root, cleanPath, displayPath)
+	if err != nil {
+		return ReadFileResult{}, err
+	}
+	defer func() { _ = f.Close() }()
+
+	// Read limit+1 bytes: the size reported by stat can be stale (or zero,
+	// for generated files), so whether the content was cut is decided by
+	// what was actually read.
+	buf, err := io.ReadAll(io.LimitReader(f, limit+1))
+	if err != nil {
+		return ReadFileResult{}, fmt.Errorf("read file: %w", err)
+	}
+	truncated := int64(len(buf)) > limit
+	if truncated {
+		buf = buf[:limit]
+	}
+
+	return ReadFileResult{
+		Path:      cleanPath,
+		Content:   string(buf),
+		Size:      info.Size(),
+		Truncated: truncated,
+	}, nil
+}
+
+func handleReadFile(_ context.Context, args json.RawMessage, root *os.Root) (interface{}, error) {
 	var params struct {
 		Path string `json:"path"`
 	}
@@ -226,64 +389,11 @@ func handleReadFile(ctx context.Context, args json.RawMessage, root *os.Root) (i
 		return nil, err
 	}
 
-	f, err := root.Open(cleanPath)
+	result, err := readRegularFile(root, cleanPath, params.Path, maxInlineFileSize)
 	if err != nil {
-		return nil, fmt.Errorf("open file: %w", err)
+		return nil, err
 	}
-	defer f.Close()
-
-	info, err := f.Stat()
-	if err != nil {
-		return nil, fmt.Errorf("stat file: %w", err)
-	}
-
-	if info.IsDir() {
-		return nil, fmt.Errorf("%q is a directory, not a file", params.Path)
-	}
-
-	if info.Size() > maxInlineFileSize {
-		pr, pw := io.Pipe()
-		defer pr.Close()
-
-		go func() {
-			defer pw.Close()
-			select {
-			case <-ctx.Done():
-				pw.CloseWithError(ctx.Err())
-				return
-			default:
-			}
-			_, err := io.CopyN(pw, f, maxInlineFileSize)
-			if err != nil {
-				pw.CloseWithError(err)
-			}
-		}()
-
-		limitedReader := io.LimitReader(pr, maxInlineFileSize)
-		buf, readErr := io.ReadAll(limitedReader)
-		if readErr != nil {
-			return nil, fmt.Errorf("read file: %w", readErr)
-		}
-
-		return ReadFileResult{
-			Path:      cleanPath,
-			Content:   string(buf),
-			Size:      info.Size(),
-			Truncated: true,
-		}, nil
-	}
-
-	buf := make([]byte, info.Size())
-	_, err = io.ReadFull(f, buf)
-	if err != nil {
-		return nil, fmt.Errorf("read file: %w", err)
-	}
-
-	return ReadFileResult{
-		Path:    cleanPath,
-		Content: string(buf),
-		Size:    info.Size(),
-	}, nil
+	return result, nil
 }
 
 type WriteFileResult struct {
@@ -291,7 +401,83 @@ type WriteFileResult struct {
 	BytesWritten int64  `json:"bytes_written"`
 }
 
-func handleWriteFile(ctx context.Context, args json.RawMessage, root *os.Root) (interface{}, error) {
+// isGitDirName reports whether one path component names a git directory (or
+// the ".git" file of a worktree or submodule) on any filesystem this can run
+// on: macOS and Windows compare names case-insensitively, Windows also drops
+// trailing dots and spaces, exposes the 8.3 alias "GIT~1" and accepts
+// ".git::$INDEX_ALLOCATION" as a spelling of the same directory.
+func isGitDirName(component string) bool {
+	name := strings.ToLower(component)
+	if i := strings.IndexByte(name, ':'); i >= 0 {
+		name = name[:i]
+	}
+	name = strings.TrimRight(name, ". ")
+	return name == ".git" || name == "git~1"
+}
+
+// checkWritable decides whether write_file may create or replace cleanPath.
+//
+// Even with writes enabled, three things are refused:
+//
+//   - anything inside a ".git" directory. A file there (hooks/pre-commit,
+//     config with core.fsmonitor or core.sshCommand, ...) is executed by the
+//     user's next git command, so writing it is code execution;
+//   - a path that goes through a symbolic link, at any depth. os.Root already
+//     keeps links from leaving the root, but a link inside the root could
+//     still alias the path into ".git" (or anywhere else the textual checks
+//     here cannot see);
+//   - an existing target that is not a regular file (FIFO, device, socket,
+//     directory).
+//
+// The ".git" test is textual first, then repeated against the filesystem:
+// each existing component is compared (same device and inode) with a ".git"
+// entry in its own parent, which catches spellings only the filesystem
+// treats as equal, such as Unicode-ignorable characters on HFS+.
+func checkWritable(root *os.Root, cleanPath, displayPath string) error {
+	if cleanPath == "." {
+		return fmt.Errorf("%q is a directory, not a file", displayPath)
+	}
+
+	components := strings.Split(cleanPath, string(filepath.Separator))
+	for _, component := range components {
+		if isGitDirName(component) {
+			return fmt.Errorf("refusing to write %q: paths inside a .git directory are never writable", displayPath)
+		}
+	}
+
+	for i := range components {
+		prefix := filepath.Join(components[:i+1]...)
+		info, err := root.Lstat(prefix)
+		if errors.Is(err, fs.ErrNotExist) {
+			// Nothing below this point exists yet: it will be created as
+			// plain directories and a plain file, with names checked above.
+			return nil
+		}
+		if err != nil {
+			return fmt.Errorf("check path: %w", err)
+		}
+
+		if info.Mode()&fs.ModeSymlink != 0 {
+			return fmt.Errorf("refusing to write %q: %q is a symbolic link, and writes never go through symbolic links", displayPath, prefix)
+		}
+		if gitInfo, gitErr := root.Lstat(filepath.Join(filepath.Dir(prefix), ".git")); gitErr == nil && os.SameFile(info, gitInfo) {
+			return fmt.Errorf("refusing to write %q: paths inside a .git directory are never writable", displayPath)
+		}
+
+		last := i == len(components)-1
+		switch {
+		case !last && !info.IsDir():
+			return fmt.Errorf("refusing to write %q: %q is not a directory", displayPath, prefix)
+		case last:
+			if err := requireRegular(info, displayPath); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func handleWriteFile(_ context.Context, args json.RawMessage, root *os.Root) (interface{}, error) {
 	var params struct {
 		Path    string `json:"path"`
 		Content string `json:"content"`
@@ -308,6 +494,10 @@ func handleWriteFile(ctx context.Context, args json.RawMessage, root *os.Root) (
 		return nil, err
 	}
 
+	if err := checkWritable(root, cleanPath, params.Path); err != nil {
+		return nil, err
+	}
+
 	dir := filepath.Dir(cleanPath)
 	if dir != "." {
 		if err := root.MkdirAll(dir, 0755); err != nil {
@@ -315,15 +505,29 @@ func handleWriteFile(ctx context.Context, args json.RawMessage, root *os.Root) (
 		}
 	}
 
-	// Use root.Create then write content
-	f, err := root.Create(cleanPath)
+	// Non-blocking for the same reason as reads: should the target have been
+	// replaced by a FIFO since checkWritable looked, the open fails or
+	// returns at once instead of waiting for a reader.
+	// #nosec G302 G304 -- same mode os.Create uses (the umask applies); the path is confined by os.Root and vetted by checkWritable
+	f, err := root.OpenFile(cleanPath, os.O_WRONLY|os.O_CREATE|os.O_TRUNC|openNonblock, 0o666)
 	if err != nil {
 		return nil, fmt.Errorf("create file: %w", err)
 	}
-	defer f.Close()
+	defer func() { _ = f.Close() }()
+
+	info, err := f.Stat()
+	if err != nil {
+		return nil, fmt.Errorf("stat file: %w", err)
+	}
+	if err := requireRegular(info, params.Path); err != nil {
+		return nil, err
+	}
 
 	n, err := f.WriteString(params.Content)
 	if err != nil {
+		return nil, fmt.Errorf("write file: %w", err)
+	}
+	if err := f.Close(); err != nil {
 		return nil, fmt.Errorf("write file: %w", err)
 	}
 
@@ -345,7 +549,7 @@ type ListDirResult struct {
 	Entries []DirEntryResult `json:"entries"`
 }
 
-func handleListDir(ctx context.Context, args json.RawMessage, root *os.Root) (interface{}, error) {
+func handleListDir(_ context.Context, args json.RawMessage, root *os.Root) (interface{}, error) {
 	var params struct {
 		Path string `json:"path"`
 	}
@@ -363,8 +567,7 @@ func handleListDir(ctx context.Context, args json.RawMessage, root *os.Root) (in
 		return nil, err
 	}
 
-	fsys := root.FS()
-	info, err := fs.Stat(fsys, cleanPath)
+	info, err := root.Stat(cleanPath)
 	if err != nil {
 		return nil, fmt.Errorf("stat directory: %w", err)
 	}
@@ -372,7 +575,7 @@ func handleListDir(ctx context.Context, args json.RawMessage, root *os.Root) (in
 		return nil, fmt.Errorf("%q is not a directory", dirPath)
 	}
 
-	entries, err := fs.ReadDir(fsys, cleanPath)
+	entries, err := fs.ReadDir(root.FS(), filepath.ToSlash(cleanPath))
 	if err != nil {
 		return nil, fmt.Errorf("read directory: %w", err)
 	}
@@ -407,7 +610,7 @@ type FileInfoResult struct {
 	ModTime string `json:"mod_time"`
 }
 
-func handleFileInfo(ctx context.Context, args json.RawMessage, root *os.Root) (interface{}, error) {
+func handleFileInfo(_ context.Context, args json.RawMessage, root *os.Root) (interface{}, error) {
 	var params struct {
 		Path string `json:"path"`
 	}
@@ -423,13 +626,9 @@ func handleFileInfo(ctx context.Context, args json.RawMessage, root *os.Root) (i
 		return nil, err
 	}
 
-	f, err := root.Open(cleanPath)
-	if err != nil {
-		return nil, fmt.Errorf("open path: %w", err)
-	}
-	defer f.Close()
-
-	info, err := f.Stat()
+	// Stat, not open-then-fstat: opening a FIFO just to describe it would
+	// block until a writer appeared.
+	info, err := root.Stat(cleanPath)
 	if err != nil {
 		return nil, fmt.Errorf("stat: %w", err)
 	}
@@ -447,6 +646,10 @@ func handleFileInfo(ctx context.Context, args json.RawMessage, root *os.Root) (i
 type SearchFilesResult struct {
 	Pattern string   `json:"pattern"`
 	Files   []string `json:"files"`
+	// Truncated is true when the walk stopped before covering the whole
+	// tree: the match cap, the entry cap, the time budget or the caller's
+	// deadline was reached. More matching files may exist.
+	Truncated bool `json:"truncated"`
 }
 
 func handleSearchFiles(ctx context.Context, args json.RawMessage, root *os.Root) (interface{}, error) {
@@ -471,38 +674,70 @@ func handleSearchFiles(ctx context.Context, args json.RawMessage, root *os.Root)
 		return nil, err
 	}
 
-	// Walk the directory tree using fs.WalkDir on the root
-	fsys := root.FS()
-	var matches []string
-
-	err = fs.WalkDir(fsys, cleanRoot, func(path string, d fs.DirEntry, err error) error {
-		if err != nil {
-			return err
-		}
-		if d.IsDir() {
-			return nil
-		}
-		matched, matchErr := filepath.Match(params.Pattern, path)
-		if matchErr != nil {
-			return nil
-		}
-		if matched {
-			matches = append(matches, path)
-		}
-		return nil
+	result, err := searchFiles(ctx, root, cleanRoot, params.Pattern, searchLimits{
+		matches:  MaxSearchMatches,
+		entries:  MaxSearchEntries,
+		deadline: time.Now().Add(searchBudget),
 	})
 	if err != nil {
 		return nil, fmt.Errorf("search files: %w", err)
 	}
+	return result, nil
+}
 
-	if matches == nil {
-		matches = []string{}
+type searchLimits struct {
+	matches  int
+	entries  int
+	deadline time.Time
+}
+
+// searchFiles walks the tree under cleanRoot and collects the files whose
+// path matches pattern. The walk never follows symbolic links (WalkDir does
+// not descend into them, and os.Root would refuse one that leaves the root)
+// and stops, setting Truncated, as soon as one of the limits is reached, so
+// a search over a huge tree costs a bounded amount of time and memory.
+func searchFiles(ctx context.Context, root *os.Root, cleanRoot, pattern string, limits searchLimits) (SearchFilesResult, error) {
+	result := SearchFilesResult{Pattern: pattern, Files: []string{}}
+	walkRoot := filepath.ToSlash(cleanRoot)
+	visited := 0
+
+	err := fs.WalkDir(root.FS(), walkRoot, func(path string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			if path == walkRoot {
+				return walkErr
+			}
+			// An unreadable subdirectory hides its own contents; it does
+			// not invalidate what the rest of the tree has to offer.
+			if d != nil && d.IsDir() {
+				return fs.SkipDir
+			}
+			return nil
+		}
+
+		visited++
+		if visited > limits.entries || ctx.Err() != nil || time.Now().After(limits.deadline) {
+			result.Truncated = true
+			return fs.SkipAll
+		}
+
+		if d.IsDir() {
+			return nil
+		}
+		matched, matchErr := filepath.Match(pattern, path)
+		if matchErr != nil || !matched {
+			return nil
+		}
+		if len(result.Files) >= limits.matches {
+			result.Truncated = true
+			return fs.SkipAll
+		}
+		result.Files = append(result.Files, path)
+		return nil
+	})
+	if err != nil {
+		return SearchFilesResult{}, err
 	}
-
-	return SearchFilesResult{
-		Pattern: params.Pattern,
-		Files:   matches,
-	}, nil
+	return result, nil
 }
 
 type ReadMultipleResult struct {
@@ -525,81 +760,41 @@ func handleReadMultiple(ctx context.Context, args json.RawMessage, root *os.Root
 	if len(params.Paths) == 0 {
 		return nil, fmt.Errorf("'paths' is required and must be a non-empty array")
 	}
+	if len(params.Paths) > MaxReadMultiplePaths {
+		return nil, fmt.Errorf("too many paths: %d given, at most %d per call", len(params.Paths), MaxReadMultiplePaths)
+	}
 
 	files := make([]ReadFileResult, 0, len(params.Paths))
 	var fileErrors []FileError
+	remaining := int64(maxReadMultipleBytes)
 
 	for _, p := range params.Paths {
+		if err := ctx.Err(); err != nil {
+			fileErrors = append(fileErrors, FileError{Path: p, Error: fmt.Sprintf("not read: %v", err)})
+			continue
+		}
+		if remaining <= 0 {
+			fileErrors = append(fileErrors, FileError{Path: p, Error: fmt.Sprintf("not read: the %d byte budget of one call is used up", maxReadMultipleBytes)})
+			continue
+		}
+
 		cleanPath, err := resolvePathWithinRoots(p)
 		if err != nil {
 			fileErrors = append(fileErrors, FileError{Path: p, Error: err.Error()})
 			continue
 		}
 
-		f, err := root.Open(cleanPath)
+		limit := int64(maxInlineFileSize)
+		if remaining < limit {
+			limit = remaining
+		}
+		file, err := readRegularFile(root, cleanPath, p, limit)
 		if err != nil {
-			fileErrors = append(fileErrors, FileError{Path: p, Error: fmt.Sprintf("open: %v", err)})
+			fileErrors = append(fileErrors, FileError{Path: p, Error: err.Error()})
 			continue
 		}
-
-		info, err := f.Stat()
-		if err != nil {
-			f.Close()
-			fileErrors = append(fileErrors, FileError{Path: p, Error: fmt.Sprintf("stat: %v", err)})
-			continue
-		}
-
-		if info.IsDir() {
-			f.Close()
-			fileErrors = append(fileErrors, FileError{Path: p, Error: "is a directory"})
-			continue
-		}
-
-		if info.Size() > maxInlineFileSize {
-			pr, pw := io.Pipe()
-			go func() {
-				defer pw.Close()
-				defer f.Close()
-				select {
-				case <-ctx.Done():
-					pw.CloseWithError(ctx.Err())
-					return
-				default:
-				}
-				_, err := io.CopyN(pw, f, maxInlineFileSize)
-				if err != nil {
-					pw.CloseWithError(err)
-				}
-			}()
-
-			buf, readErr := io.ReadAll(io.LimitReader(pr, maxInlineFileSize))
-			pr.Close()
-			if readErr != nil {
-				fileErrors = append(fileErrors, FileError{Path: p, Error: fmt.Sprintf("read: %v", readErr)})
-				continue
-			}
-
-			files = append(files, ReadFileResult{
-				Path:      cleanPath,
-				Content:   string(buf),
-				Size:      info.Size(),
-				Truncated: true,
-			})
-		} else {
-			buf := make([]byte, info.Size())
-			_, err = io.ReadFull(f, buf)
-			f.Close()
-			if err != nil {
-				fileErrors = append(fileErrors, FileError{Path: p, Error: fmt.Sprintf("read: %v", err)})
-				continue
-			}
-
-			files = append(files, ReadFileResult{
-				Path:    cleanPath,
-				Content: string(buf),
-				Size:    info.Size(),
-			})
-		}
+		remaining -= int64(len(file.Content))
+		files = append(files, file)
 	}
 
 	result := ReadMultipleResult{

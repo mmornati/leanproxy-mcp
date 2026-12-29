@@ -3,6 +3,7 @@ package bouncer
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"io"
 	"strings"
 	"testing"
@@ -66,37 +67,42 @@ func TestRedactStreamSecretAtEveryOffset(t *testing.T) {
 		}
 	}
 
+	// One subtest per read size and secret, in parallel: the cases are
+	// independent and there are many of them.
 	for _, readSize := range []int{1, 7, 4096} {
-		for _, secret := range boundarySecrets {
-			for _, offset := range offsets {
-				// 1-byte reads are the slow path; only exercise them where
-				// the boundary logic can actually differ.
-				if readSize == 1 && offset%211 == 0 {
-					continue
-				}
-				payload := bytes.Repeat(filler, offset)
-				payload = append(payload, secret...)
-				payload = append(payload, bytes.Repeat(filler, 300)...)
+		for si, secret := range boundarySecrets {
+			t.Run(fmt.Sprintf("read%d/secret%d", readSize, si), func(t *testing.T) {
+				t.Parallel()
+				for _, offset := range offsets {
+					// 1-byte reads are the slow path; only exercise them where
+					// the boundary logic can actually differ.
+					if readSize == 1 && offset%211 == 0 {
+						continue
+					}
+					payload := bytes.Repeat(filler, offset)
+					payload = append(payload, secret...)
+					payload = append(payload, bytes.Repeat(filler, 300)...)
 
-				var out bytes.Buffer
-				if err := redactor.RedactStream(&chunkedReader{data: payload, n: readSize}, &out); err != nil {
-					t.Fatalf("readSize=%d secret=%q offset=%d: %v", readSize, secret, offset, err)
+					var out bytes.Buffer
+					if err := redactor.RedactStream(&chunkedReader{data: payload, n: readSize}, &out); err != nil {
+						t.Fatalf("readSize=%d secret=%q offset=%d: %v", readSize, secret, offset, err)
+					}
+					got := out.String()
+					if strings.Contains(got, secret) {
+						t.Fatalf("readSize=%d secret=%q offset=%d: full secret leaked", readSize, secret, offset)
+					}
+					// Partial leak check: the distinctive tail of the secret must not appear.
+					if tail := secret[len(secret)-8:]; strings.Contains(got, tail) {
+						t.Fatalf("readSize=%d secret=%q offset=%d: partial secret leaked (%q)", readSize, secret, offset, tail)
+					}
+					if !strings.Contains(got, SecretRedacted) {
+						t.Fatalf("readSize=%d secret=%q offset=%d: no redaction marker", readSize, secret, offset)
+					}
+					if wantLen := offset + len(SecretRedacted) + 300; len(got) != wantLen {
+						t.Fatalf("readSize=%d secret=%q offset=%d: output length %d, want %d (bytes dropped or duplicated)", readSize, secret, offset, len(got), wantLen)
+					}
 				}
-				got := out.String()
-				if strings.Contains(got, secret) {
-					t.Fatalf("readSize=%d secret=%q offset=%d: full secret leaked", readSize, secret, offset)
-				}
-				// Partial leak check: the distinctive tail of the secret must not appear.
-				if tail := secret[len(secret)-8:]; strings.Contains(got, tail) {
-					t.Fatalf("readSize=%d secret=%q offset=%d: partial secret leaked (%q)", readSize, secret, offset, tail)
-				}
-				if !strings.Contains(got, SecretRedacted) {
-					t.Fatalf("readSize=%d secret=%q offset=%d: no redaction marker", readSize, secret, offset)
-				}
-				if wantLen := offset + len(SecretRedacted) + 300; len(got) != wantLen {
-					t.Fatalf("readSize=%d secret=%q offset=%d: output length %d, want %d (bytes dropped or duplicated)", readSize, secret, offset, len(got), wantLen)
-				}
-			}
+			})
 		}
 	}
 }

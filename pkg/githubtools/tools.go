@@ -5,7 +5,9 @@ import (
 	"encoding/json"
 	"fmt"
 	"log/slog"
+	"net/http"
 	"os"
+	"regexp"
 	"time"
 
 	"github.com/google/go-github/v62/github"
@@ -20,7 +22,73 @@ const (
 
 	rateLimitCapacity = 5000
 	rateLimitInterval = 1 * time.Hour
+
+	// httpTimeout bounds one GitHub API round trip, including reading the
+	// response body. Without it a stalled connection would hold a tool call
+	// (and the stdio loop behind it) open indefinitely.
+	httpTimeout = 30 * time.Second
 )
+
+// ownerPattern and repoPattern describe what GitHub itself accepts for an
+// account login and a repository name. go-github builds request paths with
+// fmt.Sprintf("repos/%v/%v/...") and does not escape them, so anything outside
+// these sets ("/", "?", "#", "..", "%") would let a caller rewrite the request
+// path: "r/merges?" as a repo turns "create a pull request" into "merge", and
+// "../user" as an owner lists the token owner's private repositories.
+//
+// The owner set is GitHub's login rule (alphanumerics and hyphens, at most 39
+// characters) plus "_", which Enterprise Managed User logins contain.
+var (
+	ownerPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]{0,38}$`)
+	repoPattern  = regexp.MustCompile(`^[A-Za-z0-9._-]{1,100}$`)
+)
+
+// repoListTypes are the values list_repos has always advertised for "type".
+// The value travels as a query parameter, which go-github does escape, so
+// this is input hygiene rather than the injection boundary.
+var repoListTypes = map[string]bool{
+	"":        true,
+	"all":     true,
+	"owner":   true,
+	"public":  true,
+	"private": true,
+	"forks":   true,
+	"sources": true,
+	"member":  true,
+}
+
+// validateOwner rejects anything that is not a plain GitHub login. Every
+// handler must pass an owner through it before handing it to go-github.
+func validateOwner(owner string) error {
+	if owner == "" {
+		return fmt.Errorf("'owner' is required")
+	}
+	if !ownerPattern.MatchString(owner) {
+		return fmt.Errorf("invalid 'owner': must be a GitHub user or organization login (letters, digits, '-' or '_', at most 39 characters)")
+	}
+	return nil
+}
+
+// validateRepo rejects anything that is not a plain repository name. Every
+// handler must pass a repo through it before handing it to go-github.
+func validateRepo(repo string) error {
+	if repo == "" {
+		return fmt.Errorf("'repo' is required")
+	}
+	if repo == "." || repo == ".." || !repoPattern.MatchString(repo) {
+		return fmt.Errorf("invalid 'repo': must be a repository name (letters, digits, '.', '-' or '_', at most 100 characters), not a path")
+	}
+	return nil
+}
+
+// validateOwnerRepo is the single entry point for handlers that address a
+// repository.
+func validateOwnerRepo(owner, repo string) error {
+	if err := validateOwner(owner); err != nil {
+		return err
+	}
+	return validateRepo(repo)
+}
 
 type ToolDefinition struct {
 	Name        string          `json:"name"`
@@ -52,7 +120,7 @@ func NewGitHubClient(logger *slog.Logger) *GitHubClient {
 
 	if readOnly {
 		logger.Warn("GITHUB_TOKEN not set — operating in read-only public mode", "rate_limit", rateLimitCapacity)
-		client := github.NewClient(nil)
+		client := github.NewClient(&http.Client{Timeout: httpTimeout})
 		return &GitHubClient{
 			client:      client,
 			logger:      logger,
@@ -63,6 +131,7 @@ func NewGitHubClient(logger *slog.Logger) *GitHubClient {
 
 	ts := oauth2.StaticTokenSource(&oauth2.Token{AccessToken: token})
 	tc := oauth2.NewClient(context.Background(), ts)
+	tc.Timeout = httpTimeout
 	client := github.NewClient(tc)
 
 	logger.Info("GitHub client initialized with token", "rate_limit", rateLimitCapacity)
@@ -204,8 +273,11 @@ func handleListRepos(ctx context.Context, client *github.Client, args json.RawMe
 	if err := json.Unmarshal(args, &params); err != nil {
 		return nil, fmt.Errorf("invalid arguments: %w", err)
 	}
-	if params.Owner == "" {
-		return nil, fmt.Errorf("'owner' is required")
+	if err := validateOwner(params.Owner); err != nil {
+		return nil, err
+	}
+	if !repoListTypes[params.Type] {
+		return nil, fmt.Errorf("invalid 'type': must be one of all, owner, public, private, forks, sources, member")
 	}
 	if params.PerPage <= 0 || params.PerPage > 100 {
 		params.PerPage = 30
@@ -260,6 +332,9 @@ func handleGetIssue(ctx context.Context, client *github.Client, args json.RawMes
 	if params.Owner == "" || params.Repo == "" || params.IssueNumber <= 0 {
 		return nil, fmt.Errorf("'owner', 'repo', and 'issue_number' are required")
 	}
+	if err := validateOwnerRepo(params.Owner, params.Repo); err != nil {
+		return nil, err
+	}
 
 	issue, _, err := client.Issues.Get(ctx, params.Owner, params.Repo, params.IssueNumber)
 	if err != nil {
@@ -290,6 +365,9 @@ func handleCreatePR(ctx context.Context, client *github.Client, args json.RawMes
 	}
 	if params.Owner == "" || params.Repo == "" || params.Title == "" || params.Head == "" || params.Base == "" {
 		return nil, fmt.Errorf("'owner', 'repo', 'title', 'head', and 'base' are required")
+	}
+	if err := validateOwnerRepo(params.Owner, params.Repo); err != nil {
+		return nil, err
 	}
 
 	body := params.Body

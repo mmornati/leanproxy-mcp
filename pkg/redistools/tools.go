@@ -43,6 +43,20 @@ const (
 	// prefix of $ and *) so a server that never sends "\n" cannot make the
 	// client grow an unbounded buffer one byte at a time.
 	maxLineLen = 64 * 1024
+
+	// DefaultMaxKeys is the hard cap on how many keys one redis_keys call
+	// returns. A result cut short by it carries "truncated": true.
+	DefaultMaxKeys = 10000
+	// scanCount is the COUNT hint sent with every SCAN: how many keyspace
+	// slots Redis examines per round trip. It bounds how long a single SCAN
+	// can occupy the server, which is the whole point of not using KEYS.
+	scanCount = 1000
+	// maxScanIterations bounds the number of SCAN round trips one redis_keys
+	// call makes (scanCount * maxScanIterations keyspace slots at most), so a
+	// selective pattern over a huge keyspace cannot loop for minutes.
+	maxScanIterations = 1000
+	// scanBudget bounds the wall-clock time of one redis_keys call.
+	scanBudget = 10 * time.Second
 )
 
 type ToolDefinition struct {
@@ -72,6 +86,14 @@ type Config struct {
 	// a RESP array reply. 0 uses DefaultMaxArrayLen; a negative value
 	// disables the cap (not recommended).
 	MaxArrayLen int64 `json:"max_array_len"`
+	// MaxKeys caps how many keys redis_keys returns. 0 or negative uses
+	// DefaultMaxKeys.
+	MaxKeys int `json:"max_keys"`
+	// ReadOnly disables the tools that mutate data (redis_set, redis_delete):
+	// they are neither advertised nor callable. Defaults to true: the server
+	// only becomes able to write when an operator explicitly opts out via
+	// LEANPROXY_REDIS_READ_ONLY=false.
+	ReadOnly bool `json:"read_only"`
 }
 
 func DefaultConfig() Config {
@@ -83,6 +105,8 @@ func DefaultConfig() Config {
 		CommandTimeout: DefaultCommandTimeout,
 		MaxBulkLen:     DefaultMaxBulkLen,
 		MaxArrayLen:    DefaultMaxArrayLen,
+		MaxKeys:        DefaultMaxKeys,
+		ReadOnly:       true,
 	}
 }
 
@@ -127,6 +151,9 @@ func NewRedisClient(logger *slog.Logger, cfg Config) (*RedisClient, error) {
 	if cfg.MaxArrayLen == 0 {
 		cfg.MaxArrayLen = DefaultMaxArrayLen
 	}
+	if cfg.MaxKeys <= 0 {
+		cfg.MaxKeys = DefaultMaxKeys
+	}
 
 	client := &RedisClient{
 		config: cfg,
@@ -143,20 +170,35 @@ func NewRedisClient(logger *slog.Logger, cfg Config) (*RedisClient, error) {
 		client.pool <- &pooledConn{conn: conn}
 	}
 
-	client.tools = map[string]ToolHandler{
-		toolGet:    client.handleGet,
-		toolSet:    client.handleSet,
-		toolDelete: client.handleDelete,
-		toolKeys:   client.handleKeys,
-		toolExists: client.handleExists,
-	}
+	client.registerTools()
 
 	logger.Info("redis client initialized",
 		"address", cfg.Address,
 		"pool_size", cfg.PoolSize,
 		"db", cfg.DB,
+		"read_only", cfg.ReadOnly,
 	)
 	return client, nil
+}
+
+// registerTools builds the callable tool set. The write tools are registered
+// only when the client is not read-only, so in read-only mode calling them
+// fails exactly like calling a tool that does not exist.
+func (c *RedisClient) registerTools() {
+	c.tools = map[string]ToolHandler{
+		toolGet:    c.handleGet,
+		toolKeys:   c.handleKeys,
+		toolExists: c.handleExists,
+	}
+	if !c.config.ReadOnly {
+		c.tools[toolSet] = c.handleSet
+		c.tools[toolDelete] = c.handleDelete
+	}
+}
+
+// IsReadOnly reports whether the write tools are disabled.
+func (c *RedisClient) IsReadOnly() bool {
+	return c.config.ReadOnly
 }
 
 func (c *RedisClient) dial() (net.Conn, error) {
@@ -232,7 +274,7 @@ func (c *RedisClient) Close() {
 }
 
 func (c *RedisClient) GetTools() []ToolDefinition {
-	return []ToolDefinition{
+	tools := []ToolDefinition{
 		{
 			Name:        toolGet,
 			Description: "Get the value of a Redis key.",
@@ -244,37 +286,45 @@ func (c *RedisClient) GetTools() []ToolDefinition {
 				"required": ["key"]
 			}`),
 		},
-		{
-			Name:        toolSet,
-			Description: "Set a Redis key to a value with optional TTL.",
-			InputSchema: json.RawMessage(`{
-				"type": "object",
-				"properties": {
-					"key": {"type": "string", "description": "Redis key name"},
-					"value": {"type": "string", "description": "Value to set"},
-					"ttl_seconds": {"type": "integer", "description": "Optional TTL in seconds"}
-				},
-				"required": ["key", "value"]
-			}`),
-		},
-		{
-			Name:        toolDelete,
-			Description: "Delete one or more Redis keys.",
-			InputSchema: json.RawMessage(`{
-				"type": "object",
-				"properties": {
-					"keys": {
-						"type": "array",
-						"items": {"type": "string"},
-						"description": "Keys to delete"
-					}
-				},
-				"required": ["keys"]
-			}`),
-		},
-		{
+	}
+
+	if !c.config.ReadOnly {
+		tools = append(tools,
+			ToolDefinition{
+				Name:        toolSet,
+				Description: "Set a Redis key to a value with optional TTL.",
+				InputSchema: json.RawMessage(`{
+					"type": "object",
+					"properties": {
+						"key": {"type": "string", "description": "Redis key name"},
+						"value": {"type": "string", "description": "Value to set"},
+						"ttl_seconds": {"type": "integer", "description": "Optional TTL in seconds"}
+					},
+					"required": ["key", "value"]
+				}`),
+			},
+			ToolDefinition{
+				Name:        toolDelete,
+				Description: "Delete one or more Redis keys.",
+				InputSchema: json.RawMessage(`{
+					"type": "object",
+					"properties": {
+						"keys": {
+							"type": "array",
+							"items": {"type": "string"},
+							"description": "Keys to delete"
+						}
+					},
+					"required": ["keys"]
+				}`),
+			},
+		)
+	}
+
+	tools = append(tools,
+		ToolDefinition{
 			Name:        toolKeys,
-			Description: "Find all keys matching a glob pattern.",
+			Description: "Find keys matching a glob pattern. Iterates with SCAN and returns a bounded number of keys; \"truncated\" is true when the listing was cut short.",
 			InputSchema: json.RawMessage(`{
 				"type": "object",
 				"properties": {
@@ -283,7 +333,7 @@ func (c *RedisClient) GetTools() []ToolDefinition {
 				"required": ["pattern"]
 			}`),
 		},
-		{
+		ToolDefinition{
 			Name:        toolExists,
 			Description: "Check if one or more keys exist in Redis.",
 			InputSchema: json.RawMessage(`{
@@ -298,7 +348,9 @@ func (c *RedisClient) GetTools() []ToolDefinition {
 				"required": ["keys"]
 			}`),
 		},
-	}
+	)
+
+	return tools
 }
 
 func (c *RedisClient) CallTool(ctx context.Context, name string, args json.RawMessage) (interface{}, error) {
@@ -633,8 +685,24 @@ type KeysResult struct {
 	Pattern string   `json:"pattern"`
 	Keys    []string `json:"keys"`
 	Count   int      `json:"count"`
+	// Truncated is true when the listing stopped before the whole keyspace
+	// had been scanned: the key cap, the iteration cap, the time budget or
+	// the caller's deadline was reached. More matching keys may exist.
+	Truncated bool `json:"truncated"`
 }
 
+// handleKeys lists keys matching a glob pattern.
+//
+// It iterates with SCAN rather than KEYS. KEYS walks the entire keyspace in
+// one command and blocks the (single-threaded) server for as long as that
+// takes; on a large production instance a single call is an outage. SCAN
+// examines scanCount slots per round trip, so other clients are served in
+// between. Each round trip borrows a pooled connection afresh, which also
+// gives every step its own command deadline.
+//
+// The result is bounded three ways (keys returned, round trips, wall-clock
+// time); hitting any bound sets Truncated instead of failing, because a
+// partial listing is still useful to the caller.
 func (c *RedisClient) handleKeys(ctx context.Context, args json.RawMessage) (interface{}, error) {
 	var params struct {
 		Pattern string `json:"pattern"`
@@ -646,39 +714,94 @@ func (c *RedisClient) handleKeys(ctx context.Context, args json.RawMessage) (int
 		return nil, fmt.Errorf("'pattern' is required")
 	}
 
-	var result KeysResult
-	result.Pattern = params.Pattern
+	maxKeys := c.config.MaxKeys
+	if maxKeys <= 0 {
+		maxKeys = DefaultMaxKeys
+	}
+
+	result := KeysResult{Pattern: params.Pattern, Keys: []string{}}
+	seen := make(map[string]struct{})
+	deadline := time.Now().Add(scanBudget)
+	cursor := "0"
+
+scan:
+	for iteration := 0; ; iteration++ {
+		if iteration >= maxScanIterations || time.Now().After(deadline) || ctx.Err() != nil {
+			result.Truncated = true
+			break
+		}
+
+		next, batch, err := c.scanOnce(ctx, cursor, params.Pattern)
+		if err != nil {
+			return nil, err
+		}
+
+		// SCAN may return the same key more than once across iterations.
+		for _, key := range batch {
+			if _, dup := seen[key]; dup {
+				continue
+			}
+			if len(result.Keys) >= maxKeys {
+				result.Truncated = true
+				break scan
+			}
+			seen[key] = struct{}{}
+			result.Keys = append(result.Keys, key)
+		}
+
+		if next == "0" {
+			break
+		}
+		cursor = next
+	}
+
+	result.Count = len(result.Keys)
+	return result, nil
+}
+
+// scanOnce performs one SCAN round trip and returns the next cursor and the
+// keys of this batch.
+func (c *RedisClient) scanOnce(ctx context.Context, cursor, pattern string) (string, []string, error) {
+	var next string
+	var keys []string
 
 	err := c.withConn(ctx, func(conn net.Conn) error {
-		if err := c.writeCommand(conn, "KEYS", params.Pattern); err != nil {
+		if err := c.writeCommand(conn, "SCAN", cursor, "MATCH", pattern, "COUNT", strconv.Itoa(scanCount)); err != nil {
 			return err
 		}
 		val, err := c.readResponse(conn)
 		if err != nil {
 			return err
 		}
-		switch v := val.(type) {
-		case []interface{}:
-			for _, item := range v {
-				s, ok := item.(string)
-				if !ok {
-					return fmt.Errorf("unexpected type in KEYS result: %T", item)
-				}
-				result.Keys = append(result.Keys, s)
-			}
-		case nil:
-			result.Keys = []string{}
+		reply, ok := val.([]interface{})
+		if !ok || len(reply) != 2 {
+			return fmt.Errorf("unexpected SCAN reply: %T", val)
 		}
-		result.Count = len(result.Keys)
+		next, ok = reply[0].(string)
+		if !ok {
+			return fmt.Errorf("unexpected type for SCAN cursor: %T", reply[0])
+		}
+		if _, err := strconv.ParseUint(next, 10, 64); err != nil {
+			return fmt.Errorf("invalid SCAN cursor %q", next)
+		}
+		items, ok := reply[1].([]interface{})
+		if !ok && reply[1] != nil {
+			return fmt.Errorf("unexpected type for SCAN keys: %T", reply[1])
+		}
+		keys = make([]string, 0, len(items))
+		for _, item := range items {
+			s, ok := item.(string)
+			if !ok {
+				return fmt.Errorf("unexpected type in SCAN result: %T", item)
+			}
+			keys = append(keys, s)
+		}
 		return nil
 	})
 	if err != nil {
-		return nil, err
+		return "", nil, err
 	}
-	if result.Keys == nil {
-		result.Keys = []string{}
-	}
-	return result, nil
+	return next, keys, nil
 }
 
 type ExistsResult struct {

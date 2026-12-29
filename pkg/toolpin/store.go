@@ -40,6 +40,11 @@ type ServerPins struct {
 	PendingServerInfo *ServerInfo `json:"pending_server_info,omitempty"`
 	FirstSeen         time.Time   `json:"first_seen"`
 	UpdatedAt         time.Time   `json:"updated_at"`
+	// BaselineOverflow is set when records of removed, never-approved
+	// tools had to be dropped (maxRemovedUnapproved): a name that shows up
+	// without a pin may then be one of them coming back, so it counts as
+	// changed until approved. Approving the server clears it.
+	BaselineOverflow bool `json:"baseline_overflow,omitempty"`
 	// Tools maps the upstream tool name to its pin.
 	Tools map[string]*ToolPin `json:"tools"`
 }
@@ -67,6 +72,14 @@ type ToolPin struct {
 	FirstSeen  time.Time  `json:"first_seen"`
 	Approval   string     `json:"approval,omitempty"`
 	ApprovedAt *time.Time `json:"approved_at,omitempty"`
+	// (BaselineLost when it is not known, see ServerPins.BaselineOverflow.)
+	// Baseline is, for a tool that was never approved, the hash of the
+	// definition first seen for it. In warn mode such a tool is served
+	// with a warning, so a later change is a change to something already
+	// in use: the tool then counts as changed, not new. Pin files written
+	// before this field existed have none; it is taken from the pending
+	// definition the next time the server is compared.
+	Baseline string `json:"baseline,omitempty"`
 	// Pending is the definition the upstream serves now when it differs
 	// from the approved one (or the tool was never approved).
 	Pending *Observed `json:"pending,omitempty"`
@@ -82,6 +95,10 @@ type Observed struct {
 	SeenAt     time.Time       `json:"seen_at"`
 }
 
+// BaselineLost is the Baseline of a tool whose first definition is not
+// known any more: no definition equals it.
+const BaselineLost = "lost"
+
 // Status is the pinning state of a tool.
 type Status string
 
@@ -90,7 +107,8 @@ const (
 	StatusUnknown Status = ""
 	// StatusApproved: the upstream serves the approved definition.
 	StatusApproved Status = "approved"
-	// StatusChanged: the definition changed since it was approved.
+	// StatusChanged: the definition changed since it was approved or, for
+	// a tool never approved, since it was first seen.
 	StatusChanged Status = "changed"
 	// StatusNew: the tool was never approved (added after the server was
 	// first pinned, or flagged by the scanner on first use).
@@ -107,6 +125,9 @@ func (t *ToolPin) Status() Status {
 	case t.RemovedAt != nil:
 		return StatusRemoved
 	case t.Pending != nil && t.Hash == "":
+		if t.Baseline != "" && t.Pending.Hash != t.Baseline {
+			return StatusChanged
+		}
 		return StatusNew
 	case t.Pending != nil:
 		return StatusChanged

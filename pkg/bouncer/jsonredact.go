@@ -61,6 +61,9 @@ type valueCtx struct {
 	schemaSlot bool // member of a JSON Schema "properties" map: keep objects
 	propsMap   bool // value of a JSON Schema name→schema map ("properties", "$defs", ...)
 	entropyKey bool // key contains a key-like word (entropy detector)
+	// cond is set for keys such as "pass", "auth" or "key" whose string
+	// value is redacted only when it looks like a credential.
+	cond valueTier
 }
 
 type jsonScanner struct {
@@ -72,7 +75,7 @@ type jsonScanner struct {
 	suppress int
 	edits    []jsonEdit
 	count    int
-	mask     []uint64
+	st       scratch
 	dec      []byte
 	keyBuf   []byte
 	spans    []span
@@ -91,10 +94,7 @@ func (r *Redactor) acquireScanner(data []byte, level int) *jsonScanner {
 	s.count = 0
 	s.edits = s.edits[:0]
 	s.spans = s.spans[:0]
-	s.mask = s.mask[:0]
-	for i := 0; i < r.maskWords(); i++ {
-		s.mask = append(s.mask, 0)
-	}
+	s.st.reset(r)
 	return s
 }
 
@@ -104,6 +104,7 @@ func releaseScanner(s *jsonScanner) {
 	constantTimeZero(s.keyBuf[:cap(s.keyBuf)])
 	s.dec = s.dec[:0]
 	s.keyBuf = s.keyBuf[:0]
+	s.st.scrub()
 	for i := range s.edits {
 		s.edits[i].repl = nil
 	}
@@ -379,9 +380,18 @@ func (s *jsonScanner) classifyKey(raw []byte, esc bool, child *valueCtx) {
 		s.keyBuf = decodeJSONString(s.keyBuf[:0], raw, nil)
 		key = s.keyBuf
 	}
+	if hasHighBytes(key) {
+		// "pass\u200bword" is still "password". Stripping in place is
+		// safe: the write index never passes the read index.
+		s.keyBuf = stripInvisible(s.keyBuf[:0], key)
+		key = s.keyBuf
+	}
 	var buf [64]byte
 	norm := normalizeKey(buf[:0], key)
 	child.sensitive = isSensitiveNormalizedKey(norm)
+	if !child.sensitive {
+		child.cond = conditionalKeyTier(norm)
+	}
 	switch string(norm) {
 	case "properties", "patternproperties", "definitions", "$defs":
 		// JSON Schema maps from a name to a schema.
@@ -413,8 +423,28 @@ func (s *jsonScanner) stringValue(ctx valueCtx) bool {
 		}
 		return true
 	}
+	if ctx.cond != tierNone && ce > cs && s.conditionalSecret(cs, ce, esc, ctx.cond) {
+		s.addEdit(start, s.pos, redactedValue)
+		s.count++
+		return true
+	}
 	s.analyzeString(cs, ce, esc, ctx.entropyKey, true)
 	return true
+}
+
+// conditionalSecret reports whether the string literal data[cs:ce], the
+// value of a conditional key, looks like a credential.
+func (s *jsonScanner) conditionalSecret(cs, ce int, esc bool, tier valueTier) bool {
+	val := s.data[cs:ce]
+	if esc {
+		s.dec = decodeJSONString(s.dec[:0], val, nil)
+		val = s.dec
+	}
+	if hasHighBytes(val) {
+		s.dec = stripInvisible(s.dec[:0], val)
+		val = s.dec
+	}
+	return conditionalValueIsSecret(val, tier)
 }
 
 // strStop marks the bytes that end the fast path of scanString.
@@ -480,12 +510,8 @@ func (s *jsonScanner) analyzeString(cs, ce int, esc, keyCtx, allowNested bool) {
 	if len(raw) == 0 {
 		return
 	}
-	entropyCtx := keyCtx && r.entropy
 	if !esc {
-		if !r.kw.scan(raw, s.mask) && len(r.always) == 0 && !entropyCtx {
-			return
-		}
-		s.spans = r.findSpansMasked(raw, s.mask, keyCtx, s.spans)
+		s.spans = r.scanSpans(&s.st, raw, keyCtx, s.spans)
 		for _, sp := range s.spans {
 			s.addEdit(cs+sp.start, cs+sp.end, redactedMarker)
 		}
@@ -510,10 +536,7 @@ func (s *jsonScanner) analyzeString(cs, ce int, esc, keyCtx, allowNested bool) {
 		}
 		// Not valid JSON after all: scan it as text below.
 	}
-	if !r.kw.scan(dec, s.mask) && len(r.always) == 0 && !entropyCtx {
-		return
-	}
-	s.spans = r.findSpansMasked(dec, s.mask, keyCtx, s.spans)
+	s.spans = r.scanSpans(&s.st, dec, keyCtx, s.spans)
 	if len(s.spans) == 0 {
 		return
 	}

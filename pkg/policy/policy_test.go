@@ -118,7 +118,7 @@ func TestDefaults(t *testing.T) {
 	if e.Default() != ActionAllow || e.UnknownTools() != ActionDeny || e.ConfirmTimeout() != DefaultConfirmTimeout {
 		t.Fatalf("defaults: %s %s %s", e.Default(), e.UnknownTools(), e.ConfirmTimeout())
 	}
-	if d := e.Evaluate("any", "tool", Hints{}); d.Action != ActionAllow || d.Rule != RuleDefault || d.Label != "policy.default" {
+	if d := e.Evaluate("any", "tool", Hints{}, true); d.Action != ActionAllow || d.Rule != RuleDefault || d.Label != "policy.default" {
 		t.Fatalf("default decision: %+v", d)
 	}
 	if d := e.UnknownDecision(); d.Action != ActionDeny || d.Rule != RuleUnknownTools {
@@ -196,14 +196,14 @@ func TestEvaluate_RulePrecedence(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			e := MustCompile(tt.cfg)
-			d := e.Evaluate(tt.server, tt.tool, tt.hints)
+			d := e.Evaluate(tt.server, tt.tool, tt.hints, true)
 			if d.Action != tt.action || d.Rule != tt.rule {
 				t.Fatalf("Evaluate(%s.%s) = %s by %s (rule %d), want %s by rule %d", tt.server, tt.tool, d.Action, d.Label, d.Rule, tt.action, tt.rule)
 			}
 			if d.Rule >= 0 && !strings.HasPrefix(d.Label, fmt.Sprintf("rules[%d] (match ", d.Rule)) {
 				t.Fatalf("label %q", d.Label)
 			}
-			ex := e.Explain(tt.server, tt.tool, tt.hints, true)
+			ex := e.Explain(tt.server, tt.tool, tt.hints, true, true)
 			if ex.Decision.Action != d.Action || ex.Decision.Rule != d.Rule {
 				t.Fatalf("Explain disagrees: %+v", ex.Decision)
 			}
@@ -213,16 +213,16 @@ func TestEvaluate_RulePrecedence(t *testing.T) {
 
 func TestExplain(t *testing.T) {
 	e := MustCompile(issueExample)
-	ex := e.Explain("github", "delete_repo", Hints{}, false)
+	ex := e.Explain("github", "delete_repo", Hints{}, true, false)
 	if ex.Decision.Rule != RuleUnknownTools || len(ex.Steps) != 0 {
 		t.Fatalf("an unlisted tool is decided by unknown_tools: %+v", ex)
 	}
-	ex = e.Explain("fs", "remove", Hints{Destructive: bptr(true)}, true)
+	ex = e.Explain("fs", "remove", Hints{Destructive: bptr(true)}, true, true)
 	if len(ex.Steps) != 3 || ex.Steps[0].Glob || ex.Steps[1].Glob || !ex.Steps[2].Glob || !ex.Steps[2].Hints {
 		t.Fatalf("steps: %+v", ex.Steps)
 	}
 	allowUnknown := MustCompile(&Config{UnknownTools: "allow", Rules: issueExample.Rules})
-	if ex := allowUnknown.Explain("github", "delete_x", Hints{}, false); ex.Decision.Rule != 1 {
+	if ex := allowUnknown.Explain("github", "delete_x", Hints{}, true, false); ex.Decision.Rule != 1 {
 		t.Fatalf("unknown_tools allow evaluates the rules: %+v", ex.Decision)
 	}
 }
@@ -233,14 +233,14 @@ func TestInjectionOverrideCompiled(t *testing.T) {
 			ResponsePolicies: []injection.Rule{{MinRisk: 1, MaxRisk: 100, Action: injection.ActionBlock}},
 		}},
 	}})
-	d := e.Evaluate("web", "fetch", Hints{})
+	d := e.Evaluate("web", "fetch", Hints{}, true)
 	if d.Injection == nil || d.Injection.Requests != nil || d.Injection.Responses == nil {
 		t.Fatalf("injection override: %+v", d.Injection)
 	}
 	if got := d.Injection.Responses.Dispatch(injection.Result{RiskScore: 10}).Action; got != injection.ActionBlock {
 		t.Fatalf("override dispatcher action %s", got)
 	}
-	if d := e.Evaluate("db", "query", Hints{}); d.Injection != nil {
+	if d := e.Evaluate("db", "query", Hints{}, true); d.Injection != nil {
 		t.Fatal("a tool outside the rule must keep the global injection policy")
 	}
 }
@@ -255,11 +255,11 @@ func TestSummaryAndDescribe(t *testing.T) {
 	}
 }
 
-func TestEvaluateIDDoesNotAllocate(t *testing.T) {
+func TestEvaluateDoesNotAllocate(t *testing.T) {
 	e := MustCompile(benchPolicy(40))
 	h := Hints{Destructive: bptr(true)}
-	if n := testing.AllocsPerRun(100, func() { _ = e.EvaluateID("srv39.tool_x", h) }); n != 0 {
-		t.Fatalf("EvaluateID allocates %.0f times", n)
+	if n := testing.AllocsPerRun(100, func() { _ = e.Evaluate("srv39", "tool_x", h, true) }); n != 0 {
+		t.Fatalf("Evaluate allocates %.0f times", n)
 	}
 }
 
@@ -285,14 +285,240 @@ func BenchmarkEvaluate(b *testing.B) {
 		b.Run(fmt.Sprintf("rules=%d/no-match", n+len(issueExample.Rules)), func(b *testing.B) {
 			b.ReportAllocs()
 			for i := 0; i < b.N; i++ {
-				_ = e.EvaluateID("github.create_issue", h)
+				_ = e.Evaluate("github", "create_issue", h, true)
 			}
 		})
 		b.Run(fmt.Sprintf("rules=%d/server+tool", n+len(issueExample.Rules)), func(b *testing.B) {
 			b.ReportAllocs()
 			for i := 0; i < b.N; i++ {
-				_ = e.Evaluate("github", "create_issue", h)
+				_ = e.Evaluate("github", "create_issue", h, true)
 			}
 		})
+	}
+}
+
+// TestRuleServerPartIsTheWholeServerName is the regression test for the
+// audit finding: globs ran over the joined "server.tool" string, so a rule
+// written for one server also decided for servers whose name merely starts
+// with it, and a dotted tool name could pass for another server's tool.
+func TestRuleServerPartIsTheWholeServerName(t *testing.T) {
+	allow := func(match string) *Engine {
+		return MustCompile(&Config{Default: "deny", Rules: []Rule{{Match: match, Action: "allow"}}})
+	}
+	type call struct {
+		server, tool string
+		want         Action
+	}
+	for match, calls := range map[string][]call{
+		"github.*": {
+			{"github", "create_issue", ActionAllow},
+			{"github", "a.b", ActionAllow},
+			{"github.internal", "create_issue", ActionDeny},
+			{"github.evil", "x", ActionDeny},
+			{"githubx", "create_issue", ActionDeny},
+			{"xgithub", "create_issue", ActionDeny},
+		},
+		"github.get_*": {
+			{"github", "get_issue", ActionAllow},
+			{"github.get_", "anything", ActionDeny},
+			{"github", "x.get_issue", ActionDeny},
+		},
+		"*.delete_*": {
+			{"github", "delete_repo", ActionAllow},
+			{"Intervals.icu", "delete_event", ActionAllow},
+			{"a", "x.delete_y", ActionDeny}, // the tool is "x.delete_y", not "delete_y"
+			{"delete_", "x", ActionDeny},
+		},
+		"Intervals.icu.get_*": {
+			{"Intervals.icu", "get_events", ActionAllow},
+			{"Intervals", "icu.get_events", ActionAllow}, // without the server list both readings hold
+			{"Intervals.icu.get_", "x", ActionDeny},
+		},
+		"io.github.owner/name.search": {
+			{"io.github.owner/name", "search", ActionAllow},
+			{"io.github.owner/name", "search2", ActionDeny},
+			{"io", "github.owner/name.search", ActionAllow},
+		},
+		"git*.push": {
+			{"github", "push", ActionAllow},
+			{"git", "push", ActionAllow},
+			{"git", "x.push", ActionDeny},
+		},
+		"*": {{"any.server", "any.tool", ActionAllow}},
+		"*delete*": {
+			{"github", "delete_repo", ActionAllow}, // no server part: the whole identity
+			{"github", "list", ActionDeny},
+		},
+		"s?.tool": {
+			{"s1", "tool", ActionAllow},
+			{"s", ".tool", ActionDeny},
+			{"s1.x", "tool", ActionDeny},
+		},
+		"srv.exact": {
+			{"srv", "exact", ActionAllow},
+			{"srv.exact", "", ActionDeny},
+		},
+	} {
+		e := allow(match)
+		for _, c := range calls {
+			if got := e.Evaluate(c.server, c.tool, Hints{}, true).Action; got != c.want {
+				t.Errorf("rule %q, call %s / %s: %s, want %s", match, c.server, c.tool, got, c.want)
+			}
+			if ex := e.Explain(c.server, c.tool, Hints{}, true, true); ex.Decision.Action != c.want {
+				t.Errorf("rule %q, Explain %s / %s: %s, want %s", match, c.server, c.tool, ex.Decision.Action, c.want)
+			}
+		}
+	}
+
+	// With the configured servers the longest name the pattern starts with
+	// owns the rule.
+	servers := []string{"Intervals", "Intervals.icu", "io", "io.github.owner/name", "github"}
+	for match, calls := range map[string][]call{
+		"Intervals.icu.get_*": {
+			{"Intervals.icu", "get_events", ActionAllow},
+			{"Intervals", "icu.get_events", ActionDeny},
+		},
+		"Intervals.*": {
+			{"Intervals", "anything", ActionAllow},
+			{"Intervals", "icu.get_events", ActionAllow},
+			{"Intervals.icu", "get_events", ActionDeny},
+		},
+		"io.github.owner/name.search": {
+			{"io.github.owner/name", "search", ActionAllow},
+			{"io", "github.owner/name.search", ActionDeny},
+		},
+		"*.search": {
+			{"io.github.owner/name", "search", ActionAllow},
+			{"github", "search", ActionAllow},
+		},
+		"unconfigured.*": {
+			{"unconfigured", "x", ActionAllow},
+			{"unconfigured.sub", "x", ActionDeny},
+		},
+	} {
+		e := allow(match).WithServers(servers)
+		for _, c := range calls {
+			if got := e.Evaluate(c.server, c.tool, Hints{}, true).Action; got != c.want {
+				t.Errorf("with servers, rule %q, call %s / %s: %s, want %s", match, c.server, c.tool, got, c.want)
+			}
+		}
+	}
+
+	// First match wins is unchanged, exact rules included.
+	e := MustCompile(&Config{Rules: []Rule{
+		{Match: "a.b.c", Action: "deny"},
+		{Match: "a.*", Action: "confirm"},
+	}}).WithServers([]string{"a", "a.b"})
+	for _, c := range []call{{"a.b", "c", ActionDeny}, {"a", "b.c", ActionConfirm}, {"a", "x", ActionConfirm}, {"a.b", "x", ActionAllow}} {
+		if got := e.Evaluate(c.server, c.tool, Hints{}, true).Action; got != c.want {
+			t.Errorf("ordered rules, call %s / %s: %s, want %s", c.server, c.tool, got, c.want)
+		}
+	}
+}
+
+// TestUntrustedHints: annotations nobody approved never satisfy a rule
+// that allows, and cannot be used to leave a rule that restricts, by
+// declaring the opposite or by declaring nothing.
+func TestUntrustedHints(t *testing.T) {
+	yes, no := bptr(true), bptr(false)
+	allowRO := MustCompile(&Config{Default: "deny", Rules: []Rule{
+		{Match: "*", Annotations: map[string]bool{"readOnlyHint": true}, Action: "allow"},
+	}})
+	if a := allowRO.Evaluate("s", "t", Hints{ReadOnly: yes}, true).Action; a != ActionAllow {
+		t.Errorf("trusted read-only tool: %s", a)
+	}
+	if a := allowRO.Evaluate("s", "t", Hints{ReadOnly: yes}, false).Action; a != ActionDeny {
+		t.Errorf("an unapproved tool allowed itself by declaring readOnlyHint: %s", a)
+	}
+
+	for _, action := range []Action{ActionConfirm, ActionDeny} {
+		e := MustCompile(&Config{Rules: []Rule{
+			{Match: "*", Annotations: map[string]bool{"destructiveHint": true}, Action: action},
+		}})
+		for name, h := range map[string]Hints{"declared": {Destructive: yes}, "omitted": {}, "denied": {Destructive: no}} {
+			if a := e.Evaluate("s", "t", h, false).Action; a != action {
+				t.Errorf("%s rule, unapproved tool, hint %s: %s", action, name, a)
+			}
+		}
+		// Trusted hints decide as before.
+		if a := e.Evaluate("s", "t", Hints{Destructive: yes}, true).Action; a != action {
+			t.Errorf("%s rule, trusted destructive tool: %s", action, a)
+		}
+		for name, h := range map[string]Hints{"omitted": {}, "denied": {Destructive: no}} {
+			if a := e.Evaluate("s", "t", h, true).Action; a != ActionAllow {
+				t.Errorf("%s rule, trusted tool, hint %s: %s", action, name, a)
+			}
+		}
+		ex := e.Explain("s", "t", Hints{}, false, true)
+		if ex.Decision.Action != action || len(ex.Steps) != 1 || !ex.Steps[0].Hints {
+			t.Errorf("Explain disagrees with Evaluate: %+v", ex)
+		}
+	}
+
+	// First match wins is unchanged: an untrusted tool stops at the first
+	// restrictive annotation rule, and skips the allowing ones.
+	e := MustCompile(&Config{Default: "deny", Rules: []Rule{
+		{Match: "*", Annotations: map[string]bool{"readOnlyHint": true}, Action: "allow"},
+		{Match: "*", Annotations: map[string]bool{"destructiveHint": true}, Action: "confirm"},
+		{Match: "*", Action: "allow"},
+	}})
+	if d := e.Evaluate("s", "t", Hints{ReadOnly: yes}, false); d.Rule != 1 {
+		t.Errorf("untrusted: decided by %s", d.Label)
+	}
+
+	// A confirm rule that applies only because the hints are untrusted is
+	// a floor: it does not hide a deny below it, and it is not weakened by
+	// an allow below it.
+	floor := MustCompile(&Config{Rules: []Rule{
+		{Match: "*", Annotations: map[string]bool{"destructiveHint": true}, Action: "confirm"},
+		{Match: "s.danger*", Action: "deny"},
+		{Match: "s.ask*", Action: "confirm"},
+		{Match: "s.*", Action: "allow"},
+	}})
+	for tool, want := range map[string]struct {
+		action Action
+		rule   int
+	}{
+		"danger_drop": {ActionDeny, 1},    // the later deny wins over the floor
+		"ask_first":   {ActionConfirm, 0}, // equal: the floor, which came first
+		"list":        {ActionConfirm, 0}, // the later allow does not weaken it
+	} {
+		for name, h := range map[string]Hints{"declares the hint": {Destructive: yes}, "omits it": {}} {
+			d := floor.Evaluate("s", tool, h, false)
+			if d.Action != want.action || d.Rule != want.rule {
+				t.Errorf("%s, %s: %s by %s, want %s by rules[%d]", tool, name, d.Action, d.Label, want.action, want.rule)
+			}
+			ex := floor.Explain("s", tool, h, false, true)
+			if ex.Decision.Rule != d.Rule || !ex.Steps[0].Floor {
+				t.Errorf("%s, %s: Explain says %s, steps %+v", tool, name, ex.Decision.Label, ex.Steps)
+			}
+		}
+	}
+	// With trusted hints the first match still ends the evaluation.
+	if d := floor.Evaluate("s", "danger_drop", Hints{Destructive: yes}, true); d.Rule != 0 {
+		t.Errorf("trusted: decided by %s", d.Label)
+	}
+	if d := floor.Evaluate("s", "danger_drop", Hints{}, true); d.Rule != 1 {
+		t.Errorf("trusted, no hint: decided by %s", d.Label)
+	}
+	// An untrusted deny rule decides at once; default applies after a floor.
+	onlyFloor := MustCompile(&Config{Default: "deny", Rules: []Rule{
+		{Match: "*", Annotations: map[string]bool{"destructiveHint": true}, Action: "confirm"},
+	}})
+	if d := onlyFloor.Evaluate("s", "t", Hints{}, false); d.Action != ActionDeny || d.Rule != RuleDefault {
+		t.Errorf("floor then default deny: %s by %s", d.Action, d.Label)
+	}
+
+	// Without annotation rules trust changes nothing.
+	plain := MustCompile(&Config{Default: "deny", Rules: []Rule{{Match: "s.t", Action: "allow"}, {Match: "s.*", Action: "confirm"}}})
+	if plain.UsesAnnotations() || !allowRO.UsesAnnotations() {
+		t.Error("UsesAnnotations")
+	}
+	for _, tool := range []string{"t", "u"} {
+		for _, h := range []Hints{{}, {Destructive: yes}, {ReadOnly: yes}} {
+			if a, b := plain.Evaluate("s", tool, h, true), plain.Evaluate("s", tool, h, false); a.Rule != b.Rule {
+				t.Errorf("%s: trust changed a decision without annotation rules", tool)
+			}
+		}
 	}
 }

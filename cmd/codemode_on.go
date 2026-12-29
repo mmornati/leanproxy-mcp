@@ -39,4 +39,7 @@ func installCodeMode(handler *mcp.Handler, cfg *migrate.Config) {
 	cm := mcp.NewCodeMode(handler, cfg.CodeMode, codemode.Options{})
 	handler.Use(mcp.Traced("code_mode", cm.Middleware()))
 	slog.Warn(cm.Summary())
+	if w := codemode.LimitsWarning(); w != "" {
+		slog.Warn(w)
+	}
 }

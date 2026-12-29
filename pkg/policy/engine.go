@@ -66,13 +66,28 @@ type Engine struct {
 	// only walks the wildcard rules above the first exact match.
 	exact       map[string][]int
 	globs       []int
+	usesHints   bool
 	defDecision Decision
 	unkDecision Decision
 	src         Config
 }
 
 type compiledRule struct {
-	match    glob
+	match glob
+	// pattern is the rule's match string.
+	pattern string
+	// splits are the ways the pattern divides into a server glob and a
+	// tool glob: one per "." of the pattern. A rule applies to a call when
+	// one of them matches the server name as a whole and the tool name as
+	// a whole. A pattern without "." has no server part and is matched
+	// against "server.tool" as one string (splits is empty, like for "*").
+	splits []ruleSplit
+	// server, when scoped, is the configured server the pattern names
+	// (the longest configured name the pattern starts with, followed by
+	// "."); tool is the glob for the rest. See Engine.WithServers.
+	scoped   bool
+	server   string
+	tool     glob
 	hints    [4]int8 // -1: not required; 0: must be false; 1: must be true
 	hasHints bool
 	decision Decision
@@ -98,6 +113,8 @@ func Compile(cfg *Config) (*Engine, error) {
 	for i, r := range e.src.Rules {
 		cr := compiledRule{
 			match:    compileGlob(r.Match),
+			pattern:  r.Match,
+			splits:   splitsOf(r.Match),
 			hints:    [4]int8{-1, -1, -1, -1},
 			decision: Decision{Action: normAction(r.Action), Rule: i, Label: RuleLabel(i, r.Match)},
 		}
@@ -126,6 +143,7 @@ func Compile(cfg *Config) (*Engine, error) {
 		} else {
 			e.globs = append(e.globs, i)
 		}
+		e.usesHints = e.usesHints || cr.hasHints
 		e.rules = append(e.rules, cr)
 	}
 	return e, nil
@@ -179,20 +197,89 @@ func (e *Engine) Trivial() bool { return len(e.rules) == 0 && e.def == ActionAll
 // when unknown_tools is deny.
 func (e *Engine) UnknownDecision() Decision { return e.unkDecision }
 
-// Evaluate decides a call to tool on server (an advertised tool, or an
-// unknown one under unknown_tools: allow, with zero Hints).
-func (e *Engine) Evaluate(server, tool string, h Hints) Decision {
-	return e.EvaluateID(server+"."+tool, h)
+// A rule's glob is written on "server.tool", and a "*" matches dots. Read
+// naively that lets a rule reach other servers: "github.*" also matches the
+// tools of a server named "github.internal", and a server named "a" that
+// advertises a tool "b.read" looks like tool "read" of server "a.b". Server
+// names legitimately contain dots ("Intervals.icu", "io.github.owner/name"),
+// so the names cannot be restricted instead. The engine therefore matches
+// the two parts separately:
+//
+//   - the pattern is divided at one of its dots into a server glob and a
+//     tool glob; the rule applies when the server glob matches the whole
+//     server name and the tool glob the whole tool name. "github.*" is
+//     server "github", any tool; "*.delete_*" is any server, tools starting
+//     with delete_; "Intervals.icu.get_*" is server "Intervals.icu";
+//   - when the engine knows the configured servers (WithServers) and the
+//     pattern starts with one of their names followed by ".", the rule
+//     belongs to that server alone, the longest such name winning, exactly
+//     like namespaced tool names are resolved;
+//   - a pattern without a dot ("*", "*delete*") has no server part and is
+//     matched against "server.tool" as a whole.
+
+type ruleSplit struct{ server, tool glob }
+
+// splitsOf returns the server/tool divisions of a pattern, one per dot.
+func splitsOf(pattern string) []ruleSplit {
+	var out []ruleSplit
+	for i := 0; i < len(pattern); i++ {
+		if pattern[i] == '.' {
+			out = append(out, ruleSplit{server: compileGlob(pattern[:i]), tool: compileGlob(pattern[i+1:])})
+		}
+	}
+	return out
 }
 
-// EvaluateID is Evaluate for an already joined "server.tool" identity. It
-// does not allocate.
-func (e *Engine) EvaluateID(id string, h Hints) Decision {
+// WithServers returns a copy of the engine that knows the configured
+// server names: a rule whose pattern starts with one of them followed by
+// "." applies to that server only (the longest name wins).
+func (e *Engine) WithServers(names []string) *Engine {
+	c := *e
+	c.rules = append([]compiledRule(nil), e.rules...)
+	for i := range c.rules {
+		r := &c.rules[i]
+		r.scoped, r.server = false, ""
+		for _, name := range names {
+			if name == "" || len(name) < len(r.server) || !strings.HasPrefix(r.pattern, name+".") {
+				continue
+			}
+			r.scoped, r.server = true, name
+			r.tool = compileGlob(r.pattern[len(name)+1:])
+		}
+	}
+	return &c
+}
+
+// matchesCall reports whether the rule's glob applies to tool of server
+// (id is server + "." + tool).
+func (r *compiledRule) matchesCall(server, tool, id string) bool {
+	if r.scoped {
+		return server == r.server && r.tool.match(tool)
+	}
+	if len(r.splits) == 0 {
+		return r.match.match(id)
+	}
+	for i := range r.splits {
+		if sp := &r.splits[i]; sp.server.match(server) && sp.tool.match(tool) {
+			return true
+		}
+	}
+	return false
+}
+
+// Evaluate decides a call to tool on server (an advertised tool, or an
+// unknown one under unknown_tools: allow, with zero Hints). trusted says
+// whether h can be relied on (see Hints).
+func (e *Engine) Evaluate(server, tool string, h Hints, trusted bool) Decision {
+	id := server + "." + tool
+	if !trusted && e.usesHints {
+		return e.evaluateUntrusted(server, tool, id, nil)
+	}
 	// The first exact rule for id whose annotations match bounds the
 	// wildcard rules that can still win (first match wins).
 	first := len(e.rules)
 	for _, i := range e.exact[id] {
-		if e.rules[i].hintsMatch(h) {
+		if r := &e.rules[i]; r.matchesCall(server, tool, id) && r.hintsMatch(h) {
 			first = i
 			break
 		}
@@ -201,7 +288,7 @@ func (e *Engine) EvaluateID(id string, h Hints) Decision {
 		if i > first {
 			break
 		}
-		if r := &e.rules[i]; r.matches(id, h) {
+		if r := &e.rules[i]; r.matchesCall(server, tool, id) && r.hintsMatch(h) {
 			return r.decision
 		}
 	}
@@ -209,10 +296,6 @@ func (e *Engine) EvaluateID(id string, h Hints) Decision {
 		return e.rules[first].decision
 	}
 	return e.defDecision
-}
-
-func (r *compiledRule) matches(id string, h Hints) bool {
-	return r.match.match(id) && r.hintsMatch(h)
 }
 
 // hintsMatch reports whether h satisfies every annotation the rule
@@ -233,6 +316,67 @@ func (r *compiledRule) hintsMatch(h Hints) bool {
 	return true
 }
 
+// evaluateUntrusted decides a call whose hints cannot be relied on (see
+// Hints), walking the rules top to bottom:
+//
+//   - a rule with annotations that allows is skipped;
+//   - a rule with annotations that denies decides: nothing is stricter;
+//   - a rule with annotations that asks for confirmation might not have
+//     matched with honest hints, so it must not hide a deny further down:
+//     it is kept as a floor and the walk goes on as if it had not matched;
+//   - a rule without annotations decides as usual.
+//
+// The result is the stricter of the floor and the deciding rule (deny over
+// confirm over allow). steps, when not nil, records the walk.
+func (e *Engine) evaluateUntrusted(server, tool, id string, steps *[]Step) Decision {
+	var floor *Decision
+	final := e.defDecision
+	for i := range e.rules {
+		r := &e.rules[i]
+		if !r.matchesCall(server, tool, id) {
+			if steps != nil {
+				*steps = append(*steps, Step{Label: r.decision.Label, Action: r.decision.Action, Hints: !r.hasHints})
+			}
+			continue
+		}
+		st := Step{Label: r.decision.Label, Glob: true, Action: r.decision.Action}
+		decided := false
+		switch {
+		case !r.hasHints, r.decision.Action == ActionDeny:
+			st.Hints, decided = true, true
+		case r.decision.Action == ActionConfirm:
+			st.Hints, st.Floor = true, true
+			if floor == nil {
+				floor = &r.decision
+			}
+		}
+		if steps != nil {
+			*steps = append(*steps, st)
+		}
+		if decided {
+			final = r.decision
+			break
+		}
+	}
+	if floor != nil && strictness(floor.Action) >= strictness(final.Action) {
+		return *floor
+	}
+	return final
+}
+
+func strictness(a Action) int {
+	switch a {
+	case ActionDeny:
+		return 2
+	case ActionConfirm:
+		return 1
+	}
+	return 0
+}
+
+// UsesAnnotations reports whether some rule has annotations.
+func (e *Engine) UsesAnnotations() bool { return e.usesHints }
+
 // Step is one line of an explanation: how one rule (or the default)
 // compared with the call.
 type Step struct {
@@ -241,6 +385,10 @@ type Step struct {
 	// matched (Hints is true when the rule requires none).
 	Glob, Hints bool
 	Action      Action
+	// Floor: a confirm rule with annotations applied to a tool whose
+	// annotations are not trusted. It does not end the evaluation; the
+	// decision is at least confirm.
+	Floor bool
 }
 
 // Explanation is the decision for a call and how every rule compared with
@@ -254,17 +402,22 @@ type Explanation struct {
 }
 
 // Explain evaluates a call like the middleware does, recording why:
-// listed is whether the server advertises the tool.
-func (e *Engine) Explain(server, tool string, h Hints, listed bool) Explanation {
+// trusted is whether the hints can be relied on (see Hints), listed
+// whether the server advertises the tool.
+func (e *Engine) Explain(server, tool string, h Hints, trusted, listed bool) Explanation {
 	ex := Explanation{Listed: listed}
 	if !listed && e.unknown == ActionDeny {
 		ex.Decision = e.unkDecision
 		return ex
 	}
 	id := server + "." + tool
+	if !trusted && e.usesHints {
+		ex.Decision = e.evaluateUntrusted(server, tool, id, &ex.Steps)
+		return ex
+	}
 	for i := range e.rules {
 		r := &e.rules[i]
-		st := Step{Label: r.decision.Label, Glob: r.match.match(id), Hints: r.hintsMatch(h), Action: r.decision.Action}
+		st := Step{Label: r.decision.Label, Glob: r.matchesCall(server, tool, id), Hints: r.hintsMatch(h), Action: r.decision.Action}
 		ex.Steps = append(ex.Steps, st)
 		if st.Glob && st.Hints {
 			ex.Decision = r.decision

@@ -178,7 +178,7 @@ func (h *Handler) handleSearchTools(ctx context.Context, req *Request, params To
 // awaiting approval ("" when none).
 func (h *Handler) pinSearchWarning(hits []toolsearch.Hit) string {
 	p := h.pinner()
-	if p == nil || p.Mode() != toolpin.ModeWarn {
+	if p == nil || p.Mode() == toolpin.ModeBlock {
 		return ""
 	}
 	parts := make([]string, 0, len(hits))

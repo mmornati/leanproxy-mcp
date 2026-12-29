@@ -3,6 +3,7 @@ package postgresql
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"math"
@@ -10,6 +11,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -22,7 +24,22 @@ const (
 	maxRetries      = 3
 	baseBackoff     = 50 * time.Millisecond
 	DefaultPoolSize = 10
+
+	// DefaultMaxRows and DefaultMaxResultBytes bound what one
+	// postgresql_query call buffers and returns. A result cut short by
+	// either carries "truncated": true.
+	DefaultMaxRows        = 1000
+	DefaultMaxResultBytes = 4 << 20
 )
+
+// dbPool is the part of *pgxpool.Pool the client uses. It exists so the
+// retry, truncation and read-only logic can be exercised without a server.
+type dbPool interface {
+	BeginTx(ctx context.Context, txOptions pgx.TxOptions) (pgx.Tx, error)
+	Exec(ctx context.Context, sql string, arguments ...any) (pgconn.CommandTag, error)
+	Query(ctx context.Context, sql string, args ...any) (pgx.Rows, error)
+	Close()
+}
 
 type ToolDefinition struct {
 	Name        string          `json:"name"`
@@ -33,10 +50,14 @@ type ToolDefinition struct {
 type ToolHandler func(ctx context.Context, args json.RawMessage) (interface{}, error)
 
 type PostgresClient struct {
-	pool   *pgxpool.Pool
+	pool   dbPool
 	logger *slog.Logger
 	config Config
 	tools  map[string]ToolHandler
+	// queryMode is the pgx execution mode forced on every postgresql_query
+	// statement; see readOnlyQueryMode. The zero value leaves the
+	// connection's default in place.
+	queryMode pgx.QueryExecMode
 }
 
 type Config struct {
@@ -49,6 +70,13 @@ type Config struct {
 	// only becomes able to mutate data when an operator explicitly opts
 	// out via LEANPROXY_POSTGRES_READ_ONLY=false.
 	ReadOnly bool `json:"read_only"`
+	// MaxRows caps the rows one postgresql_query call returns. 0 or negative
+	// uses DefaultMaxRows.
+	MaxRows int `json:"max_rows"`
+	// MaxResultBytes caps the total size of the values one postgresql_query
+	// call returns, measured on the wire. 0 or negative uses
+	// DefaultMaxResultBytes.
+	MaxResultBytes int64 `json:"max_result_bytes"`
 }
 
 func DefaultConfig() Config {
@@ -56,7 +84,34 @@ func DefaultConfig() Config {
 		PoolSize:         DefaultPoolSize,
 		StatementTimeout: 30 * time.Second,
 		ReadOnly:         true,
+		MaxRows:          DefaultMaxRows,
+		MaxResultBytes:   DefaultMaxResultBytes,
 	}
+}
+
+// readOnlyQueryMode picks the pgx execution mode for postgresql_query.
+//
+// The read-only guarantee rests on the query running inside a READ ONLY
+// transaction, and that only holds if the query is a single statement. With
+// the extended protocol the server enforces this itself ("cannot insert
+// multiple commands into a prepared statement"). With the simple protocol,
+// which a DSN selects through default_query_exec_mode=simple_protocol, the
+// whole string is sent as one multi-statement Query message, so
+//
+//	SELECT 1; COMMIT; DROP TABLE users
+//
+// ends the read-only transaction and runs the DROP outside it. Queries are
+// therefore never sent in simple-protocol mode: when that is the configured
+// default they use QueryExecModeExec instead, which is the extended protocol
+// with an unnamed statement and no server-side statement cache, so it keeps
+// working behind the transaction-pooling proxies that are the usual reason
+// for choosing the simple protocol. Every other mode already uses the
+// extended protocol and is kept as configured.
+func readOnlyQueryMode(configured pgx.QueryExecMode) pgx.QueryExecMode {
+	if configured == pgx.QueryExecModeSimpleProtocol {
+		return pgx.QueryExecModeExec
+	}
+	return configured
 }
 
 func NewPostgresClient(logger *slog.Logger, cfg Config) (*PostgresClient, error) {
@@ -65,6 +120,12 @@ func NewPostgresClient(logger *slog.Logger, cfg Config) (*PostgresClient, error)
 	}
 	if cfg.StatementTimeout <= 0 {
 		cfg.StatementTimeout = 30 * time.Second
+	}
+	if cfg.MaxRows <= 0 {
+		cfg.MaxRows = DefaultMaxRows
+	}
+	if cfg.MaxResultBytes <= 0 {
+		cfg.MaxResultBytes = DefaultMaxResultBytes
 	}
 
 	poolCfg, err := pgxpool.ParseConfig(cfg.ConnectionString)
@@ -91,9 +152,13 @@ func NewPostgresClient(logger *slog.Logger, cfg Config) (*PostgresClient, error)
 	}
 
 	client := &PostgresClient{
-		pool:   pool,
-		logger: logger,
-		config: cfg,
+		pool:      pool,
+		logger:    logger,
+		config:    cfg,
+		queryMode: readOnlyQueryMode(poolCfg.ConnConfig.DefaultQueryExecMode),
+	}
+	if poolCfg.ConnConfig.DefaultQueryExecMode == pgx.QueryExecModeSimpleProtocol {
+		logger.Warn("default_query_exec_mode=simple_protocol is not used for postgresql_query: it would let a multi-statement string leave the read-only transaction; queries use the extended protocol (exec mode) instead")
 	}
 
 	client.tools = map[string]ToolHandler{
@@ -121,7 +186,7 @@ func (c *PostgresClient) GetTools() []ToolDefinition {
 	tools := []ToolDefinition{
 		{
 			Name:        toolQuery,
-			Description: "Run a read-only SELECT/EXPLAIN/WITH query against the PostgreSQL database (always executed inside a read-only transaction) and return results as a JSON array of rows.",
+			Description: "Run a single read-only SELECT/EXPLAIN/WITH statement against the PostgreSQL database (always executed inside a read-only transaction) and return results as a JSON array of rows. Results are capped in rows and bytes; truncated: true means more rows exist.",
 			InputSchema: json.RawMessage(`{
 				"type": "object",
 				"properties": {
@@ -135,7 +200,7 @@ func (c *PostgresClient) GetTools() []ToolDefinition {
 	if !c.config.ReadOnly {
 		tools = append(tools, ToolDefinition{
 			Name:        toolExecute,
-			Description: "Execute an INSERT, UPDATE, DELETE, or DDL statement against the PostgreSQL database.",
+			Description: "Execute an INSERT, UPDATE, DELETE, or DDL statement against the PostgreSQL database. The statement is sent exactly once: it is never retried, so after a timeout or connection error check whether it was applied before sending it again.",
 			InputSchema: json.RawMessage(`{
 				"type": "object",
 				"properties": {
@@ -182,6 +247,14 @@ func (c *PostgresClient) CallTool(ctx context.Context, name string, args json.Ra
 	return handler(ctx, args)
 }
 
+// withRetry runs a read-only operation, retrying transient failures. It must
+// never be used for postgresql_execute: see runOnce.
+//
+// An attempt is not repeated when its error says the caller's time is up
+// (context deadline or cancellation, a network timeout, the server's own
+// statement_timeout) or when the server understood the statement and
+// rejected it. Retrying a timeout only multiplies the wait: three attempts at
+// a 30s statement timeout used to hold a call for a minute and a half.
 func (c *PostgresClient) withRetry(ctx context.Context, fn func(context.Context) error) error {
 	var lastErr error
 	for attempt := uint(0); attempt < maxRetries; attempt++ {
@@ -195,17 +268,14 @@ func (c *PostgresClient) withRetry(ctx context.Context, fn func(context.Context)
 			}
 		}
 
-		queryCtx, cancel := context.WithTimeout(ctx, c.config.StatementTimeout)
-		err := fn(queryCtx)
-		cancel()
-
+		err := c.runOnce(ctx, fn)
 		if err == nil {
 			return nil
 		}
 
 		lastErr = err
 
-		if isFatalError(err) {
+		if !isRetryable(err) {
 			return err
 		}
 
@@ -214,6 +284,52 @@ func (c *PostgresClient) withRetry(ctx context.Context, fn func(context.Context)
 		}
 	}
 	return fmt.Errorf("after %d retries: %w", maxRetries, lastErr)
+}
+
+// runOnce runs fn exactly once under the statement timeout.
+//
+// postgresql_execute goes through here and nowhere else. A statement that
+// timed out, or whose connection dropped after it was sent, may well have
+// been applied; sending it again would apply a non-idempotent INSERT or
+// UPDATE twice. Whether to retry is the caller's decision, with the error in
+// hand.
+func (c *PostgresClient) runOnce(ctx context.Context, fn func(context.Context) error) error {
+	queryCtx, cancel := context.WithTimeout(ctx, c.config.StatementTimeout)
+	defer cancel()
+	return fn(queryCtx)
+}
+
+// isRetryable reports whether a failed read may be attempted again.
+func isRetryable(err error) bool {
+	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) || pgconn.Timeout(err) {
+		return false
+	}
+
+	var pgErr *pgconn.PgError
+	if errors.As(err, &pgErr) {
+		switch {
+		case pgErr.Code == "40001", // serialization_failure
+			pgErr.Code == "40P01",               // deadlock_detected
+			pgErr.Code == "53300",               // too_many_connections
+			pgErr.Code == "57P01",               // admin_shutdown
+			pgErr.Code == "57P02",               // crash_shutdown
+			pgErr.Code == "57P03",               // cannot_connect_now
+			strings.HasPrefix(pgErr.Code, "08"): // connection_exception
+			return true
+		}
+		// Anything else is the server's verdict on the statement itself
+		// (syntax, permissions, 57014 query_canceled on statement_timeout,
+		// 25006 read_only_sql_transaction, ...): asking again changes nothing.
+		return false
+	}
+
+	errStr := err.Error()
+	if strings.Contains(errStr, "context deadline exceeded") ||
+		strings.Contains(errStr, "context canceled") ||
+		strings.Contains(errStr, "statement timeout") {
+		return false
+	}
+	return !isFatalError(err)
 }
 
 func isFatalError(err error) bool {
@@ -228,6 +344,10 @@ type QueryResult struct {
 	Columns  []string                 `json:"columns"`
 	Rows     []map[string]interface{} `json:"rows"`
 	RowCount int64                    `json:"row_count"`
+	// Truncated is true when the result was cut at the row or byte cap:
+	// Rows holds only the first RowCount rows and more exist. Narrow the
+	// query (LIMIT, fewer columns) to see the rest.
+	Truncated bool `json:"truncated"`
 }
 
 func (c *PostgresClient) handleQuery(ctx context.Context, args json.RawMessage) (interface{}, error) {
@@ -270,10 +390,13 @@ func (c *PostgresClient) handleQuery(ctx context.Context, args json.RawMessage) 
 // always rolls it back afterwards (a read-only transaction cannot commit any
 // change, so rollback vs. commit makes no difference to the database, but
 // rollback is what the story asks for and avoids leaving anything open on
-// error paths). pgx's default query-execution mode uses the extended
-// protocol (parse/bind/execute), which also rejects a query string containing
-// more than one SQL statement, closing the classic ";"-separated
-// multi-statement injection vector.
+// error paths).
+//
+// The query is sent with the extended protocol (parse/bind/execute), which
+// rejects a string containing more than one SQL statement. That is what
+// keeps a ";"-separated COMMIT from ending the read-only transaction early;
+// c.queryMode pins it even when the DSN asks for the simple protocol. See
+// readOnlyQueryMode.
 func (c *PostgresClient) runReadOnlyQuery(ctx context.Context, query string, result *QueryResult) error {
 	tx, err := c.pool.BeginTx(ctx, pgx.TxOptions{AccessMode: pgx.ReadOnly})
 	if err != nil {
@@ -289,25 +412,63 @@ func (c *PostgresClient) runReadOnlyQuery(ctx context.Context, query string, res
 		}
 	}
 
-	rows, err := tx.Query(ctx, query)
+	var queryArgs []any
+	if c.queryMode != 0 {
+		queryArgs = append(queryArgs, c.queryMode)
+	}
+	rows, err := tx.Query(ctx, query, queryArgs...)
 	if err != nil {
 		return fmt.Errorf("query: %w", err)
 	}
 	defer rows.Close()
 
-	columns := make([]string, len(rows.FieldDescriptions()))
-	for i, fd := range rows.FieldDescriptions() {
-		columns[i] = string(fd.Name)
+	return collectRows(rows, c.config.MaxRows, c.config.MaxResultBytes, result)
+}
+
+// collectRows copies rows into result, stopping at maxRows rows or maxBytes
+// of row data, whichever comes first, and setting result.Truncated when it
+// stops with rows left unread.
+//
+// The size of a row is taken from its undecoded wire values, before it is
+// decoded, so a row that would break the budget is never materialized. The
+// caller closes rows; pgx then discards whatever the server still sends, so
+// the cap bounds this process's memory, not the server's work.
+func collectRows(rows pgx.Rows, maxRows int, maxBytes int64, result *QueryResult) error {
+	if maxRows <= 0 {
+		maxRows = DefaultMaxRows
+	}
+	if maxBytes <= 0 {
+		maxBytes = DefaultMaxResultBytes
+	}
+
+	fields := rows.FieldDescriptions()
+	columns := make([]string, len(fields))
+	for i, fd := range fields {
+		columns[i] = fd.Name
 	}
 	result.Columns = columns
 	result.Rows = nil
+	result.Truncated = false
 
+	var size int64
 	for rows.Next() {
+		if len(result.Rows) >= maxRows {
+			result.Truncated = true
+			break
+		}
+		for _, raw := range rows.RawValues() {
+			size += int64(len(raw))
+		}
+		if size > maxBytes {
+			result.Truncated = true
+			break
+		}
+
 		values, err := rows.Values()
 		if err != nil {
 			return fmt.Errorf("read row: %w", err)
 		}
-		row := make(map[string]interface{})
+		row := make(map[string]interface{}, len(columns))
 		for i, col := range columns {
 			row[col] = values[i]
 		}
@@ -315,6 +476,11 @@ func (c *PostgresClient) runReadOnlyQuery(ctx context.Context, query string, res
 	}
 
 	result.RowCount = int64(len(result.Rows))
+	if result.Truncated {
+		// Stopping early is not a failure; rows.Err() after an early stop
+		// only reflects the rows this function chose not to read.
+		return nil
+	}
 	return rows.Err()
 }
 
@@ -339,8 +505,9 @@ func (c *PostgresClient) handleExecute(ctx context.Context, args json.RawMessage
 		return nil, fmt.Errorf("SELECT queries should use the query tool; execute is for DML/DDL")
 	}
 
+	// Exactly once: see runOnce for why execute is never retried.
 	var result ExecuteResult
-	err := c.withRetry(ctx, func(qctx context.Context) error {
+	err := c.runOnce(ctx, func(qctx context.Context) error {
 		tag, err := c.pool.Exec(qctx, params.Statement)
 		if err != nil {
 			return fmt.Errorf("execute: %w", err)
@@ -363,6 +530,18 @@ type TableInfo struct {
 	RowEstimate int64  `json:"row_estimate,omitempty"`
 }
 
+// listTablesSQL resolves each table to its pg_class row through
+// format('%I.%I', ...), which quotes both identifiers. Concatenating them
+// bare (schemaname||'.'||tablename) and casting to regclass failed the whole
+// listing as soon as one name needed quoting: mixed case ("Orders"), a
+// space, a dot, or a reserved word. to_regclass also yields NULL, rather
+// than an error, for a table dropped while the listing runs.
+const listTablesSQL = `SELECT schemaname, tablename, tableowner,
+		COALESCE((SELECT GREATEST(reltuples::bigint, 0) FROM pg_class WHERE oid = to_regclass(format('%I.%I', schemaname, tablename))), 0) AS row_estimate
+ FROM pg_tables
+ WHERE schemaname = $1
+ ORDER BY tablename`
+
 func (c *PostgresClient) handleListTables(ctx context.Context, args json.RawMessage) (interface{}, error) {
 	var params struct {
 		Schema string `json:"schema"`
@@ -378,14 +557,7 @@ func (c *PostgresClient) handleListTables(ctx context.Context, args json.RawMess
 
 	var tables []TableInfo
 	err := c.withRetry(ctx, func(qctx context.Context) error {
-		rows, err := c.pool.Query(qctx,
-			`SELECT schemaname, tablename, tableowner,
-					COALESCE((SELECT reltuples::bigint FROM pg_class WHERE oid = (schemaname||'.'||tablename)::regclass), 0) as row_estimate
-			 FROM pg_tables
-			 WHERE schemaname = $1
-			 ORDER BY tablename`,
-			params.Schema,
-		)
+		rows, err := c.pool.Query(qctx, listTablesSQL, params.Schema)
 		if err != nil {
 			return fmt.Errorf("list tables: %w", err)
 		}

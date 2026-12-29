@@ -326,7 +326,7 @@ func addMCP03ToolPoisoning(r *SecurityReport, cfg *migrate.Config) {
 		}
 	}
 	st := StatusOK
-	if len(pending) > 0 && mode == toolpin.ModeWarn {
+	if len(pending) > 0 && (mode == toolpin.ModeWarn || mode == toolpin.ModeAudit) {
 		st = StatusWarn
 	} else if len(pending) > 0 && mode == toolpin.ModeBlock {
 		st = StatusOK // block mode already refuses the drifted tools
@@ -356,7 +356,7 @@ func pinningModeStatus(mode toolpin.Mode) SecurityStatus {
 	switch mode {
 	case toolpin.ModeBlock:
 		return StatusOK
-	case toolpin.ModeWarn:
+	case toolpin.ModeWarn, toolpin.ModeAudit:
 		return StatusWarn
 	default:
 		return StatusFail

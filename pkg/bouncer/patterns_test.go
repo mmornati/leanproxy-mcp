@@ -133,8 +133,8 @@ func TestBuiltInPatterns(t *testing.T) {
 }
 
 func TestPatternCount(t *testing.T) {
-	if len(BuiltInPatterns) != 29 {
-		t.Errorf("expected 29 built-in patterns, got %d", len(BuiltInPatterns))
+	if len(BuiltInPatterns) != 36 {
+		t.Errorf("expected 36 built-in patterns, got %d", len(BuiltInPatterns))
 	}
 }
 

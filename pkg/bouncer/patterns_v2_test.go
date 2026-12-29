@@ -30,11 +30,52 @@ func builtinPatternCases() map[string]struct {
 	pem, pemBody := g.pemBlock("RSA PRIVATE KEY")
 	pgp, pgpBody := g.pemBlock("PGP PRIVATE KEY BLOCK")
 	cert, certBody := g.pemBlock("CERTIFICATE")
+	asgPW := g.shortPassword()
+	asgTok := g.opaqueToken(32)
+	sigTok := g.opaqueToken(43)
+	bearerTok := g.opaqueToken(40)
+	cookieTok := g.opaqueToken(32)
+	_, truncBody := g.pemBlock("RSA PRIVATE KEY")
+	slashPW := g.chars(lowerAlpha, 5) + "/" + g.opaqueToken(10)
+	upperPAT := upperPrefixed(g.githubPAT()[:38] + "07")
 	type cases = struct {
 		pos []patternCase
 		neg []string
 	}
 	return map[string]cases{
+		"credential-assignment": {pos: []patternCase{
+			{text: "password=" + asgPW + " and more", secret: asgPW, keep: "password="},
+			{text: `db_password: "` + asgPW + `"`, secret: asgPW, keep: "db_password: "},
+			{text: "export github_token=" + asgTok, secret: asgTok, keep: "export github_token="},
+			{text: `apiKey="` + asgTok + `"`, secret: asgTok, keep: "apiKey="},
+			{text: "https://api.example.com/cb?access_token=" + asgTok + "&state=1", secret: asgTok, keep: "&state=1"},
+			{text: "Server=db;User Id=sa;Password=" + asgPW + ";Encrypt=true", secret: asgPW, keep: ";Encrypt=true"},
+		}, neg: []string{
+			"the password: field is required", "token=<token>", `password = getenv("X")`,
+			"password: str", "token: string", "next_page_token=CAESBgoEbmV4dA12",
+			"api_key=settings.OPENAI_API_KEY", "token=your-token-here", "bypass=enabled123",
+		}},
+		"url-signature-param": {pos: []patternCase{
+			{text: "https://acct.blob.core.windows.net/c/b?sv=2022-11-02&sig=" + sigTok + "&se=2030", secret: sigTok, keep: "&se=2030"},
+		}, neg: []string{"https://example.com/?sig=short", "?design=modern-layout-2024-v2-final", "&sig=<signature-goes-here>"}},
+		"bearer-opaque-token": {pos: []patternCase{
+			{text: "Authorization: Bearer " + bearerTok, secret: bearerTok, keep: "Authorization: Bearer "},
+		}, neg: []string{"Authorization: Bearer <token>", "bearer authentication is required", "Bearer YOUR_ACCESS_TOKEN_HERE", "Bearer ${ACCESS_TOKEN}"}},
+		"cookie-header": {pos: []patternCase{
+			{text: "Set-Cookie: session=" + cookieTok + "; Path=/; HttpOnly", secret: cookieTok, keep: "Set-Cookie: "},
+			{text: "Cookie: theme=dark; sid=" + cookieTok, secret: cookieTok, keep: "Cookie: "},
+		}, neg: []string{"Cookie: theme=dark; lang=en", `document.cookie = "theme=dark; path=/"`, "Cookies are small files", "cookie: a small baked treat"}},
+		"pem-private-key-truncated": {pos: []patternCase{
+			{text: "key:\n" + strings.Repeat("-", 5) + "BEGIN RSA PRIVATE KEY" + strings.Repeat("-", 5) + "\n" + truncBody[:200], secret: truncBody[:64]},
+		}, neg: []string{
+			`strings.HasPrefix(pem, "` + strings.Repeat("-", 5) + `BEGIN PRIVATE KEY` + strings.Repeat("-", 5) + `")`,
+			strings.Repeat("-", 5) + "BEGIN PUBLIC KEY" + strings.Repeat("-", 5) + "\nMIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8A",
+		}},
+		"dsn-credentials-slash": {pos: []patternCase{
+			{text: "mongodb://app:" + slashPW + "@db:27017/app", secret: slashPW, keep: "@db:27017/app"},
+		}, neg: []string{"redis://cache:6379/0?client=a@b", "http://localhost:3000/@vite/client", "https://registry.npmjs.org:443/@scope/pkg", "postgres://db.internal:5432/app"}},
+		"token-prefix-case-variant": {pos: one(upperPAT),
+			neg: []string{"GITHUB_PAT_FOR_RELEASE_AUTOMATION_BOT", "NPM_CONFIG_REGISTRY", "see TASK-1234 and RISK-77", "XOXO-" + strings.Repeat("love-", 6)}},
 		"aws-access-key":           {pos: one(g.awsKeyID()), neg: []string{"AKIA123", "akia" + strings.Repeat("A", 16)}},
 		"aws-temporary-access-key": {pos: one(g.awsTempKeyID()), neg: []string{"ASIA is a continent", "ASIA-PACIFIC-REGION-01"}},
 		"aws-secret-access-key": {pos: []patternCase{
@@ -135,7 +176,7 @@ func TestKeywordPrefilterIsExact(t *testing.T) {
 	naive := func(s []byte) []span {
 		var out []span
 		for i := range r.rules {
-			out = r.rules[i].appendSpans(s, out)
+			out = r.rules[i].appendSpans(s, 0, len(s), out)
 		}
 		return mergeSpans(out)
 	}
@@ -205,9 +246,11 @@ func TestEntropyDetector(t *testing.T) {
 		t.Errorf("entropy on: token far from keyword must be kept, got %q", got)
 	}
 	for _, low := range []string{
-		"token: " + strings.Repeat("ab", 16),                  // low entropy
-		"token: 9fceb02d0ae598e95dc970b74767f19372d61af8",     // hex SHA-1 (< 4 bits/char)
-		"token: 3f2b8c1e-9a4d-4e7b-8c21-0242ac120002",         // UUID
+		// No ":" after the keyword: "token: <value>" is a credential
+		// assignment, redacted by its own pattern whatever the entropy.
+		"token " + strings.Repeat("ab", 16),                   // low entropy
+		"token 9fceb02d0ae598e95dc970b74767f19372d61af8",      // hex SHA-1 (< 4 bits/char)
+		"token 3f2b8c1e-9a4d-4e7b-8c21-0242ac120002",          // UUID
 		"password reset for user_account_management_settings", // identifier
 	} {
 		if got := on.RedactText(low); got != low {

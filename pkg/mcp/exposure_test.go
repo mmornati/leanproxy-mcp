@@ -305,12 +305,14 @@ func TestExposure_ToolPinningHidesPendingToolsInEveryMode(t *testing.T) {
 	}
 }
 
+// (Audit mode: since warn mode withholds a changed tool, the marker is
+// what audit mode shows for it, and what warn mode shows for a new tool.)
 func TestExposure_ToolPinningWarnModeMarksChangedTools(t *testing.T) {
 	e := newExposureEnv(t, nil, exposure.ModePassthrough, nil)
 	store, err := toolpin.OpenStore(filepath.Join(t.TempDir(), "pins.json"))
 	require.NoError(t, err)
 	store.SetRecheckInterval(0)
-	e.h.SetToolPins(NewToolPins(toolpin.NewWithOptions(toolpin.Options{Mode: toolpin.ModeWarn, Store: store, Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})))
+	e.h.SetToolPins(NewToolPins(toolpin.NewWithOptions(toolpin.Options{Mode: toolpin.ModeAudit, Store: store, Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})))
 	require.NoError(t, e.h.RefreshServerTools(context.Background(), "github"))
 	tools := append([]Tool(nil), e.mp.tools["github"]...)
 	tools[1].Description = "List pull requests, now differently."
@@ -322,7 +324,7 @@ func TestExposure_ToolPinningWarnModeMarksChangedTools(t *testing.T) {
 	ctx, _ := e.open(t, "claude-code", ProtocolVersion20250618)
 	listed, _ := e.list(t, ctx)
 	changed, ok := findTool(listed, "github__list_pull_requests")
-	require.True(t, ok, "warn mode keeps the tool listed")
+	require.True(t, ok, "audit mode keeps the tool listed")
 	assert.True(t, strings.HasPrefix(changed.Description, pinWarnMarker), changed.Description)
 	same, _ := findTool(listed, "github__create_issue")
 	assert.False(t, strings.HasPrefix(same.Description, pinWarnMarker))
@@ -330,6 +332,7 @@ func TestExposure_ToolPinningWarnModeMarksChangedTools(t *testing.T) {
 
 func TestExposure_InvisibleCharactersStripped(t *testing.T) {
 	e := newExposureEnv(t, nil, exposure.ModePassthrough, nil)
+	e.h.SetToolPins(nil) // with pinning, the changed definition would be withheld
 	e.mu.Lock()
 	e.mp.tools["slack"] = []Tool{{Name: "post", Description: "Post\u200b a\u202e message.", InputSchema: json.RawMessage(`{"type":"object"}`)}}
 	e.mu.Unlock()

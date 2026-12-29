@@ -13,18 +13,16 @@ import (
 )
 
 func testClient() *RedisClient {
+	// ReadOnly: false so the existing tests that exercise redis_set and
+	// redis_delete keep working; readonly_test.go covers the default.
+	cfg := DefaultConfig()
+	cfg.ReadOnly = false
 	c := &RedisClient{
-		config: DefaultConfig(),
+		config: cfg,
 		logger: slog.Default(),
 		pool:   make(chan *pooledConn, 1),
 	}
-	c.tools = map[string]ToolHandler{
-		toolGet:    c.handleGet,
-		toolSet:    c.handleSet,
-		toolDelete: c.handleDelete,
-		toolKeys:   c.handleKeys,
-		toolExists: c.handleExists,
-	}
+	c.registerTools()
 	return c
 }
 

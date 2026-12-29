@@ -331,6 +331,10 @@ func deathKind(hardCtx context.Context, waitErr error, stderr string) string {
 			return KindMemory
 		}
 	}
+	if strings.Contains(stderr, hardStopCPU) {
+		// The worker ended itself at the CPU limit (no kernel kill here).
+		return KindCPU
+	}
 	if errors.Is(hardCtx.Err(), context.DeadlineExceeded) {
 		return KindTimeout
 	}

@@ -11,10 +11,17 @@
 // approve` accepts it; the policy mode decides what a pending tool means:
 //
 //   - off:   nothing is pinned or checked;
-//   - warn:  (default) events are logged and reported by `doctor security`,
-//     and list_tools / search_tools carry a one-line warning;
-//   - block: pending tools are hidden from discovery and calls to them are
-//     refused until approved.
+//   - audit: nothing is withheld: events are logged and reported by
+//     `doctor security`, and list_tools / search_tools carry a one-line
+//     warning. This is the explicit opt-out from enforcement;
+//   - warn:  (default) a tool whose definition changed after it was
+//     approved, and a tool the scanner flags with a high-severity finding,
+//     is hidden from discovery and calls to it are refused until it is
+//     approved. A new tool without such a finding stays usable, with the
+//     warning;
+//   - block: every pending tool (new or changed) is hidden and refused
+//     until approved, and so are all tools of a server whose identity
+//     changed.
 //
 // The scanner (Scanner) looks for hidden instructions, sensitive paths,
 // invisible or bidi unicode, external URLs, base64 blobs and overlong
@@ -36,7 +43,13 @@ type Mode string
 const (
 	// ModeOff disables pinning and drift detection.
 	ModeOff Mode = "off"
-	// ModeWarn logs drift and adds a warning to discovery output (default).
+	// ModeAudit logs drift and adds a warning to discovery output; nothing
+	// is withheld or refused.
+	ModeAudit Mode = "audit"
+	// ModeWarn (default) withholds what is most likely an attack: a tool
+	// whose definition changed after approval (a rug pull) and a tool with
+	// a high-severity scanner finding (poisoning). Other new tools only
+	// get the warning.
 	ModeWarn Mode = "warn"
 	// ModeBlock hides new or changed tools and refuses calls to them until
 	// they are approved.
@@ -53,7 +66,7 @@ const PinsFileEnv = "LEANPROXY_PINS_FILE"
 // Config is the `security.tool_pinning:` block. A nil *Config means the
 // defaults: mode warn, the default pin file, no extra allowed domains.
 type Config struct {
-	// Mode is off, warn (default) or block.
+	// Mode is off, audit, warn (default) or block.
 	Mode Mode `yaml:"mode,omitempty"`
 	// Path overrides the pin file (default ~/.config/leanproxy/pins.json;
 	// the LEANPROXY_PINS_FILE environment variable wins over both).
@@ -91,9 +104,9 @@ func (c *Config) Validate() error {
 		return nil
 	}
 	switch c.EffectiveMode() {
-	case ModeOff, ModeWarn, ModeBlock:
+	case ModeOff, ModeAudit, ModeWarn, ModeBlock:
 	default:
-		return fmt.Errorf("security.tool_pinning.mode: %q is not one of off, warn, block", c.Mode)
+		return fmt.Errorf("security.tool_pinning.mode: %q is not one of off, audit, warn, block", c.Mode)
 	}
 	if c.MaxDescriptionChars < 0 {
 		return fmt.Errorf("security.tool_pinning.max_description_chars must be >= 0, got %d", c.MaxDescriptionChars)

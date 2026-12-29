@@ -66,12 +66,18 @@ type RedactionMeta struct {
 }
 
 type Redactor struct {
-	patterns     []*regexp.Regexp
+	patterns []*regexp.Regexp
+	// plain makes every rule run its pattern over the whole text (after the
+	// keyword gate), without line windows or keyword anchoring. It is the
+	// reference the optimized paths are checked against in tests; see
+	// newPlainRedactor.
+	plain        bool
 	rules        []rule
 	always       []int
 	kw           *kwMatcher
 	entropy      bool
 	entropyIdx   int
+	invisibleIdx int
 	alertManager *AlertManager
 	bufferSize   int
 	maxOverlap   int
@@ -102,6 +108,17 @@ func NewRedactorWithOptions(patterns []*regexp.Regexp, opts RedactorOptions) *Re
 		bufferSize:   4096,
 		maxOverlap:   defaultMaxOverlap,
 	}
+	r.compileRules()
+	return r
+}
+
+// newPlainRedactor builds a redactor that applies the same patterns and
+// shape checks with the simplest execution: each rule whose keyword occurs
+// runs its pattern over the whole text. It is slower and is the reference
+// for the differential tests (the optimized engine must redact at least
+// what this one does).
+func newPlainRedactor(patterns []*regexp.Regexp) *Redactor {
+	r := &Redactor{patterns: patterns, plain: true, bufferSize: 4096, maxOverlap: defaultMaxOverlap}
 	r.compileRules()
 	return r
 }
@@ -249,10 +266,47 @@ func (r *Redactor) findSpans(data []byte) []span {
 // flat: the same backing array is reused across all scans inside one
 // RedactStream invocation and across calls.
 func (r *Redactor) findSpansInto(data []byte, dst []span) []span {
-	mask := r.acquireMask()
-	defer releaseMask(mask)
-	r.kw.scan(data, mask)
-	return r.findSpansMasked(data, mask, false, dst)
+	st := r.acquireScratch()
+	defer releaseScratch(st)
+	return r.scanSpans(st, data, false, dst)
+}
+
+var (
+	pemBeginMarker = []byte("-----BEGIN ")
+	pemEndMarker   = []byte("-----END ")
+	pemPrivateKey  = []byte("PRIVATE KEY")
+)
+
+// pemLabelWindow is how far after "-----BEGIN " the words "PRIVATE KEY" of
+// a private key header are looked for ("ENCRYPTED PRIVATE KEY", "PGP
+// PRIVATE KEY BLOCK", ...).
+const pemLabelWindow = 40
+
+// openPrivateKeyStart returns the offset of the last "-----BEGIN ...
+// PRIVATE KEY" header in data that no "-----END " line follows, or -1. A
+// header cut off before its label could be read counts: it may be one.
+func openPrivateKeyStart(data []byte) int {
+	p := bytes.LastIndex(data, pemBeginMarker)
+	if p < 0 {
+		return -1
+	}
+	rest := data[p+len(pemBeginMarker):]
+	if bytes.Contains(rest, pemEndMarker) {
+		return -1
+	}
+	label := rest
+	if len(label) > pemLabelWindow {
+		label = label[:pemLabelWindow]
+		if !bytes.Contains(label, pemPrivateKey) {
+			return -1
+		}
+		return p
+	}
+	// Short tail: the label may still be arriving.
+	if bytes.Contains(label, pemPrivateKey) || !bytes.ContainsAny(label, "\n") {
+		return p
+	}
+	return -1
 }
 
 // mergeSpans coalesces overlapping or adjacent spans in place. The input
@@ -425,7 +479,9 @@ func (r *Redactor) RedactStream(reader io.Reader, writer io.Writer, meta ...*Red
 		// is the maximum range any of the built-in patterns can produce.
 		// At EOF we always do a final scan so nothing is left unredacted.
 		var spans []span
+		scanned := false
 		if atEOF || lastScanCarryLen == 0 || len(carry)-lastScanCarryLen >= rescanInterval {
+			scanned = true
 			spans = r.findSpansInto(carry, spansBuf)
 			r.streamScans.Add(1)
 			lastScanCarryLen = len(carry)
@@ -464,6 +520,31 @@ func (r *Redactor) RedactStream(reader io.Reader, writer io.Writer, meta ...*Red
 				} else {
 					hold = len(carry)
 				}
+			}
+		}
+		if !atEOF {
+			// A private key whose END line has not arrived is held back
+			// from its BEGIN line. The truncated-key pattern matches what
+			// is there so far, but its match can stop short of the end of
+			// the carry (before a trailing newline), so the hold above
+			// does not see it as pending: without this the BEGIN line and
+			// the first body lines would be emitted (redacted) and the
+			// following body lines, which no pattern recognizes on their
+			// own, would go out in clear with the next chunk.
+			// (Looked for only after a scan: without one there are no
+			// spans and the whole carry is held anyway.)
+			if scanned {
+				if p := openPrivateKeyStart(carry); p >= 0 && len(carry)-p <= maxPendingMatch && len(carry)-p > hold {
+					hold = len(carry) - p
+				}
+			}
+			// Spans that reach into the held-back tail are found again at
+			// the next scan; one that straddles the boundary moves it.
+			for n := len(spans); n > 0 && spans[n-1].end > len(carry)-hold; n = len(spans) {
+				if spans[n-1].start < len(carry)-hold {
+					hold = len(carry) - spans[n-1].start
+				}
+				spans = spans[:n-1]
 			}
 		}
 		emitEnd := len(carry) - hold

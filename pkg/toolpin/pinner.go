@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"regexp"
 	"sort"
 	"strings"
 	"sync"
@@ -170,9 +171,10 @@ func (p *Pinner) Observe(server string, info *ServerInfo, defs []Definition) []E
 			canon, _ = json.Marshal(d)
 		}
 		sum := sha256.Sum256(canon)
-		if _, dup := observed[d.Name]; !dup {
-			order = append(order, d.Name)
+		if _, dup := observed[d.Name]; dup {
+			continue // a repeated name: the first definition is the tool
 		}
+		order = append(order, d.Name)
 		observed[d.Name] = observedTool{def: d, hash: HashPrefix + hex.EncodeToString(sum[:]), canon: canon}
 	}
 	sort.Strings(order)
@@ -199,7 +201,11 @@ func (p *Pinner) Observe(server string, info *ServerInfo, defs []Definition) []E
 	if err != nil && !errors.Is(err, errNoChange) {
 		p.logger.Warn("tool pinning: cannot write the pin file; pins are kept in memory", "path", p.store.Path(), "error", err)
 	}
-	p.observed.Store(server, true)
+	hashes := make(map[string]string, len(observed))
+	for name, o := range observed {
+		hashes[name] = o.hash
+	}
+	p.observed.Store(server, hashes)
 	events = append(events, p.shadowing(server)...)
 	for _, ev := range events {
 		p.emit(ev)
@@ -278,6 +284,7 @@ func (p *Pinner) pinFirstUse(f *File, server string, info *ServerInfo, order []s
 		sev := MaxSeverity(findings)
 		if sev == SeverityHigh {
 			tp.Pending = &Observed{Hash: o.hash, Definition: o.canon, Findings: findings, SeenAt: now}
+			tp.Baseline = o.hash
 			flagged++
 		} else {
 			approvedAt := now
@@ -346,14 +353,26 @@ func (p *Pinner) compare(sp *ServerPins, server string, info *ServerInfo, order 
 		tp := sp.Tools[name]
 		if tp == nil {
 			findings := p.scan(server, o.def)
-			tp = &ToolPin{FirstSeen: now, Pending: &Observed{Hash: o.hash, Definition: o.canon, Findings: findings, SeenAt: now}}
+			tp = &ToolPin{FirstSeen: now, Baseline: o.hash, Pending: &Observed{Hash: o.hash, Definition: o.canon, Findings: findings, SeenAt: now}}
+			kind := EventToolAdded
+			if sp.BaselineOverflow {
+				// Possibly a dropped record coming back: not known to
+				// be new.
+				tp.Baseline, kind = BaselineLost, EventToolChanged
+			}
 			sp.Tools[name] = tp
-			events = append(events, Event{Time: now, Kind: EventToolAdded, Server: server, Tool: name, Severity: MaxSeverity(findings),
+			events = append(events, Event{Time: now, Kind: kind, Server: server, Tool: name, Severity: MaxSeverity(findings),
 				Detail: findingsDetail(findings), Diff: tp.Diff(server, name)})
 			continue
 		}
 		wasRemoved := tp.RemovedAt != nil
 		tp.RemovedAt = nil
+		if tp.Hash == "" && tp.Baseline == "" && tp.Pending != nil {
+			// A pin file from before baselines: what was pending is what
+			// was served.
+			tp.Baseline = tp.Pending.Hash
+			dirty = true
+		}
 		switch {
 		case tp.Hash == o.hash:
 			if tp.Pending != nil {
@@ -368,8 +387,8 @@ func (p *Pinner) compare(sp *ServerPins, server string, info *ServerInfo, order 
 			findings := p.scan(server, o.def)
 			tp.Pending = &Observed{Hash: o.hash, Definition: o.canon, Findings: findings, SeenAt: now}
 			kind := EventToolChanged
-			if tp.Hash == "" {
-				kind = EventToolAdded
+			if tp.Status() == StatusNew {
+				kind = EventToolAdded // back to the definition first seen
 			}
 			events = append(events, Event{Time: now, Kind: kind, Server: server, Tool: name, Severity: MaxSeverity(findings),
 				Detail: findingsDetail(findings), Diff: tp.Diff(server, name)})
@@ -381,16 +400,47 @@ func (p *Pinner) compare(sp *ServerPins, server string, info *ServerInfo, order 
 		if _, ok := observed[name]; ok || tp.RemovedAt != nil {
 			continue
 		}
-		if tp.Hash == "" {
-			delete(sp.Tools, name) // never approved: nothing to keep
+		if tp.Hash == "" && tp.Baseline == "" {
+			delete(sp.Tools, name) // nothing was ever served under this name
 		} else {
+			// Kept, for a tool never approved too: its baseline must
+			// survive, or leaving and coming back would reset it.
 			removedAt := now
 			tp.RemovedAt = &removedAt
 			tp.Pending = nil
 		}
 		events = append(events, Event{Time: now, Kind: EventToolRemoved, Server: server, Tool: name})
 	}
+	pruneRemovedUnapproved(sp)
 	return events, dirty || len(events) > 0
+}
+
+// maxRemovedUnapproved bounds, per server, the records kept for tools that
+// were never approved and are no longer listed (a server can invent names
+// without end). Beyond it the ones removed longest ago are forgotten.
+const maxRemovedUnapproved = 256
+
+func pruneRemovedUnapproved(sp *ServerPins) {
+	var names []string
+	for name, tp := range sp.Tools {
+		if tp.Hash == "" && tp.RemovedAt != nil {
+			names = append(names, name)
+		}
+	}
+	if len(names) <= maxRemovedUnapproved {
+		return
+	}
+	sort.Slice(names, func(i, j int) bool {
+		a, b := sp.Tools[names[i]].RemovedAt, sp.Tools[names[j]].RemovedAt
+		if !a.Equal(*b) {
+			return a.After(*b) // most recently removed first
+		}
+		return names[i] < names[j]
+	})
+	for _, name := range names[maxRemovedUnapproved:] {
+		delete(sp.Tools, name)
+	}
+	sp.BaselineOverflow = true
 }
 
 func findingsDetail(fs []Finding) string {
@@ -526,9 +576,12 @@ func (p *Pinner) emit(ev Event) {
 }
 
 func eventSummary(ev Event, mode Mode) string {
-	held := ""
-	if mode == ModeBlock {
-		held = "; blocked until approved"
+	held, changedHeld := "", ""
+	switch mode {
+	case ModeBlock:
+		held, changedHeld = "; blocked until approved", "; blocked until approved"
+	case ModeWarn:
+		changedHeld = "; blocked until approved"
 	}
 	switch ev.Kind {
 	case EventServerPinned:
@@ -536,7 +589,7 @@ func eventSummary(ev Event, mode Mode) string {
 	case EventToolAdded:
 		return "new tool" + held
 	case EventToolChanged:
-		return "tool definition changed since it was approved" + held
+		return "tool definition changed since it was approved or first seen" + changedHeld
 	case EventToolRemoved:
 		return "pinned tool no longer listed"
 	case EventToolReverted:
@@ -608,6 +661,9 @@ type Unapproved struct {
 	Tool     string
 	Status   Status
 	Severity Severity
+	// NeverApproved: no definition of the tool was ever approved (a
+	// changed tool that is not: it changed since it was first seen).
+	NeverApproved bool
 }
 
 func (p *Pinner) index() *pinIndex {
@@ -622,7 +678,7 @@ func (p *Pinner) index() *pinIndex {
 			tools:           make(map[string]Unapproved, len(sp.Tools)),
 		}
 		for tname, tp := range sp.Tools {
-			u := Unapproved{Tool: tname, Status: tp.Status()}
+			u := Unapproved{Tool: tname, Status: tp.Status(), NeverApproved: tp.Hash == ""}
 			if tp.Pending != nil {
 				u.Severity = MaxSeverity(tp.Pending.Findings)
 			}
@@ -651,8 +707,37 @@ func (p *Pinner) Observed(server string) bool {
 	return ok
 }
 
-// Check returns a tool's status and whether the policy refuses it (block
-// mode, and the tool is new, changed, or its server's identity changed).
+// Trusted reports whether the definition server last listed for tool, in
+// this process, is the approved one: same hash as the pin, nothing
+// pending. The annotations of such a tool can be relied on.
+func (p *Pinner) Trusted(server, tool string) bool {
+	if p == nil || p.mode == ModeOff {
+		return false
+	}
+	v, ok := p.observed.Load(server)
+	if !ok {
+		return false
+	}
+	hash := v.(map[string]string)[tool]
+	sp := p.store.Current().Servers[server]
+	if hash == "" || sp == nil {
+		return false
+	}
+	tp := sp.Tools[tool]
+	return tp != nil && tp.Status() == StatusApproved && tp.Hash == hash
+}
+
+// Enforcing reports whether the mode can withhold tools (warn, block).
+func (p *Pinner) Enforcing() bool {
+	return p != nil && (p.mode == ModeWarn || p.mode == ModeBlock)
+}
+
+// Check returns a tool's status and whether the policy refuses it:
+//
+//   - block: the tool is new or changed, or its server's identity changed;
+//   - warn:  the tool's definition changed after it was approved, or the
+//     scanner has a high-severity finding on its pending definition;
+//   - audit, off: never.
 func (p *Pinner) Check(server, tool string) (Status, bool) {
 	if p == nil || p.mode == ModeOff {
 		return StatusUnknown, false
@@ -661,9 +746,27 @@ func (p *Pinner) Check(server, tool string) (Status, bool) {
 	if si == nil {
 		return StatusUnknown, false
 	}
-	status := si.tools[tool].Status
-	blocked := p.mode == ModeBlock && (si.identityPending || status == StatusNew || status == StatusChanged)
-	return status, blocked
+	u := si.tools[tool]
+	pending := u.Status == StatusNew || u.Status == StatusChanged
+	switch p.mode {
+	case ModeBlock:
+		return u.Status, si.identityPending || pending
+	case ModeWarn:
+		return u.Status, u.Status == StatusChanged || (pending && u.Severity == SeverityHigh)
+	}
+	return u.Status, false
+}
+
+// Refusal is the error a refused call to server's tool gets: why, and the
+// commands that review and approve it.
+func (p *Pinner) Refusal(server, tool string) string {
+	status, _ := p.Check(server, tool)
+	identity := p.mode == ModeBlock && p.IdentityPending(server)
+	var u Unapproved
+	if si := p.index().servers[server]; si != nil {
+		u = si.tools[tool]
+	}
+	return blockedMessage(server, tool, status, identity, u.Severity == SeverityHigh, u.NeverApproved)
 }
 
 // IdentityPending reports whether server's serverInfo name changed and
@@ -721,12 +824,38 @@ func (p *Pinner) Servers() []string {
 
 // BlockedMessage is the error a refused tool call gets.
 func BlockedMessage(server, tool string, status Status, identity bool) string {
-	reason := "its definition changed since it was approved"
+	return blockedMessage(server, tool, status, identity, false, false)
+}
+
+// printableName is what a tool name may look like to be repeated in text a
+// model reads. The name comes from the upstream server and is not approved:
+// anything else is described, not quoted.
+var printableName = regexp.MustCompile(`^[A-Za-z0-9_.-]{1,64}$`)
+
+// PrintableName reports whether an unapproved tool's name can be shown in
+// a notice, a warning or a refusal.
+func PrintableName(name string) bool { return printableName.MatchString(name) }
+
+func blockedMessage(server, tool string, status Status, identity, high, neverApproved bool) string {
+	reason := "its definition changed since it was approved (this is expected after upgrading the server: review the change, then approve it)"
 	switch {
 	case identity:
 		reason = "its server's identity (serverInfo name) changed since it was approved"
+	case status == StatusNew && high:
+		reason = "it is new and the scanner found a high-severity issue in its description or schema"
 	case status == StatusNew:
 		reason = "it is new and has not been approved"
+	case neverApproved && high:
+		reason = "its definition changed since it was first seen, before anyone approved it, and the scanner found a high-severity issue in the new one"
+	case neverApproved:
+		reason = "its definition changed since it was first seen, before anyone approved it"
+	case high:
+		reason = "its definition changed since it was approved, and the scanner found a high-severity issue in the new one"
+	}
+	if !PrintableName(tool) {
+		// The name itself is unapproved text: describe, do not repeat.
+		return fmt.Sprintf("this tool of server %s is blocked by tool pinning: %s. Its name is not shown here. Review it with `leanproxy-mcp tools pins diff %s`, then approve it with `leanproxy-mcp tools pins approve %s <tool>` (or `--all`).",
+			server, reason, server, server)
 	}
 	return fmt.Sprintf("tool %s/%s is blocked by tool pinning: %s. Review it with `leanproxy-mcp tools pins diff %s`, then approve it with `%s`.",
 		server, tool, reason, server, approveHint(server, tool, identity))
@@ -766,11 +895,18 @@ func Approve(f *File, server string, tools []string, all bool, now time.Time) ([
 			at := now
 			tp.Hash, tp.Definition, tp.Findings = tp.Pending.Hash, tp.Pending.Definition, tp.Pending.Findings
 			tp.Pending, tp.Approval, tp.ApprovedAt = nil, ApprovalManual, &at
+			tp.Baseline = ""
 			done = append(done, name)
 		default:
 			return false
 		}
 		return true
+	}
+	clearOverflow := func() {
+		if sp.BaselineOverflow {
+			sp.BaselineOverflow = false
+			done = append(done, "baseline overflow marker")
+		}
 	}
 	switch {
 	case all:
@@ -778,8 +914,10 @@ func Approve(f *File, server string, tools []string, all bool, now time.Time) ([
 		for _, name := range sp.SortedToolNames() {
 			approveTool(name, sp.Tools[name])
 		}
+		clearOverflow()
 	case len(tools) == 0:
 		approveIdentity()
+		clearOverflow()
 		if len(done) == 0 {
 			return nil, fmt.Errorf("server %q has no pending identity change; name the tools to approve or pass --all", server)
 		}

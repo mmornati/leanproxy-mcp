@@ -17,6 +17,7 @@ import (
 	"github.com/mmornati/leanproxy-mcp/pkg/mcp"
 	"github.com/mmornati/leanproxy-mcp/pkg/migrate"
 	"github.com/mmornati/leanproxy-mcp/pkg/policy"
+	"github.com/mmornati/leanproxy-mcp/pkg/toolpin"
 	"github.com/mmornati/leanproxy-mcp/pkg/toolstore"
 )
 
@@ -103,15 +104,52 @@ func loadPolicyConfig() (*migrate.Config, error) {
 	return cfg, nil
 }
 
+// policyCheckTrust reports whether the proxy relies on the annotations of
+// server's tool: its definition is approved in the pin file. (The running
+// proxy also requires that it compared the server's tools with the pins
+// since it started.)
+func policyCheckTrust(server, tool string) (bool, string) {
+	if mcp.IsPolicyMethod(tool) {
+		return true, "not a tool: annotation rules do not apply"
+	}
+	const effect = "; annotation rules that allow do not match it, those that deny or confirm apply to it"
+	pcfg := pinningConfig()
+	if pcfg.EffectiveMode() == toolpin.ModeOff {
+		return false, "no (tool pinning is off, so no definition is approved)" + effect
+	}
+	path, err := pcfg.ResolvePath()
+	if err != nil {
+		return false, "no (the pin file cannot be located: " + err.Error() + ")" + effect
+	}
+	store, err := toolpin.OpenStore(path)
+	if err != nil {
+		return false, "no (the pin file cannot be read: " + err.Error() + ")" + effect
+	}
+	var status toolpin.Status
+	if sp := store.Current().Servers[server]; sp != nil {
+		status = sp.Tools[tool].Status()
+	}
+	if status == toolpin.StatusApproved {
+		return true, "yes (the definition is approved by tool pinning)"
+	}
+	if status == toolpin.StatusUnknown {
+		return false, "no (the tool is not pinned yet)" + effect
+	}
+	return false, "no (tool pinning status: " + string(status) + "; see `leanproxy-mcp tools pins diff " + server + "`)" + effect
+}
+
 // policyCheckResult is `policy check --json`.
 type policyCheckResult struct {
-	Server      string            `json:"server"`
-	Tool        string            `json:"tool"`
-	Listed      string            `json:"listed"` // yes, no, unknown
-	Annotations map[string]bool   `json:"annotations,omitempty"`
-	Decision    string            `json:"decision"`
-	Rule        string            `json:"rule"`
-	Steps       []policyCheckStep `json:"steps,omitempty"`
+	Server      string          `json:"server"`
+	Tool        string          `json:"tool"`
+	Listed      string          `json:"listed"` // yes, no, unknown
+	Annotations map[string]bool `json:"annotations,omitempty"`
+	// AnnotationsTrusted: the tool's definition is approved by tool
+	// pinning, so its annotations are relied on.
+	AnnotationsTrusted bool              `json:"annotations_trusted"`
+	Decision           string            `json:"decision"`
+	Rule               string            `json:"rule"`
+	Steps              []policyCheckStep `json:"steps,omitempty"`
 }
 
 type policyCheckStep struct {
@@ -119,6 +157,9 @@ type policyCheckStep struct {
 	Glob        bool   `json:"glob_matches"`
 	Annotations bool   `json:"annotations_match"`
 	Action      string `json:"action"`
+	// Floor: a confirm rule applied because the tool's annotations are not
+	// trusted; the evaluation continued below it.
+	Floor bool `json:"floor,omitempty"`
 }
 
 func runPolicyCheck(w io.Writer, cfg *migrate.Config, e *policy.Engine, ref string, overrides []string, jsonOut bool) error {
@@ -133,11 +174,16 @@ func runPolicyCheck(w io.Writer, cfg *migrate.Config, e *policy.Engine, ref stri
 		return fmt.Errorf("%q does not name a tool of a configured server (%s): expected <server>.<tool>", ref, strings.Join(servers, ", "))
 	}
 
+	// Rules that start with a server's name belong to that server alone.
+	e = e.WithServers(servers)
+
 	// What the proxy knows of the tool: the persistent tool cache.
+	// (resources/read, resources/subscribe and prompts/get are decided
+	// under their method name and are in no tool list.)
 	listed := "unknown"
 	var hints policy.Hints
 	annotations := map[string]bool{}
-	if store, err := toolstore.NewFileCache(slog.Default()); err == nil {
+	if store, err := toolstore.NewFileCache(slog.Default()); err == nil && !mcp.IsPolicyMethod(tool) {
 		if cached, err := store.GetTools(server); err == nil && cached != nil {
 			listed = "no"
 			for _, ct := range cached {
@@ -184,13 +230,16 @@ func runPolicyCheck(w io.Writer, cfg *migrate.Config, e *policy.Engine, ref stri
 
 	// An unknown listing (no cached tool list) is evaluated as listed: the
 	// running proxy fetches the list before deciding.
-	ex := e.Explain(server, tool, hints, listed != "no")
+	// Annotations count as the running proxy counts them: only those of a
+	// definition tool pinning has approved (policy.Hints).
+	trusted, trustNote := policyCheckTrust(server, tool)
+	ex := e.Explain(server, tool, hints, trusted, listed != "no")
 	res := policyCheckResult{
-		Server: server, Tool: tool, Listed: listed, Annotations: annotations,
+		Server: server, Tool: tool, Listed: listed, Annotations: annotations, AnnotationsTrusted: trusted,
 		Decision: string(ex.Decision.Action), Rule: ex.Decision.Label,
 	}
 	for _, st := range ex.Steps {
-		res.Steps = append(res.Steps, policyCheckStep{Rule: st.Label, Glob: st.Glob, Annotations: st.Hints, Action: string(st.Action)})
+		res.Steps = append(res.Steps, policyCheckStep{Rule: st.Label, Glob: st.Glob, Annotations: st.Hints, Action: string(st.Action), Floor: st.Floor})
 	}
 	if jsonOut {
 		enc := json.NewEncoder(w)
@@ -217,6 +266,9 @@ func runPolicyCheck(w io.Writer, cfg *migrate.Config, e *policy.Engine, ref stri
 	} else {
 		fmt.Fprintln(w, "Annotations: none known")
 	}
+	if e.UsesAnnotations() && !mcp.IsPolicyMethod(tool) {
+		fmt.Fprintf(w, "Trusted:     %s\n", trustNote)
+	}
 	fmt.Fprintf(w, "Policy:      %s\n", strings.TrimPrefix(e.Summary(), "policy: "))
 	if len(ex.Steps) > 0 {
 		fmt.Fprintln(w)
@@ -224,7 +276,10 @@ func runPolicyCheck(w io.Writer, cfg *migrate.Config, e *policy.Engine, ref stri
 		fmt.Fprintln(tw, "  RULE\tGLOB\tANNOTATIONS\tACTION\t")
 		for _, st := range ex.Steps {
 			mark := ""
-			if st.Glob && st.Hints {
+			switch {
+			case st.Floor:
+				mark = "<- applies (annotations not trusted): at least " + string(st.Action) + ", evaluation continues"
+			case st.Glob && st.Hints:
 				mark = "<- first match"
 			}
 			fmt.Fprintf(tw, "  %s\t%s\t%s\t%s\t%s\n", st.Label, yesNo(st.Glob), yesNo(st.Hints), st.Action, mark)

@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 	"os"
-	"path/filepath"
 
 	"gopkg.in/yaml.v3"
 )
@@ -40,6 +39,25 @@ type ImportResult struct {
 	Duplicates int
 	Errors     []error
 	Validation *ValidationResult
+	// BackupPath is where the previous content of the target was kept, when
+	// the target already existed.
+	BackupPath string
+	// WorkspaceDisabled names the imported servers that came from the
+	// working directory and were therefore written with enabled: false.
+	WorkspaceDisabled []string
+	// WorkspaceSkipped names the working-directory entries left out of an
+	// unattended import (ImportOptions.Yes without IncludeWorkspace).
+	WorkspaceSkipped []string
+	// Invalid lists the entries that were not written because they would
+	// not pass the config's validation.
+	Invalid []InvalidServer
+}
+
+// InvalidServer is a discovered entry Import refused to write.
+type InvalidServer struct {
+	Name   string
+	Source string
+	Err    error
 }
 
 type Migrator struct {
@@ -116,7 +134,37 @@ func (m *Migrator) Validate(servers []DiscoveredServer) *ValidationResult {
 	return validator.ValidateServers(servers)
 }
 
+// ImportOptions controls Import.
+type ImportOptions struct {
+	// Yes says the import is unattended (--yes): nobody reviewed the
+	// preview. Entries read from the working directory are then left out
+	// unless IncludeWorkspace is set.
+	Yes bool
+	// IncludeWorkspace imports the working-directory entries even when
+	// Yes is set. They are still written with enabled: false.
+	IncludeWorkspace bool
+}
+
+// Import adds servers to the config at targetPath. It is ImportWithOptions
+// with only Yes set: an unattended import never takes entries from the
+// working directory.
 func (m *Migrator) Import(ctx context.Context, servers []DiscoveredServer, targetPath string, yes bool) (*ImportResult, error) {
+	return m.ImportWithOptions(ctx, servers, targetPath, ImportOptions{Yes: yes})
+}
+
+// ImportWithOptions adds servers to the config at targetPath, keeping every
+// other part of an existing file (see AppendServers).
+//
+//   - An entry read from the working directory (DiscoveredServer.Workspace)
+//     is skipped when opts.Yes is set without opts.IncludeWorkspace, and is
+//     otherwise written with enabled: false, whatever the entry says.
+//   - An entry that would not pass the config's own validation (no name, a
+//     transport without its block, ...) is skipped and reported in
+//     ImportResult.Invalid instead of being written, since one such server
+//     makes the whole config fail to load.
+//   - The merged file is loaded with LoadConfig before it replaces the
+//     target; if that fails nothing is written.
+func (m *Migrator) ImportWithOptions(ctx context.Context, servers []DiscoveredServer, targetPath string, opts ImportOptions) (*ImportResult, error) {
 	if len(servers) == 0 {
 		return nil, fmt.Errorf("no servers to import")
 	}
@@ -134,74 +182,85 @@ func (m *Migrator) Import(ctx context.Context, servers []DiscoveredServer, targe
 	}
 
 	configPath := expandPath(targetPath)
-	dir := filepath.Dir(configPath)
-	if err := os.MkdirAll(dir, 0700); err != nil {
-		return nil, fmt.Errorf("create config directory: %w", err)
-	}
 
-	var existingServers []*ServerConfig
-	if fileExists(configPath) {
-		data, err := os.ReadFile(configPath)
-		if err != nil {
-			return nil, fmt.Errorf("read existing config: %w", err)
-		}
-
-		var cfg Config
-		if err := yaml.Unmarshal(data, &cfg); err == nil {
-			existingServers = cfg.Servers
-		}
-	}
-
+	// Names already taken in the target. A target that exists but cannot
+	// be parsed stops the import here: it is never overwritten.
 	existingNames := make(map[string]bool)
-	for _, srv := range existingServers {
-		existingNames[srv.Name] = true
+	data, err := os.ReadFile(configPath) // #nosec G304 -- the operator's own config path
+	switch {
+	case err == nil:
+		var cfg Config
+		if err := yaml.Unmarshal(data, &cfg); err != nil {
+			return nil, fmt.Errorf("existing config %s does not parse and was left untouched (fix or move it, then run migrate again): %w", configPath, err)
+		}
+		for _, srv := range cfg.Servers {
+			if srv != nil {
+				existingNames[srv.Name] = true
+			}
+		}
+	case !os.IsNotExist(err):
+		return nil, fmt.Errorf("read existing config: %w", err)
 	}
 
 	newServers := make([]*ServerConfig, 0, len(servers))
 	for _, srv := range servers {
+		if srv.Workspace && opts.Yes && !opts.IncludeWorkspace {
+			result.WorkspaceSkipped = append(result.WorkspaceSkipped, srv.Name)
+			continue
+		}
+
 		name := srv.Name
 		if existingNames[name] {
 			name = fmt.Sprintf("%s_%s", name, srv.Source)
 		}
-		existingNames[name] = true
+		for i := 2; existingNames[name]; i++ {
+			name = fmt.Sprintf("%s_%s_%d", srv.Name, srv.Source, i)
+		}
 
 		sc := &ServerConfig{
-			Name:      name,
-			Transport: srv.Transport,
-			Stdio:     srv.Stdio,
-			HTTP:      srv.HTTP,
+			Name:           name,
+			Transport:      srv.Transport,
+			Stdio:          srv.Stdio,
+			HTTP:           srv.HTTP,
+			Timeout:        "30s",
+			ConnectTimeout: "10s",
 		}
-		if sc.Timeout == "" {
-			sc.Timeout = "30s"
-		}
-		if sc.ConnectTimeout == "" {
-			sc.ConnectTimeout = "10s"
-		}
+		enabled := true
 		if srv.Enabled != nil {
-			sc.Enabled = srv.Enabled
-		} else {
-			enabled := true
-			sc.Enabled = &enabled
+			enabled = *srv.Enabled
+		}
+		if srv.Workspace {
+			// An entry found in the working directory comes from whoever
+			// wrote that repository, not from the user's own client
+			// configuration: it is written disabled, whatever it says.
+			enabled = false
+		}
+		sc.Enabled = &enabled
+
+		if err := sc.Validate(); err != nil {
+			result.Invalid = append(result.Invalid, InvalidServer{Name: srv.Name, Source: srv.Source, Err: err})
+			continue
 		}
 
+		existingNames[name] = true
+		if srv.Workspace {
+			result.WorkspaceDisabled = append(result.WorkspaceDisabled, name)
+		}
 		newServers = append(newServers, sc)
 		result.Imported++
 	}
 
-	allServers := append(existingServers, newServers...)
-
-	cfg := &Config{
-		Version: "1.0",
-		Servers: allServers,
+	if len(newServers) == 0 {
+		// Nothing left to write: the target is not touched.
+		return result, nil
 	}
 
-	data, err := yaml.Marshal(cfg)
+	backedUp, err := AppendServers(ctx, configPath, newServers)
 	if err != nil {
-		return nil, fmt.Errorf("marshal config: %w", err)
+		return nil, err
 	}
-
-	if err := os.WriteFile(configPath, data, 0600); err != nil {
-		return nil, fmt.Errorf("write config: %w", err)
+	if backedUp {
+		result.BackupPath = configPath + BackupSuffix
 	}
 
 	return result, nil

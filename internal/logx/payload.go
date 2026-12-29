@@ -7,6 +7,7 @@ package logx
 
 import (
 	"log/slog"
+	"sync/atomic"
 
 	"github.com/mmornati/leanproxy-mcp/pkg/bouncer"
 )
@@ -18,16 +19,35 @@ const MaxPayloadLogBytes = 512
 // MaxPayloadLogBytes.
 const truncatedSuffix = "...(truncated)"
 
-// Payload's redaction uses bouncer.DefaultRedactor: the same engine and
-// built-in pattern set the pipeline falls back to when no `bouncer:` config
-// is supplied. Payload does not take a *bouncer.Redactor because it is used
-// from places with no access to one (a request's firewall redactor is
-// configured per Handler, not available to every logging call site, and
-// some logging happens outside the firewall's request path entirely); it
-// redacts independently as a defense-in-depth measure, on top of whatever
-// redaction the pipeline already applied. JSON payloads get the full JSON
-// pass (sensitive keys, nested JSON strings); anything else is scanned as
-// bytes.
+// Payload's redaction does not take a *bouncer.Redactor argument because
+// it is used from places with no access to one (some logging happens
+// outside the firewall's request path entirely). It uses the redactor
+// installed with SetRedactor - the configured one, so custom
+// `bouncer.patterns` also apply to debug logs - and falls back to
+// bouncer.DefaultRedactor (the built-in pattern set) when none is installed.
+// It redacts independently as a defense-in-depth measure, on top of
+// whatever redaction the pipeline already applied. JSON payloads get the
+// full JSON pass (sensitive keys, nested JSON strings); anything else is
+// scanned as bytes.
+
+// configured is the redactor installed by SetRedactor, if any.
+var configured atomic.Pointer[bouncer.Redactor]
+
+// SetRedactor installs the redactor Payload uses. Pass the redactor built
+// from the `bouncer:` config so custom patterns apply to logged payloads.
+// nil restores the built-in default: logs are redacted even when the
+// operator turned pipeline redaction off. Safe for concurrent use.
+func SetRedactor(r *bouncer.Redactor) {
+	configured.Store(r)
+}
+
+// redactor returns the redactor to log with: never nil.
+func redactor() *bouncer.Redactor {
+	if r := configured.Load(); r != nil {
+		return r
+	}
+	return bouncer.DefaultRedactor()
+}
 
 // payloadValue defers formatting a payload until slog actually resolves it,
 // which only happens when the handler is enabled for the record's level.
@@ -58,7 +78,7 @@ func (p payloadValue) String() string {
 	if len(p.b) == 0 {
 		return ""
 	}
-	red, _ := bouncer.DefaultRedactor().RedactPayload(p.b)
+	red, _ := redactor().RedactPayload(p.b)
 	s := string(red)
 	if len(s) > MaxPayloadLogBytes {
 		s = s[:MaxPayloadLogBytes] + truncatedSuffix

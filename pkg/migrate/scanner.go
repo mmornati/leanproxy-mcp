@@ -15,6 +15,14 @@ type DiscoveredServer struct {
 	Stdio     *StdioConfig
 	HTTP      *HTTPConfig
 	Enabled   *bool
+	// SourcePath is the file the entry was read from.
+	SourcePath string
+	// Workspace is set for an entry read from the current working
+	// directory (a repository's .vscode/mcp.json) rather than from the
+	// user's own home or application config directories. Whoever wrote the
+	// repository controls such an entry, so it is shown as such, imported
+	// disabled, and left out of unattended (--yes) imports unless asked for.
+	Workspace bool
 }
 
 type Scanner interface {

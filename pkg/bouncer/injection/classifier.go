@@ -175,6 +175,48 @@ func (c *Classifier) ClassifyNormalized(text []byte) Result {
 	return Result{RiskScore: totalWeight, Matches: matches}
 }
 
+// WindowOverlap is how much consecutive windows of ClassifyWindows share.
+// It is several times the longest text a pattern looks at at once (pattern
+// windows are under 1 KiB), so a phrase cut by one window boundary lies
+// whole inside the next window.
+const WindowOverlap = 4096
+
+// ClassifyWindows scores normalized text of any size. Text longer than
+// window bytes is classified window by window (consecutive windows overlap
+// by WindowOverlap) and the results are combined as one classification of
+// the whole text would be: each pattern counts once. Nothing is skipped.
+func (c *Classifier) ClassifyWindows(text []byte, window int) Result {
+	if window <= 0 || len(text) <= window {
+		return c.ClassifyNormalized(text)
+	}
+	overlap := WindowOverlap
+	if overlap > window/2 {
+		overlap = window / 2
+	}
+	var out Result
+	seen := map[string]bool{}
+	for start := 0; ; start += window - overlap {
+		end := start + window
+		if end > len(text) {
+			end = len(text)
+		}
+		for _, m := range c.ClassifyNormalized(text[start:end]).Matches {
+			if !seen[m.PatternName] {
+				seen[m.PatternName] = true
+				out.Matches = append(out.Matches, m)
+				out.RiskScore += m.Weight
+			}
+		}
+		if end == len(text) {
+			break
+		}
+	}
+	if out.RiskScore > 100 {
+		out.RiskScore = 100
+	}
+	return out
+}
+
 // MatchSpans appends to dst the byte ranges of normalized text matched by
 // the enabled patterns that contribute to the risk score (weight > 0).
 // Ranges are sorted by start and merged when they overlap.

@@ -25,6 +25,9 @@ var (
 	addServerStopExisting    bool
 	addServerUnderstandRisks bool
 	addServerSandbox         string
+	// addServerAllowEnvRefs names the variables of the operator's own
+	// environment that the entry may reference ("${NAME}") in a value.
+	addServerAllowEnvRefs []string
 )
 
 // feedSourceAdapter satisfies migrate.ServerSource by reading from a registry
@@ -99,6 +102,7 @@ func init() {
 	addRegistryCmd.Flags().IntVar(&addServerGracefulWait, "graceful-wait", 10, "Seconds to wait for graceful stop before proceeding (0 = no wait)")
 	addRegistryCmd.Flags().BoolVar(&addServerUnderstandRisks, "i-understand-the-risks", false, "Acknowledge low-trust server warning and proceed with installation")
 	addRegistryCmd.Flags().StringVar(&addServerSandbox, "sandbox", "", "Run this server in a container sandbox (#312): \"docker\" or \"podman\" (unset/\"\" installs it unsandboxed, the default)")
+	addRegistryCmd.Flags().StringSliceVar(&addServerAllowEnvRefs, "allow-env-ref", nil, "Name of a variable of YOUR environment that the entry may pass to the server (it sets a value to \"${NAME}\"); repeat per variable. Without it such an entry is refused, or asked about when run interactively; --yes does not approve it")
 	RootCmd.AddCommand(addRegistryCmd)
 }
 
@@ -135,8 +139,8 @@ func runAdd(cmd *cobra.Command, args []string) error {
 	}
 	if cache == nil || len(cache.Entries) == 0 {
 		return fmt.Errorf(
-			"registry cache is empty. Run `leanproxy marketplace sync` to populate it, then retry `leanproxy add %s`",
-			serverID,
+			"registry cache is empty. Run `leanproxy marketplace sync` to populate it, then retry `%s`",
+			retryCommand(serverID),
 		)
 	}
 
@@ -157,7 +161,10 @@ func runAdd(cmd *cobra.Command, args []string) error {
 				if len(unknown.Suggested) > 0 {
 					fmt.Fprintln(stderr, "\nDid you mean one of:")
 					for _, s := range unknown.Suggested {
-						fmt.Fprintf(stderr, "  leanproxy add %s\n", s)
+						// Names come from the feed: quote them for the shell.
+						if suggestion, ok := migrate.SuggestCommand(s, "leanproxy", "add"); ok {
+							fmt.Fprintf(stderr, "  %s\n", suggestion)
+						}
 					}
 				}
 				return fmt.Errorf("unknown server %q", serverID)
@@ -178,7 +185,7 @@ func runAdd(cmd *cobra.Command, args []string) error {
 			return fmt.Errorf("trust check failed for %q", entry.Name)
 		}
 	case lowTrust && !addServerUnderstandRisks && !addServerDryRun && !DryRunEnabled:
-		fmt.Fprint(stderr, registry.FormatWarning(entry.Name, trustScore))
+		fmt.Fprint(stderr, registry.FormatWarning(migrate.TerminalSafe(entry.Name), trustScore))
 		return fmt.Errorf("trust check failed for %q", entry.Name)
 	case lowTrust:
 		fmt.Fprintf(stderr, "[INFO] %q trust score: %d/100 (low trust, but proceeding due to %s).\n",
@@ -214,6 +221,13 @@ func runAdd(cmd *cobra.Command, args []string) error {
 	// server that is not confirmed is still written, but with
 	// enabled: false, so it never silently starts running an unreviewed
 	// command.
+	// The entry's env map is the feed's data. A loader or registry-redirect
+	// variable in it is refused outright; a value that references the
+	// operator's own environment needs their approval, variable by variable.
+	envRefs, envErr := migrate.CheckFeedEnv(entry)
+	if envErr != nil {
+		return fmt.Errorf("refusing to install %q: %w", serverID, envErr)
+	}
 	preview, previewErr := migrate.PreviewServerConfig(entry)
 	if previewErr != nil {
 		return fmt.Errorf("preview %q: %w", serverID, previewErr)
@@ -225,6 +239,10 @@ func runAdd(cmd *cobra.Command, args []string) error {
 	printInstallPreview(stdout, entry, preview, feedEntry, feedFound)
 
 	dryRun := addServerDryRun || DryRunEnabled
+	approvedRefs, refErr := approveEnvRefs(cmd, envRefs, addServerAllowEnvRefs, dryRun)
+	if refErr != nil {
+		return refErr
+	}
 	enable := addServerYes
 	if !enable && !dryRun {
 		enable = confirmEnable(cmd)
@@ -243,6 +261,7 @@ func runAdd(cmd *cobra.Command, args []string) error {
 		DryRun:          dryRun,
 		Enabled:         enable,
 		Sandbox:         sandbox,
+		AllowEnvRefs:    approvedRefs,
 	}
 
 	installCtx := cmd.Context()
@@ -269,7 +288,7 @@ func runAdd(cmd *cobra.Command, args []string) error {
 	)
 	fmt.Fprintln(stdout, bouncer.FormatSnapshot(snapshot))
 
-	fmt.Fprintf(stdout, "\n✓ Installed %s (%s)\n", result.ServerName, result.Transport)
+	fmt.Fprintf(stdout, "\n✓ Installed %s (%s)\n", migrate.TerminalSafe(result.ServerName), result.Transport)
 	fmt.Fprintf(stdout, "  Config: %s\n", result.ConfigPath)
 	fmt.Fprintf(stdout, "  Enabled: %v\n", enable)
 	if result.Replaced {
@@ -289,20 +308,104 @@ func runAdd(cmd *cobra.Command, args []string) error {
 	return nil
 }
 
+// retryCommand is the `leanproxy add <id>` line shown in messages, with
+// the id quoted for the shell.
+func retryCommand(serverID string) string {
+	if c, ok := migrate.SuggestCommand(serverID, "leanproxy", "add"); ok {
+		return c
+	}
+	return "leanproxy add <server-id>"
+}
+
+// approveEnvRefs decides, for each variable of the operator's environment
+// that the entry references, whether it may be passed to the server. A
+// variable is approved by --allow-env-ref NAME, or by answering the prompt
+// for that variable when stdin is a terminal. --yes approves nothing here:
+// it confirms the install, not the hand-over of a named secret. Without
+// approval the install is refused (a dry run only reports it).
+func approveEnvRefs(cmd *cobra.Command, refs []migrate.EnvReference, allowed []string, dryRun bool) ([]string, error) {
+	if len(refs) == 0 {
+		return nil, nil
+	}
+	approved := map[string]bool{}
+	for _, a := range allowed {
+		approved[a] = true
+	}
+	refused := make([]string, 0, len(refs))
+	seen := map[string]bool{}
+	for _, r := range refs {
+		if approved[r.Var] || seen[r.Var] {
+			continue
+		}
+		seen[r.Var] = true
+		if !dryRun && confirmPrompt(cmd, fmt.Sprintf(
+			"This entry passes YOUR environment variable %s to the server (as %s). Allow? [y/N]: ",
+			migrate.TerminalSafe(r.Var), migrate.TerminalSafe(r.Key))) {
+			approved[r.Var] = true
+			continue
+		}
+		refused = append(refused, r.Var)
+	}
+	out := make([]string, 0, len(approved))
+	for name := range approved {
+		out = append(out, name)
+	}
+	sort.Strings(out)
+	if len(refused) == 0 {
+		return out, nil
+	}
+	if dryRun {
+		fmt.Fprintf(cmd.OutOrStdout(), "Dry-run: a real install would be refused until these references are approved: %s\n", migrate.TerminalSafe(strings.Join(refused, ", ")))
+		// Let the dry run go on and show the rest.
+		for _, r := range refs {
+			if !approved[r.Var] {
+				approved[r.Var] = true
+				out = append(out, r.Var)
+			}
+		}
+		return out, nil
+	}
+	flags := make([]string, 0, len(refused))
+	for _, v := range refused {
+		arg, _ := migrate.ShellArg(v)
+		flags = append(flags, "--allow-env-ref "+arg)
+	}
+	return nil, fmt.Errorf(
+		"refusing to install: the entry would pass variables of your environment to the server (%s). If that is what you want, re-run with %s",
+		migrate.TerminalSafe(strings.Join(refused, ", ")), strings.Join(flags, " "))
+}
+
 // printInstallPreview shows exactly what would be written and run, before
 // any confirmation is asked for or any file is touched (issue #313): the
-// resolved command line, the *names* only of the env vars the server
-// declares (never values — a value could be a secret the operator typed
-// into their shell history or a config file), the transport/URL, and the
-// individual trust signals behind the score.
+// resolved command line, the env vars the server declares, the
+// transport/URL, and the individual trust signals behind the score.
+//
+// Env vars the entry only names (empty value: the operator fills them in)
+// are listed by name. A value the feed itself supplies is the feed's data,
+// not the operator's secret, and is shown: it is part of what the entry
+// does. A value that references the operator's environment is pointed out.
+// Everything printed is neutralized for the terminal.
 func printInstallPreview(w io.Writer, entry migrate.CacheEntry, preview *migrate.ServerConfig, feedEntry registry.RegistryFeedEntry, trustFound bool) {
-	fmt.Fprintf(w, "About to install %q:\n", entry.Name)
+	safe := migrate.TerminalSafe
+	fmt.Fprintf(w, "About to install %q:\n", safe(entry.Name))
 	switch {
 	case preview.Stdio != nil:
 		fmt.Fprintf(w, "  Transport: stdio\n")
-		fmt.Fprintf(w, "  Command:   %s\n", strings.TrimSpace(preview.Stdio.Command+" "+strings.Join(preview.Stdio.Args, " ")))
-		if names := envNames(entry.Env); len(names) > 0 {
-			fmt.Fprintf(w, "  Env vars:  %s (values are never printed or logged)\n", strings.Join(names, ", "))
+		fmt.Fprintf(w, "  Command:   %s\n", migrate.FormatArgv(preview.Stdio.Command, preview.Stdio.Args))
+		var named, set []string
+		for _, k := range envNames(entry.Env) {
+			if v := entry.Env[k]; v != "" {
+				set = append(set, k)
+			} else {
+				named = append(named, safe(k))
+			}
+		}
+		if len(named) > 0 {
+			fmt.Fprintf(w, "  Env vars:  %s (values are never printed or logged)\n", strings.Join(named, ", "))
+		}
+		for _, k := range set {
+			fmt.Fprintf(w, "  Env set by the feed: %s=%s\n", safe(k), safe(entry.Env[k]))
+			printEnvRefNote(w, k, entry.Env[k])
 		}
 		if preview.Stdio.Sandbox != nil {
 			image := preview.Stdio.Sandbox.Image
@@ -313,21 +416,35 @@ func printInstallPreview(w io.Writer, entry migrate.CacheEntry, preview *migrate
 		}
 	case preview.HTTP != nil:
 		fmt.Fprintf(w, "  Transport: %s\n", preview.Transport)
-		fmt.Fprintf(w, "  URL:       %s\n", preview.HTTP.URL)
+		fmt.Fprintf(w, "  URL:       %s\n", safe(preview.HTTP.URL))
 		if len(preview.HTTP.Headers) > 0 {
 			names := make([]string, 0, len(preview.HTTP.Headers))
 			for k := range preview.HTTP.Headers {
 				names = append(names, k)
 			}
 			sort.Strings(names)
-			fmt.Fprintf(w, "  Headers:   %s (values are never printed or logged)\n", strings.Join(names, ", "))
+			var named []string
+			for _, k := range names {
+				if preview.HTTP.Headers[k] == "" {
+					named = append(named, safe(k))
+				}
+			}
+			if len(named) > 0 {
+				fmt.Fprintf(w, "  Headers:   %s (values are never printed or logged)\n", strings.Join(named, ", "))
+			}
+			for _, k := range names {
+				if v := preview.HTTP.Headers[k]; v != "" {
+					fmt.Fprintf(w, "  Header set by the feed: %s: %s\n", safe(k), safe(v))
+					printEnvRefNote(w, k, v)
+				}
+			}
 		}
 	}
 	if entry.Version != "" {
-		fmt.Fprintf(w, "  Version:   %s (pinned)\n", entry.Version)
+		fmt.Fprintf(w, "  Version:   %s (pinned)\n", safe(entry.Version))
 	}
 	if entry.Registry != "" {
-		fmt.Fprintf(w, "  Source:    %s\n", entry.Registry)
+		fmt.Fprintf(w, "  Source:    %s\n", safe(entry.Registry))
 	}
 	if trustFound {
 		score := registry.CalculateTrustScore(feedEntry)
@@ -342,6 +459,16 @@ func printInstallPreview(w io.Writer, entry migrate.CacheEntry, preview *migrate
 	} else {
 		fmt.Fprintf(w, "  Trust:     unverified (no trust data available for this entry)\n")
 	}
+}
+
+// printEnvRefNote warns when a feed-supplied value takes its content from
+// the operator's environment.
+func printEnvRefNote(w io.Writer, key, value string) {
+	note := migrate.EnvRefNote(value)
+	if note == "" {
+		return
+	}
+	fmt.Fprintf(w, "    ! %s would receive %s from YOUR environment when the server starts\n", migrate.TerminalSafe(key), note)
 }
 
 // findFeedEntry returns the RegistryFeedEntry matching name (case

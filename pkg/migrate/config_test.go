@@ -693,14 +693,14 @@ func TestConfigValidateBouncerSafePattern(t *testing.T) {
 }
 
 func TestConfigValidateBouncerRejectsDangerousPattern(t *testing.T) {
-	// ReDoS-prone pattern: nested quantifier (.+)+. The bouncer SafeCompile
+	// Oversized pattern (6000 instructions once compiled). The bouncer SafeCompile
 	// layer would skip this silently and ship built-ins only; Validate() must
 	// surface the failure so the redactor is never quietly downgraded.
 	cfg := &Config{
 		Bouncer: &bouncer.Config{
 			Enabled: ptr(true),
 			Patterns: []bouncer.PatternDef{
-				{Name: "redos", Pattern: `(.+)+secret`},
+				{Name: "redos", Pattern: `[a-z]{1000}[a-z]{1000}[a-z]{1000}[a-z]{1000}[a-z]{1000}[a-z]{1000}`},
 			},
 		},
 	}
@@ -721,7 +721,7 @@ func TestConfigValidateBouncerWalksBothLists(t *testing.T) {
 				{Name: "ok1", Pattern: `token-[A-Za-z0-9]+`},
 			},
 			CustomPatterns: []bouncer.PatternDef{
-				{Name: "bad", Pattern: `(a+)+`},
+				{Name: "bad", Pattern: `[a-z]{1000}[a-z]{1000}[a-z]{1000}[a-z]{1000}[a-z]{1000}[a-z]{1000}`},
 			},
 		},
 	}
@@ -743,7 +743,7 @@ bouncer:
   enabled: true
   patterns:
     - name: redos
-      pattern: "(.+)+secret"
+      pattern: "[a-z]{1000}[a-z]{1000}[a-z]{1000}[a-z]{1000}[a-z]{1000}[a-z]{1000}"
 `
 	tmpDir := t.TempDir()
 	configPath := filepath.Join(tmpDir, "leanproxy.yaml")

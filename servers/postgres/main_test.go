@@ -1,7 +1,9 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"log/slog"
 	"os"
 	"testing"
@@ -49,6 +51,43 @@ func TestGetConfig_FromEnv(t *testing.T) {
 	}
 }
 
+func TestGetConfig_ResultCaps(t *testing.T) {
+	cfg := getConfig()
+	if cfg.MaxRows != postgresql.DefaultMaxRows || cfg.MaxResultBytes != postgresql.DefaultMaxResultBytes {
+		t.Errorf("default caps = %d rows / %d bytes, want %d / %d",
+			cfg.MaxRows, cfg.MaxResultBytes, postgresql.DefaultMaxRows, postgresql.DefaultMaxResultBytes)
+	}
+
+	t.Setenv("LEANPROXY_POSTGRES_MAX_ROWS", "250")
+	t.Setenv("LEANPROXY_POSTGRES_MAX_RESULT_BYTES", "65536")
+	cfg = getConfig()
+	if cfg.MaxRows != 250 || cfg.MaxResultBytes != 65536 {
+		t.Errorf("caps from env = %d rows / %d bytes, want 250 / 65536", cfg.MaxRows, cfg.MaxResultBytes)
+	}
+
+	// Zero, negative and unparsable values cannot switch the caps off.
+	for _, bad := range []string{"0", "-1", "lots"} {
+		t.Setenv("LEANPROXY_POSTGRES_MAX_ROWS", bad)
+		t.Setenv("LEANPROXY_POSTGRES_MAX_RESULT_BYTES", bad)
+		cfg = getConfig()
+		if cfg.MaxRows != postgresql.DefaultMaxRows || cfg.MaxResultBytes != postgresql.DefaultMaxResultBytes {
+			t.Errorf("%q must keep the default caps, got %d rows / %d bytes", bad, cfg.MaxRows, cfg.MaxResultBytes)
+		}
+	}
+}
+
+func TestMapToolError_Timeouts(t *testing.T) {
+	for _, msg := range []string{"execute: timeout: context deadline exceeded", "ERROR: canceling statement due to statement timeout (SQLSTATE 57014)"} {
+		got := mapToolError(errors.New(msg))
+		if got == nil || got.Code != mcp.ErrCodeInternalError || got.Message != "query timed out: "+msg {
+			t.Errorf("mapToolError(%q) = %+v, want the query-timed-out prefix", msg, got)
+		}
+	}
+	if got := mapToolError(errors.New("syntax error")); got != nil {
+		t.Errorf("ordinary error mapped to %+v, want nil", got)
+	}
+}
+
 func TestGetConfig_ReadOnlyInvalidValueKeepsDefault(t *testing.T) {
 	t.Setenv("LEANPROXY_POSTGRES_READ_ONLY", "not-a-bool")
 
@@ -64,10 +103,10 @@ func TestHandleInitialize(t *testing.T) {
 		Method:  "initialize",
 		ID:      float64(1),
 	}
-	initialized := false
-	resp := handleInitialize(req, &initialized)
+	srv := newServer(slog.Default(), nil)
+	resp := srv.HandleRequest(context.Background(), req)
 
-	if !initialized {
+	if !srv.Initialized() {
 		t.Error("expected initialized to be true")
 	}
 	if resp == nil {
@@ -95,7 +134,7 @@ func TestHandlePing(t *testing.T) {
 		Method:  "ping",
 		ID:      float64(1),
 	}
-	resp := handlePing(req)
+	resp := newServer(slog.Default(), nil).HandleRequest(context.Background(), req)
 	if resp == nil {
 		t.Fatal("expected non-nil response")
 	}
@@ -117,8 +156,8 @@ func TestHandleRequest_UnknownMethod(t *testing.T) {
 		Method:  "unknown_method",
 		ID:      float64(1),
 	}
-	initialized := true
-	resp := handleRequest(nil, logger, nil, req, &initialized)
+	srv := newServer(logger, nil)
+	resp := srv.HandleRequest(context.Background(), req)
 	if resp == nil {
 		t.Fatal("expected non-nil response")
 	}
@@ -137,31 +176,12 @@ func TestHandleRequest_Initialized(t *testing.T) {
 		JSONRPC: "2.0",
 		Method:  "notifications/initialized",
 	}
-	initialized := false
-	resp := handleRequest(nil, logger, nil, req, &initialized)
+	srv := newServer(logger, nil)
+	resp := srv.HandleRequest(context.Background(), req)
 	if resp != nil {
 		t.Fatal("expected nil response for notification")
 	}
-	if !initialized {
+	if !srv.Initialized() {
 		t.Error("expected initialized to be true")
-	}
-}
-
-func TestTrimNewline(t *testing.T) {
-	tests := []struct {
-		input []byte
-		want  []byte
-	}{
-		{[]byte("hello\n"), []byte("hello")},
-		{[]byte("hello\r\n"), []byte("hello")},
-		{[]byte("hello"), []byte("hello")},
-		{[]byte(""), []byte("")},
-		{[]byte("\n"), []byte("")},
-	}
-	for _, tt := range tests {
-		got := trimNewline(tt.input)
-		if string(got) != string(tt.want) {
-			t.Errorf("trimNewline(%q) = %q, want %q", string(tt.input), string(got), string(tt.want))
-		}
 	}
 }

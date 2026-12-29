@@ -16,15 +16,24 @@ import (
 // by the classifier (injection.TextBuilder). Scope depends on the message:
 //
 //   - a request: every string of params, keys included;
-//   - a tool result (tools/call, invoke_tool, serve's namespaced tool
-//     methods): content[].text, content[].resource.text and every string
-//     of structuredContent (keys included) — not _meta, annotations, URIs,
-//     mime types or binary data;
-//   - resources/read: contents[].text;
-//   - prompts/get: messages[].content.text (and embedded resource text).
+//   - what a tool, a resource read or a prompt returns: every string value
+//     of the result. That is the text (content[].text, resource.text,
+//     contents[].text, messages[].content.text) and everything else an
+//     upstream can fill in and a client may show or hand to its model: the
+//     name, title, description and URI of a resource_link, resource.uri,
+//     annotations, _meta, mime types. Keys are classified where the
+//     upstream chooses them (structuredContent, _meta). Only binary
+//     payloads are skipped: the "data" member of a content block and the
+//     "blob" member of a resource, when they hold nothing but base64;
+//   - a JSON-RPC error, for every method that is forwarded upstream:
+//     error.message and every string of error.data;
+//   - prompts/list, resources/list, resources/templates/list: each entry
+//     is checked on its own (see injection_lists.go).
 //
-// Text beyond the configured cap (max_scan_bytes, 256 KiB by default) is
-// sampled: the head and the tail are classified.
+// Nothing is sampled: text longer than max_scan_bytes (256 KiB by
+// default) is classified in windows of that size which overlap by
+// injection.WindowOverlap, so an instruction placed after megabytes of padding
+// is read like one at the top.
 
 // scanKind is the kind of message being classified.
 type scanKind int
@@ -35,6 +44,10 @@ const (
 	scanTool
 	scanResource
 	scanPrompt
+	// scanError: a JSON-RPC error object's data member (every string).
+	scanError
+	// scanList: prompts/list, resources/list, resources/templates/list.
+	scanList
 )
 
 // maxNestedScanDepth is how many levels of JSON-inside-a-string are opened.
@@ -58,45 +71,77 @@ func keyIs(e bouncer.JSONPathElem, k string) bool {
 }
 
 // inScope reports whether string s of a message of kind k is classified.
-func inScope(k scanKind, s bouncer.JSONString) bool {
+// data is the document s belongs to.
+func inScope(k scanKind, s bouncer.JSONString, data []byte) bool {
 	p := s.Path
 	switch k {
-	case scanRequest:
+	case scanRequest, scanError:
 		return true
-	case scanTool:
-		if len(p) == 0 {
-			return false
+	case scanTool, scanResource, scanPrompt, scanList:
+		if s.IsKey {
+			// Keys are schema, except where the upstream picks them.
+			return len(p) > 1 && freeForm(p[:len(p)-1])
 		}
-		switch {
-		case keyIs(p[0], "structuredContent"):
-			return len(p) > 1 || !s.IsKey
-		case keyIs(p[0], "content"):
-			return !s.IsKey && isContentText(p[1:])
+		if k != scanList && !s.Escaped && binaryMember(p) && isBase64(data[s.Start:s.End]) {
+			return false // payload of an image, audio or blob item
 		}
-	case scanResource:
-		return !s.IsKey && len(p) == 3 && keyIs(p[0], "contents") && p[1].Index >= 0 && keyIs(p[2], "text")
-	case scanPrompt:
-		if s.IsKey || len(p) < 4 || !keyIs(p[0], "messages") || p[1].Index < 0 || !keyIs(p[2], "content") {
-			return false
-		}
-		rest := p[3:]
-		if rest[0].Index >= 0 {
-			return isContentText(rest)
-		}
-		return (len(rest) == 1 && keyIs(rest[0], "text")) ||
-			(len(rest) == 2 && keyIs(rest[0], "resource") && keyIs(rest[1], "text"))
+		return true
 	}
 	return false
 }
 
-// isContentText matches [i].text and [i].resource.text under a content
-// array.
-func isContentText(p []bouncer.JSONPathElem) bool {
+// binaryMember reports whether p is the "data" member of a content block
+// or the "blob" member of a resource: content[i].data,
+// content[i].resource.blob, contents[i].blob, messages[i].content.data,
+// messages[i].content[j].data, messages[i].content.resource.blob.
+func binaryMember(p []bouncer.JSONPathElem) bool {
+	n := len(p)
+	if n < 3 || (!keyIs(p[0], "content") && !keyIs(p[0], "contents") && !keyIs(p[0], "messages")) || p[1].Index < 0 {
+		return false
+	}
+	rest := p[2 : n-1] // between the item and the member
+	if keyIs(p[0], "messages") {
+		if len(rest) == 0 || !keyIs(rest[0], "content") {
+			return false
+		}
+		rest = rest[1:]
+		if len(rest) > 0 && rest[0].Index >= 0 {
+			rest = rest[1:]
+		}
+	}
 	switch {
-	case len(p) == 2:
-		return p[0].Index >= 0 && keyIs(p[1], "text")
-	case len(p) == 3:
-		return p[0].Index >= 0 && keyIs(p[1], "resource") && keyIs(p[2], "text")
+	case keyIs(p[n-1], "data"):
+		return len(rest) == 0 && !keyIs(p[0], "contents")
+	case keyIs(p[n-1], "blob"):
+		if keyIs(p[0], "contents") {
+			return len(rest) == 0
+		}
+		return len(rest) == 1 && keyIs(rest[0], "resource")
+	}
+	return false
+}
+
+// isBase64 reports whether raw holds only characters of the base64
+// alphabets (standard and URL-safe) and padding.
+func isBase64(raw []byte) bool {
+	for _, c := range raw {
+		switch {
+		case c >= 'A' && c <= 'Z', c >= 'a' && c <= 'z', c >= '0' && c <= '9',
+			c == '+', c == '/', c == '=', c == '-', c == '_':
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+// freeForm reports whether p passes through a member whose content the
+// upstream shapes freely (structuredContent, _meta).
+func freeForm(p []bouncer.JSONPathElem) bool {
+	for _, e := range p {
+		if keyIs(e, "structuredContent") || keyIs(e, "_meta") {
+			return true
+		}
 	}
 	return false
 }
@@ -121,7 +166,7 @@ func requestRouting(invokeEnvelope bool, s bouncer.JSONString) bool {
 // data is not valid JSON.
 func collectSegments(data []byte, k scanKind, invokeEnvelope bool) (segs []segment, ok bool) {
 	ok = bouncer.WalkJSONStrings(data, func(s bouncer.JSONString) {
-		if !inScope(k, s) {
+		if !inScope(k, s, data) {
 			return
 		}
 		segs = append(segs, segment{
@@ -177,120 +222,21 @@ func addText(tb *injection.TextBuilder, dec []byte, depth int) {
 // decodeBufPool recycles the buffers strings are decoded into.
 var decodeBufPool = sync.Pool{New: func() interface{} { b := make([]byte, 0, 4096); return &b }}
 
-// buildScanText adds the text of segs to tb, sampling the head and the
-// tail when the segments hold more than max raw bytes.
-func buildScanText(tb *injection.TextBuilder, data []byte, segs []segment, max int) {
-	total := 0
-	for _, s := range segs {
-		total += s.end - s.start
-	}
+// buildScanText adds the text of segs to tb.
+func buildScanText(tb *injection.TextBuilder, data []byte, segs []segment) {
 	bp := decodeBufPool.Get().(*[]byte)
-	defer func() {
-		if cap(*bp) <= 1<<20 {
-			decodeBufPool.Put(bp)
-		}
-	}()
 	buf := (*bp)[:0]
-	defer func() { *bp = buf[:0] }()
-	if total <= max {
-		for _, s := range segs {
-			addText(tb, decodeSegment(&buf, data[s.start:s.end], s.escaped), 0)
-		}
-		return
+	for _, s := range segs {
+		addText(tb, decodeSegment(&buf, data[s.start:s.end], s.escaped), 0)
 	}
-
-	// Head: whole segments while they fit, then a prefix of the next one.
-	head := max / 2
-	used, i, headCut := 0, 0, -1
-	for ; i < len(segs) && used < head; i++ {
-		s := segs[i]
-		n := s.end - s.start
-		if used+n <= head {
-			addText(tb, decodeSegment(&buf, data[s.start:s.end], s.escaped), 0)
-			used += n
-			continue
-		}
-		headCut = safeCut(data, s.start, s.start+head-used)
-		tb.Add(decodeSegment(&buf, data[s.start:headCut], s.escaped))
-		break
-	}
-
-	// Tail: whole segments from the end while they fit, then a suffix.
-	tail := max - head
-	used = 0
-	j := len(segs) - 1
-	var parts [][2]int
-	for ; j >= i && used < tail; j-- {
-		s := segs[j]
-		lo := s.start
-		if j == i && headCut >= 0 {
-			lo = headCut
-		}
-		n := s.end - lo
-		if n <= 0 {
-			break
-		}
-		if used+n <= tail {
-			parts = append(parts, [2]int{lo, s.end})
-			used += n
-			continue
-		}
-		start := safeStart(data, lo, s.end, s.end-(tail-used))
-		if start < s.end {
-			parts = append(parts, [2]int{start, s.end})
-		}
-		break
-	}
-	for k := len(parts) - 1; k >= 0; k-- {
-		p := parts[k]
-		buf = bouncer.AppendDecodedJSONString(buf[:0], data[p[0]:p[1]])
-		tb.Add(buf)
+	if cap(buf) <= 1<<20 {
+		*bp = buf[:0]
+		decodeBufPool.Put(bp)
 	}
 }
 
-// safeCut returns a cut position <= cut such that data[start:cut] does not
-// end inside an escape sequence.
-func safeCut(data []byte, start, cut int) int {
-	lo := cut - 6
-	if lo < start {
-		lo = start
-	}
-	for p := cut - 1; p >= lo; p-- {
-		if data[p] != '\\' {
-			continue
-		}
-		q := p
-		for q > start && data[q-1] == '\\' {
-			q--
-		}
-		if (p-q+1)%2 == 0 {
-			return cut // the run ends with a complete "\\" pair
-		}
-		n := 2
-		if p+1 < len(data) && data[p+1] == 'u' {
-			n = 6
-		}
-		if p+n > cut {
-			return p
-		}
-		return cut
-	}
-	return cut
-}
-
-// safeStart returns a start position >= from such that data[pos:end]
-// begins at an escape boundary: the byte before it can neither start nor
-// continue an escape sequence.
-func safeStart(data []byte, segStart, end, from int) int {
-	if from <= segStart {
-		return segStart
-	}
-	for p := from; p < end; p++ {
-		switch c := data[p-1]; {
-		case c == '\\' || c == 'u' || c >= '0' && c <= '9' || c >= 'a' && c <= 'f' || c >= 'A' && c <= 'F':
-			continue
-		}
-		return p
-	}
-	return end
+// classifyText scores normalized text of any size (see
+// injection.Classifier.ClassifyWindows).
+func classifyText(c *injection.Classifier, text []byte, window int) injection.Result {
+	return c.ClassifyWindows(text, window)
 }
