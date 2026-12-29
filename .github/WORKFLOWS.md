@@ -115,8 +115,27 @@ Story description...
 
 | File | Contents |
 |------|----------|
-| `scripts/requirements.txt` | Runtime: pyyaml |
-| `tests/requirements.txt` | Test: pyyaml + pytest + pytest-mock |
+| `scripts/requirements.in` | Runtime: pyyaml |
+| `tests/requirements.in` | Test: pyyaml + pytest + pytest-mock |
+| `scripts/requirements.txt`, `tests/requirements.txt` | The same, pinned to exact versions with hashes |
+
+CI installs the `.txt` files with `pip install --require-hashes`. Do not edit
+them by hand: change the `.in` file and regenerate with the `uv pip compile`
+command written at the top of each `.txt` file. The documentation site's
+dependencies are pinned the same way in `.github/docs-requirements.in` and
+`.github/docs-requirements.txt`.
+
+## Supply chain rules for the workflows
+
+- Every action is pinned to a full commit SHA, with its version in a trailing
+  comment (`uses: owner/action@<sha> # v1.2.3`). Dependabot
+  (`.github/dependabot.yml`) refreshes the pins every week.
+- Every workflow starts with a read-only `permissions:` block; a job that
+  writes asks for it itself.
+- Nothing that comes from an event (tag name, input, branch name, title) is
+  written inside a `run:` script: it goes through `env:` and is validated.
+- `release.yml` builds in one job and attests in another. Only the attest job
+  gets an OIDC token and it runs no third-party code.
 
 ## Extending
 

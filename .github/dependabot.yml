@@ -1,0 +1,55 @@
+# Weekly, grouped updates. Every action in .github/workflows is pinned to a
+# commit SHA with its version in a trailing comment: Dependabot moves both.
+#
+# Not seen by Dependabot, raise by hand:
+#   - the GoReleaser version (`version:` input in workflows/release.yml)
+#   - the tools installed with `go install <module>@<version>` in
+#     workflows/lint.yml (golangci-lint, gosec, govulncheck, deadcode)
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    commit-message:
+      prefix: ci
+    groups:
+      github-actions:
+        patterns: ["*"]
+
+  - package-ecosystem: gomod
+    directory: /
+    schedule:
+      interval: weekly
+    commit-message:
+      prefix: build
+    groups:
+      go-modules:
+        patterns: ["*"]
+        update-types: [minor, patch]
+
+  - package-ecosystem: npm
+    directory: /extensions/vscode
+    schedule:
+      interval: weekly
+    commit-message:
+      prefix: build
+    groups:
+      vscode-extension:
+        patterns: ["*"]
+        update-types: [minor, patch]
+
+  # The hashed requirements of the bmad scripts, their tests and the
+  # documentation site (.github/**/requirements.txt, docs-requirements.txt).
+  - package-ecosystem: pip
+    directories:
+      - /.github
+      - /.github/scripts
+      - /.github/tests
+    schedule:
+      interval: weekly
+    commit-message:
+      prefix: build
+    groups:
+      python:
+        patterns: ["*"]

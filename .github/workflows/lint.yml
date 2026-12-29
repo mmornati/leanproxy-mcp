@@ -6,6 +6,9 @@ on:
   pull_request:
     branches: [main, master]
 
+permissions:
+  contents: read
+
 jobs:
   # On a push to main: when the pull request was up to date, the push that follows its merge has
   # exactly the files the pull request was tested on. Ichnos (github.com/mmornati/ichnos) asks
@@ -24,7 +27,7 @@ jobs:
     steps:
       - name: Checkout
         if: github.event_name == 'push'
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Did the pull request pass on these exact files
         id: ichnos
@@ -39,10 +42,10 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Set up Go
-        uses: actions/setup-go@v5
+        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
         with:
           go-version: '1.26'
           # The runner's preinstalled 1.26.x can lag a security patch release.
@@ -53,23 +56,72 @@ jobs:
         run: go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.1.6
 
       - name: Run golangci-lint
-        run: $(go env GOPATH)/bin/golangci-lint run ./...
+        run: |
+          "$(go env GOPATH)/bin/golangci-lint" run ./...
 
       - name: Install gosec
         run: go install github.com/securego/gosec/v2/cmd/gosec@v2.27.1
 
       - name: Run gosec security scan
-        run: $(go env GOPATH)/bin/gosec -quiet -exclude-generated -exclude=G104,G204,G304,G115,G703 -confidence medium ./...
+        run: |
+          "$(go env GOPATH)/bin/gosec" -quiet -exclude-generated -exclude=G104,G204,G304,G115,G703 -confidence medium ./...
+
+      # Not blocking for now: the report goes to the job summary. deadcode
+      # sees unreachable functions inside packages that are themselves
+      # imported, which the orphan-package test cannot.
+      - name: Install deadcode
+        continue-on-error: true
+        run: go install golang.org/x/tools/cmd/deadcode@v0.54.0
+
+      - name: Report unreachable functions (deadcode, not blocking)
+        continue-on-error: true
+        shell: bash
+        run: |
+          deadcode="$(go env GOPATH)/bin/deadcode"
+          "$deadcode" ./... > deadcode.txt 2> deadcode.err || true
+          "$deadcode" -test ./... > deadcode-test.txt 2>> deadcode.err || true
+          {
+            echo "## deadcode (not blocking)"
+            echo
+            echo "- $(wc -l < deadcode.txt | tr -d ' ') functions unreachable from \`main\`"
+            echo "- $(wc -l < deadcode-test.txt | tr -d ' ') of them unreachable from the tests too (\`deadcode -test\`)"
+            echo
+            echo "<details><summary>Unreachable from main</summary>"
+            echo
+            echo '```'
+            cat deadcode.txt
+            echo '```'
+            echo
+            echo "</details>"
+            echo
+            echo "<details><summary>Unreachable from main and from the tests</summary>"
+            echo
+            echo '```'
+            cat deadcode-test.txt
+            echo '```'
+            echo
+            echo "</details>"
+            if [ -s deadcode.err ]; then
+              echo
+              echo "<details><summary>Errors</summary>"
+              echo
+              echo '```'
+              cat deadcode.err
+              echo '```'
+              echo
+              echo "</details>"
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
 
   # Always runs: govulncheck reads a vulnerability database that changes without the code.
   security:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Set up Go
-        uses: actions/setup-go@v5
+        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
         with:
           go-version: '1.26'
           # The runner's preinstalled 1.26.x can lag a security patch release.
@@ -77,15 +129,17 @@ jobs:
           cache: true
 
       - name: Install govulncheck
-        run: go install golang.org/x/vuln/cmd/govulncheck@latest
+        run: go install golang.org/x/vuln/cmd/govulncheck@v1.11.0
 
       - name: Run govulncheck
-        run: $(go env GOPATH)/bin/govulncheck ./...
+        run: |
+          "$(go env GOPATH)/bin/govulncheck" ./...
 
       # The code mode spike (#325) and its JavaScript runtime (goja) are
       # only compiled with -tags codemode.
       - name: Run govulncheck (-tags codemode)
-        run: $(go env GOPATH)/bin/govulncheck -tags codemode ./...
+        run: |
+          "$(go env GOPATH)/bin/govulncheck" -tags codemode ./...
 
   # Requires "Dependency graph" to be enabled in the repository settings
   # (Settings -> Code security -> Dependency graph). Until the maintainer
@@ -97,7 +151,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Dependency Review
-        uses: actions/dependency-review-action@v4
+        uses: actions/dependency-review-action@2031cfc080254a8a887f58cffee85186f0e49e48 # v4.9.0

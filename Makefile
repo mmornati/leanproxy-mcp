@@ -37,15 +37,20 @@ test-coverage: test ## Run tests with coverage report
 	@echo "Coverage report generated: coverage.html"
 
 .PHONY: build
-build: tidy ## Build all platform binaries to dist/
-	@echo "Building for all platforms..."
+build: tidy ## Build the released platforms (macOS and Linux, amd64 and arm64) to dist/
+	@echo "Building for all released platforms..."
 	@mkdir -p $(DIST_DIR)
 	GOOS=darwin GOARCH=amd64 VERSION=$(VERSION) COMMIT=$(COMMIT) BUILD_TIME=$(BUILD_TIME) $(GO) build -ldflags="$(LDFLAGS)" -trimpath -o $(DIST_DIR)/$(BINARY_NAME)-darwin-amd64 .
 	GOOS=darwin GOARCH=arm64 VERSION=$(VERSION) COMMIT=$(COMMIT) BUILD_TIME=$(BUILD_TIME) $(GO) build -ldflags="$(LDFLAGS)" -trimpath -o $(DIST_DIR)/$(BINARY_NAME)-darwin-arm64 .
 	GOOS=linux GOARCH=amd64 VERSION=$(VERSION) COMMIT=$(COMMIT) BUILD_TIME=$(BUILD_TIME) $(GO) build -ldflags="$(LDFLAGS)" -trimpath -o $(DIST_DIR)/$(BINARY_NAME)-linux-amd64 .
 	GOOS=linux GOARCH=arm64 VERSION=$(VERSION) COMMIT=$(COMMIT) BUILD_TIME=$(BUILD_TIME) $(GO) build -ldflags="$(LDFLAGS)" -trimpath -o $(DIST_DIR)/$(BINARY_NAME)-linux-arm64 .
-	GOOS=windows GOARCH=amd64 VERSION=$(VERSION) COMMIT=$(COMMIT) BUILD_TIME=$(BUILD_TIME) $(GO) build -ldflags="$(LDFLAGS)" -trimpath -o $(DIST_DIR)/$(BINARY_NAME)-windows-amd64.exe .
 	@echo "Builds available in $(DIST_DIR)/"
+
+.PHONY: build-windows
+build-windows: tidy ## Cross-compile for Windows (not supported, not released, not tested)
+	@echo "Building for windows/amd64 (unsupported)..."
+	@mkdir -p $(DIST_DIR)
+	GOOS=windows GOARCH=amd64 VERSION=$(VERSION) COMMIT=$(COMMIT) BUILD_TIME=$(BUILD_TIME) $(GO) build -ldflags="$(LDFLAGS)" -trimpath -o $(DIST_DIR)/$(BINARY_NAME)-windows-amd64.exe .
 
 .PHONY: build-local
 build-local: tidy ## Build for current platform only
@@ -61,7 +66,6 @@ build-version: tidy ## Build with custom version (overrides git tag)
 	GOOS=darwin GOARCH=arm64 VERSION=$(VERSION) COMMIT=$(COMMIT) BUILD_TIME=$(BUILD_TIME) $(GO) build -ldflags="$(LDFLAGS)" -trimpath -o $(DIST_DIR)/$(BINARY_NAME)-darwin-arm64 .
 	GOOS=linux GOARCH=amd64 VERSION=$(VERSION) COMMIT=$(COMMIT) BUILD_TIME=$(BUILD_TIME) $(GO) build -ldflags="$(LDFLAGS)" -trimpath -o $(DIST_DIR)/$(BINARY_NAME)-linux-amd64 .
 	GOOS=linux GOARCH=arm64 VERSION=$(VERSION) COMMIT=$(COMMIT) BUILD_TIME=$(BUILD_TIME) $(GO) build -ldflags="$(LDFLAGS)" -trimpath -o $(DIST_DIR)/$(BINARY_NAME)-linux-arm64 .
-	GOOS=windows GOARCH=amd64 VERSION=$(VERSION) COMMIT=$(COMMIT) BUILD_TIME=$(BUILD_TIME) $(GO) build -ldflags="$(LDFLAGS)" -trimpath -o $(DIST_DIR)/$(BINARY_NAME)-windows-amd64.exe .
 	@echo "Version $(VERSION) builds available in $(DIST_DIR)/"
 
 .PHONY: clean
