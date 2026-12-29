@@ -72,6 +72,7 @@ type Redactor struct {
 	kw           *kwMatcher
 	entropy      bool
 	entropyIdx   int
+	invisibleIdx int
 	alertManager *AlertManager
 	bufferSize   int
 	maxOverlap   int
@@ -249,10 +250,9 @@ func (r *Redactor) findSpans(data []byte) []span {
 // flat: the same backing array is reused across all scans inside one
 // RedactStream invocation and across calls.
 func (r *Redactor) findSpansInto(data []byte, dst []span) []span {
-	mask := r.acquireMask()
-	defer releaseMask(mask)
-	r.kw.scan(data, mask)
-	return r.findSpansMasked(data, mask, false, dst)
+	st := r.acquireScratch()
+	defer releaseScratch(st)
+	return r.scanSpans(st, data, false, dst)
 }
 
 // mergeSpans coalesces overlapping or adjacent spans in place. The input

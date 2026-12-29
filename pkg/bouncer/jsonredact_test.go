@@ -139,14 +139,17 @@ func TestRedactJSON_NestedContentText(t *testing.T) {
 
 func TestRedactJSON_NestedDepthLimit(t *testing.T) {
 	pw := "hunter2hunter2"
-	doc := `{"password":"` + pw + `"}`
+	// "sessionid" is sensitive as a JSON key only: no free-text pattern
+	// knows it (unlike "password", which credential-assignment also finds
+	// in escaped text), so it tells parsed levels from text-scanned ones.
+	doc := `{"sessionid":"` + pw + `"}`
 	for i := 0; i < 4; i++ { // four levels of JSON-in-a-string
 		b, _ := json.Marshal(map[string]string{"text": doc})
 		doc = string(b)
 	}
 	out, _, _ := builtinRedactor().RedactJSON([]byte(doc))
-	// Level 4 is beyond maxNestedJSONDepth: scanned as text, where a bare
-	// password has no pattern.
+	// Level 4 is beyond maxNestedJSONDepth: scanned as text, where the key
+	// rules do not apply.
 	if !strings.Contains(string(out), pw) {
 		t.Fatalf("expected level-4 content to be left alone: %s", out)
 	}

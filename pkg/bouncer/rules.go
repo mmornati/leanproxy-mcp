@@ -1,6 +1,7 @@
 package bouncer
 
 import (
+	"bytes"
 	"math"
 	"math/bits"
 	"regexp"
@@ -17,6 +18,16 @@ type rule struct {
 	// always is set for rules without keywords (custom patterns with no
 	// literal prefix): they run over every string.
 	always bool
+	// lines, when non-zero, is how many lines a match can span starting at
+	// the line of its keyword. The engine then runs the pattern only over
+	// those lines instead of the whole text (see runWindows).
+	lines int
+	// refine, when set, validates a regex match and returns the range to
+	// redact (see SecretPattern.refine).
+	refine refineFunc
+	// anchored and anchorBack: see SecretPattern.anchored.
+	anchored   *regexp.Regexp
+	anchorBack *[256]bool
 }
 
 // entropyKeywords gate the generic high-entropy detector: a candidate
@@ -46,7 +57,20 @@ type kwEntry struct {
 	kw     string
 	anchor int
 	fold   bool
-	rules  []int
+	// skip, when non-empty, is the one spelling of a folded keyword that
+	// does not count as a hit (the canonical case of a token prefix, which
+	// the case-sensitive pattern already handles).
+	skip  string
+	rules []int
+	// winRules is the subset of rules that run on line windows: their hits
+	// are recorded with a position.
+	winRules []int
+}
+
+// kwHit is one keyword occurrence of a windowed rule.
+type kwHit struct {
+	pos  int
+	rule int
 }
 
 // kwMatcher finds which rules may match a piece of text in a single pass:
@@ -62,33 +86,65 @@ type kwMatcher struct {
 	words   int
 }
 
+// kwOpts qualifies a keyword registration.
+type kwOpts struct {
+	fold bool
+	// skipExact (with fold) ignores occurrences spelled exactly like the
+	// keyword: only its other case variants are hits.
+	skipExact bool
+	// windowed records the position of every hit for runWindows.
+	windowed bool
+	// anchorLast indexes the keyword by its last byte pair instead of the
+	// rarest one (used when the leading bytes are shared by many keywords).
+	anchorLast bool
+}
+
 func (m *kwMatcher) add(kw string, fold bool, ruleIdx int) {
+	m.addOpts(kw, ruleIdx, kwOpts{fold: fold})
+}
+
+func (m *kwMatcher) addOpts(kw string, ruleIdx int, o kwOpts) {
 	if kw == "" {
 		return
 	}
-	if fold {
+	skip := ""
+	if o.fold {
+		if o.skipExact {
+			skip = kw
+		}
 		kw = asciiLower(kw)
 	}
 	if len(kw) == 1 {
+		// Single-byte keywords carry no position: a rule that relies on
+		// one always runs over the whole text (compileRules enforces it).
 		c := kw[0]
 		m.single[c] = appendUniqueInt(m.single[c], ruleIdx)
-		if fold && isASCIILetter(c) {
+		if o.fold && isASCIILetter(c) {
 			m.single[c^0x20] = appendUniqueInt(m.single[c^0x20], ruleIdx)
 		}
 		m.anySgl = true
 		return
 	}
-	// Reuse an existing entry for the same keyword.
 	anchor := rarestPair(kw)
+	if o.anchorLast {
+		anchor = len(kw) - 2
+	}
 	key := uint16(kw[anchor])<<8 | uint16(kw[anchor+1])
+	// Reuse an existing entry for the same keyword.
 	for _, e := range m.entries[key] {
-		if e.kw == kw && e.fold == fold {
+		if e.kw == kw && e.fold == o.fold && e.skip == skip && e.anchor == anchor {
 			e.rules = appendUniqueInt(e.rules, ruleIdx)
+			if o.windowed {
+				e.winRules = appendUniqueInt(e.winRules, ruleIdx)
+			}
 			return
 		}
 	}
-	e := &kwEntry{kw: kw, anchor: anchor, fold: fold, rules: []int{ruleIdx}}
-	for _, k := range pairVariants(kw[anchor], kw[anchor+1], fold) {
+	e := &kwEntry{kw: kw, anchor: anchor, fold: o.fold, skip: skip, rules: []int{ruleIdx}}
+	if o.windowed {
+		e.winRules = []int{ruleIdx}
+	}
+	for _, k := range pairVariants(kw[anchor], kw[anchor+1], o.fold) {
 		m.bigrams[k>>6] |= 1 << (k & 63)
 		m.entries[k] = append(m.entries[k], e)
 	}
@@ -97,6 +153,13 @@ func (m *kwMatcher) add(kw string, fold bool, ruleIdx int) {
 // scan sets in mask the bit of every rule whose keyword occurs in s and
 // reports whether any bit was set.
 func (m *kwMatcher) scan(s []byte, mask []uint64) bool {
+	return m.scanHits(s, mask, nil)
+}
+
+// scanHits is scan that also appends to hits the position of every keyword
+// occurrence of a windowed rule. Hits come out ordered by line: two
+// keyword occurrences found out of byte order overlap, so they share a line.
+func (m *kwMatcher) scanHits(s []byte, mask []uint64, hits *[]kwHit) bool {
 	hit := false
 	n := len(s)
 	if n == 0 {
@@ -125,8 +188,16 @@ func (m *kwMatcher) scan(s []byte, mask []uint64) bool {
 			if !keywordAt(s[start:start+len(e.kw)], e.kw, e.fold) {
 				continue
 			}
+			if e.skip != "" && string(s[start:start+len(e.kw)]) == e.skip {
+				continue
+			}
 			for _, ri := range e.rules {
 				mask[ri>>6] |= 1 << (ri & 63)
+			}
+			if hits != nil {
+				for _, ri := range e.winRules {
+					*hits = append(*hits, kwHit{pos: start, rule: ri})
+				}
 			}
 			hit = true
 		}
@@ -253,11 +324,21 @@ func (r *Redactor) compileRules() {
 		if meta, ok := builtinMeta[re]; ok {
 			ru.name = meta.Name
 			ru.group = meta.SecretGroup
+			ru.refine = meta.refine
+			ru.lines = meta.lines
+			ru.anchored, ru.anchorBack = meta.anchored, meta.anchorBack
 			for _, kw := range meta.Keywords {
-				m.add(kw, meta.KeywordsFold, idx)
+				if len(kw) < 2 {
+					// No position for single-byte keywords.
+					ru.lines = 0
+				}
+			}
+			for _, kw := range meta.Keywords {
+				m.addOpts(kw, idx, kwOpts{fold: meta.KeywordsFold, skipExact: meta.keywordsSkipExact, windowed: ru.lines > 0})
 			}
 			if len(meta.Keywords) == 0 {
 				ru.always = true
+				ru.lines = 0
 			}
 		} else if prefix, _ := re.LiteralPrefix(); prefix != "" {
 			m.add(prefix, false, idx)
@@ -275,35 +356,132 @@ func (r *Redactor) compileRules() {
 			m.add(kw, true, r.entropyIdx)
 		}
 	}
-	m.words = r.entropyIdx/64 + 1
+	// The invisible characters are keywords of a pseudo-rule: finding one
+	// costs nothing more than the keyword scan every string already gets.
+	r.invisibleIdx = r.entropyIdx + 1
+	for _, seq := range invisibleSequences {
+		m.addOpts(seq, r.invisibleIdx, kwOpts{anchorLast: true})
+	}
+	m.words = r.invisibleIdx/64 + 1
 	r.kw = m
 }
 
 // maskWords is the number of uint64 words a rule mask needs.
 func (r *Redactor) maskWords() int { return r.kw.words }
 
-// findSpansMasked runs the rules selected by mask (plus the always-on
-// rules) over s once each and returns the merged spans, appended to dst.
-// keyCtx tells the entropy detector that s is the value of a key-like JSON
-// key. mask is cleared on return.
-func (r *Redactor) findSpansMasked(s []byte, mask []uint64, keyCtx bool, dst []span) []span {
+// scratch is the per-scan working memory of the engine.
+type scratch struct {
+	mask []uint64
+	hits []kwHit
+	// win is the pending line window of each windowed rule (start < 0:
+	// none).
+	win []span
+	// norm holds a copy of the text without invisible characters. It can
+	// contain secrets and is zeroed before the scratch is reused.
+	norm []byte
+}
+
+func (st *scratch) reset(r *Redactor) {
+	st.mask = st.mask[:0]
+	for i := 0; i < r.maskWords(); i++ {
+		st.mask = append(st.mask, 0)
+	}
+	st.hits = st.hits[:0]
+	st.win = st.win[:0]
+	for range r.rules {
+		st.win = append(st.win, span{-1, -1})
+	}
+}
+
+func (st *scratch) scrub() {
+	if len(st.norm) > 0 {
+		constantTimeZero(st.norm[:cap(st.norm)])
+		st.norm = st.norm[:0]
+	}
+	// A huge hit list (megabytes of keyword-dense text) is not worth
+	// keeping alive in a pool.
+	if cap(st.hits) > 1<<16 {
+		st.hits = nil
+	}
+	if cap(st.norm) > 1<<20 {
+		st.norm = nil
+	}
+}
+
+var scratchPool = sync.Pool{New: func() interface{} { return &scratch{} }}
+
+func (r *Redactor) acquireScratch() *scratch {
+	st := scratchPool.Get().(*scratch)
+	st.reset(r)
+	return st
+}
+
+func releaseScratch(st *scratch) {
+	st.scrub()
+	scratchPool.Put(st)
+}
+
+// scanSpans returns the merged spans of every secret in s, appended to
+// dst[:0]. keyCtx tells the entropy detector that s is the value of a
+// key-like JSON key.
+//
+// When s contains invisible characters (zero-width spaces and joiners,
+// bidi marks, a BOM, soft hyphens) the rules run over a copy without them,
+// so a token split by one is still recognized, and the spans are mapped
+// back to s: the output is s with the secret — invisible characters
+// included — replaced, and every other byte untouched. Text without such
+// characters (nearly all of it) takes the direct path and is never copied.
+func (r *Redactor) scanSpans(st *scratch, s []byte, keyCtx bool, dst []span) []span {
 	dst = dst[:0]
+	st.hits = st.hits[:0]
+	hit := r.kw.scanHits(s, st.mask, &st.hits)
+	iw, ib := r.invisibleIdx>>6, uint64(1)<<(r.invisibleIdx&63)
+	if hit && st.mask[iw]&ib != 0 {
+		st.norm = stripInvisible(st.norm[:0], s)
+		for i := range st.mask {
+			st.mask[i] = 0
+		}
+		st.hits = st.hits[:0]
+		r.kw.scanHits(st.norm, st.mask, &st.hits)
+		st.mask[iw] &^= ib
+		dst = r.runRules(st, st.norm, keyCtx, dst)
+		return mapSpansToOriginal(s, dst)
+	}
+	if !hit && len(r.always) == 0 && !(keyCtx && r.entropy) {
+		return dst
+	}
+	return r.runRules(st, s, keyCtx, dst)
+}
+
+// runRules runs the rules selected by st.mask (plus the always-on rules)
+// over s and returns the merged spans, appended to dst. Rules with a line
+// window run only over the lines st.hits points at. The mask and the hits
+// are cleared on return.
+func (r *Redactor) runRules(st *scratch, s []byte, keyCtx bool, dst []span) []span {
 	entropy := false
-	for w, word := range mask {
+	for w, word := range st.mask {
 		for word != 0 {
 			b := bits.TrailingZeros64(word)
 			word &^= 1 << b
 			idx := w*64 + b
-			if idx == r.entropyIdx {
-				entropy = true
+			if idx >= r.entropyIdx {
+				if idx == r.entropyIdx {
+					entropy = true
+				}
 				continue
 			}
-			dst = r.rules[idx].appendSpans(s, dst)
+			if r.rules[idx].lines > 0 {
+				continue
+			}
+			dst = r.rules[idx].appendSpans(s, 0, len(s), dst)
 		}
-		mask[w] = 0
+		st.mask[w] = 0
+	}
+	if len(st.hits) > 0 {
+		dst = r.runWindows(st, s, dst)
 	}
 	for _, idx := range r.always {
-		dst = r.rules[idx].appendSpans(s, dst)
+		dst = r.rules[idx].appendSpans(s, 0, len(s), dst)
 	}
 	if r.entropy && (entropy || keyCtx) {
 		dst = appendEntropySpans(s, keyCtx, dst)
@@ -314,11 +492,113 @@ func (r *Redactor) findSpansMasked(s []byte, mask []uint64, keyCtx bool, dst []s
 	return mergeSpans(dst)
 }
 
-func (ru *rule) appendSpans(s []byte, dst []span) []span {
+// runWindows runs every windowed rule over the lines that hold one of its
+// keywords. A rule's window starts at the beginning of the keyword's line
+// and covers rule.lines lines (blank lines not counted), which is as far as
+// any of its matches can reach; overlapping windows of one rule are merged
+// before the pattern runs, so the result is what a scan of the whole text
+// would give at a fraction of the cost: the patterns that need this have no
+// literal prefix and would otherwise walk every byte.
+func (r *Redactor) runWindows(st *scratch, s []byte, dst []span) []span {
+	for _, h := range st.hits {
+		ru := &r.rules[h.rule]
+		w := &st.win[h.rule]
+		if ru.anchored != nil && ru.lines == 1 {
+			// w.start is the last name start tried, w.end the end of the
+			// last match: a keyword inside either was already handled.
+			start := h.pos
+			for start > 0 && ru.anchorBack[s[start-1]] {
+				start--
+			}
+			if w.start >= 0 && (start == w.start || start < w.end) {
+				continue
+			}
+			w.start = start
+			line := s[start:lineEnd(s, h.pos)]
+			loc := ru.anchored.FindSubmatchIndex(line)
+			if loc == nil {
+				continue
+			}
+			w.end = start + loc[1]
+			if a, b, ok := ru.refine(line, loc, w.end == len(s)); ok && b > a {
+				dst = append(dst, span{start + a, start + b})
+			}
+			continue
+		}
+		if w.start >= 0 && h.pos < w.end && ru.lines == 1 {
+			continue // same line as the previous hit
+		}
+		ls := bytes.LastIndexByte(s[:h.pos], '\n') + 1
+		le := lineEnd(s, h.pos)
+		for k := 1; k < ru.lines; k++ {
+			j := le
+			for j < len(s) && isRegexSpace(s[j]) {
+				j++
+			}
+			if j >= len(s) {
+				le = len(s)
+				break
+			}
+			le = lineEnd(s, j)
+		}
+		if w.start >= 0 {
+			if ls <= w.end {
+				if le > w.end {
+					w.end = le
+				}
+				continue
+			}
+			dst = ru.appendSpans(s[w.start:w.end], w.start, len(s), dst)
+		}
+		w.start, w.end = ls, le
+	}
+	for i := range st.win {
+		if w := &st.win[i]; w.start >= 0 {
+			if r.rules[i].anchored == nil {
+				dst = r.rules[i].appendSpans(s[w.start:w.end], w.start, len(s), dst)
+			}
+			w.start, w.end = -1, -1
+		}
+	}
+	st.hits = st.hits[:0]
+	return dst
+}
+
+// lineEnd returns the index of the first '\n' at or after pos, or len(s).
+func lineEnd(s []byte, pos int) int {
+	if i := bytes.IndexByte(s[pos:], '\n'); i >= 0 {
+		return pos + i
+	}
+	return len(s)
+}
+
+// isRegexSpace reports whether c is matched by \s.
+func isRegexSpace(c byte) bool {
+	return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f'
+}
+
+// refineFunc inspects one regex match (loc holds the submatch indices into
+// text) and returns the byte range to redact, or ok=false to drop the match.
+// atEnd says the match runs up to the end of the scanned data: more input
+// could extend it (RedactStream), so the range must not be cut short of the
+// match end there, or the stream would emit it before the rest arrives.
+type refineFunc func(text []byte, loc []int, atEnd bool) (start, end int, ok bool)
+
+// appendSpans appends the spans of the rule's matches in s, shifted by
+// base; full is the length of the whole text s was cut from.
+func (ru *rule) appendSpans(s []byte, base, full int, dst []span) []span {
+	if ru.refine != nil {
+		for _, loc := range ru.re.FindAllSubmatchIndex(s, -1) {
+			if a, b, ok := ru.refine(s, loc, base+loc[1] == full); ok && b > a {
+				dst = append(dst, span{base + a, base + b})
+			}
+		}
+		return dst
+	}
 	if ru.group == 0 {
 		for _, loc := range ru.re.FindAllIndex(s, -1) {
 			if loc[1] > loc[0] {
-				dst = append(dst, span{loc[0], loc[1]})
+				dst = append(dst, span{base + loc[0], base + loc[1]})
 			}
 		}
 		return dst
@@ -326,30 +606,10 @@ func (ru *rule) appendSpans(s []byte, dst []span) []span {
 	g := ru.group * 2
 	for _, loc := range ru.re.FindAllSubmatchIndex(s, -1) {
 		if g+1 < len(loc) && loc[g] >= 0 && loc[g+1] > loc[g] {
-			dst = append(dst, span{loc[g], loc[g+1]})
+			dst = append(dst, span{base + loc[g], base + loc[g+1]})
 		}
 	}
 	return dst
-}
-
-// maskPool recycles rule masks for findSpansInto.
-var maskPool = sync.Pool{New: func() interface{} { s := make([]uint64, 0, 2); return &s }}
-
-func (r *Redactor) acquireMask() []uint64 {
-	p := maskPool.Get().(*[]uint64)
-	m := (*p)[:0]
-	for i := 0; i < r.maskWords(); i++ {
-		m = append(m, 0)
-	}
-	return m
-}
-
-func releaseMask(m []uint64) {
-	for i := range m {
-		m[i] = 0
-	}
-	m = m[:0]
-	maskPool.Put(&m)
 }
 
 // isEntropyChar reports whether c belongs to the token alphabet of the

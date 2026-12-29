@@ -256,7 +256,7 @@ func TestNoFalsePositives(t *testing.T) {
 
 	for _, b := range benign {
 		for i, p := range BuiltInPatterns {
-			if p.Pattern.MatchString(b) {
+			if p.Matches(b) {
 				t.Errorf("Pattern %d (%s) should NOT match benign input: %q", i, p.Name, b)
 			}
 		}

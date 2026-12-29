@@ -83,6 +83,24 @@ func (g *fakeGen) password() string {
 }
 func (g *fakeGen) dsnPassword() string { return g.chars(alphaNum, 18) }
 
+// opaqueToken is an n-character alphanumeric token that is guaranteed to
+// hold upper case, lower case and digits (an API token of no known format).
+func (g *fakeGen) opaqueToken(n int) string {
+	return g.chars(alphaNum, n-6) + g.chars("0123456789", 2) + g.chars(lowerAlpha, 2) + g.chars("ABCDEFGHJKLMNPQRSTUVWXYZ", 2)
+}
+
+// shortPassword is a human-style password: a word and a digit ("hunter2").
+func (g *fakeGen) shortPassword() string {
+	return g.chars(lowerAlpha, 6) + g.chars("0123456789", 1)
+}
+
+// upperPrefixed returns token with its prefix (everything up to and
+// including the first '_' or '-') upper-cased: GHP_..., SK-..., XOXB-...
+func upperPrefixed(token string) string {
+	i := strings.IndexAny(token, "_-")
+	return strings.ToUpper(token[:i+1]) + token[i+1:]
+}
+
 // pemBlock builds a PEM-armored private key with the given label ("RSA
 // PRIVATE KEY", "PGP PRIVATE KEY BLOCK", ...) and a random body; body is
 // returned separately so tests can check it no longer appears.
