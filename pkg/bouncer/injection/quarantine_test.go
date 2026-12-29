@@ -190,14 +190,19 @@ func TestNewDispatcherSweepsItsDirectory(t *testing.T) {
 // the sweeper goroutine: the write itself (on the message path) only asks.
 func TestQuarantineWriteEnforcesTheSizeLimit(t *testing.T) {
 	dir := t.TempDir()
+	// The startup sweep, done here: the one NewDispatcher would queue runs in
+	// the sweeper goroutine, and could come after the file below is created.
+	st := quarantineState(dir)
+	st.mu.Lock()
+	st.started = true
+	st.mu.Unlock()
+	sweepQuarantine(dir, time.Now())
 	d := NewDispatcherWithQuarantineDir(nil, dir)
-	sweepQuarantine(dir, time.Now()) // the startup sweep, done
 	oldest := sparseQuarantineFile(t, dir, QuarantineMaxBytes, time.Hour)
 	noteQuarantineWrite(dir, 0)
 
 	// The message path does not sweep: holding the directory's state, as
 	// a sweep in progress does, must not hold up a quarantine.
-	st := quarantineState(dir)
 	st.mu.Lock()
 	st.bytes = QuarantineMaxBytes
 	st.pending = true // as if a sweep were already queued
