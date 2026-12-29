@@ -80,8 +80,8 @@ The default is `~/.config/leanproxy_servers.yaml`. To use another file:
 
 - set `LEANPROXY_CONFIG=/path/to/file.yaml`. `server add`, `server list`,
   `server enable/disable/remove`, `add`, `migrate` and `server run` read it;
-- or pass `--config /path/to/file.yaml` to `server run`, `server health` or
-  `status`. There it takes precedence over `LEANPROXY_CONFIG`.
+- or pass `--config /path/to/file.yaml` to `server run`, `server health`,
+  `status` or `bouncer validate-patterns`. There it takes precedence over `LEANPROXY_CONFIG`.
 
 Not every command follows these rules: `server add/list/...` ignore
 `--config`, and `doctor` ignores `LEANPROXY_CONFIG`. The full
@@ -118,7 +118,7 @@ stops the config from loading; one that is not valid syntax is skipped with a
 warning in the log:
 
 ```bash
-leanproxy-mcp bouncer validate-patterns --config ~/.config/leanproxy_servers.yaml
+leanproxy-mcp bouncer validate-patterns
 ```
 
 ### What built-in patterns are available?
@@ -279,7 +279,7 @@ Logs go to stderr. Check one server on its own with
 
 1. Check that it is on: `leanproxy-mcp doctor security`.
 2. Validate your custom patterns:
-   `leanproxy-mcp bouncer validate-patterns --config ~/.config/leanproxy_servers.yaml`.
+   `leanproxy-mcp bouncer validate-patterns`.
 3. Restart the proxy after any config change.
 
 ---

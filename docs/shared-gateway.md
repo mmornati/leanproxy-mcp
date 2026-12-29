@@ -262,7 +262,10 @@ With a token configured, each server row has **Restart** (or
 **Remove**, and the page has an **Add a server** form (a command with
 arguments and environment for stdio, a URL and headers for HTTP or SSE)
 and **Reload config file**. Enable, disable, add and remove edit the
-config file, then apply it like any other change.
+config file, then apply it like any other change. Your comments, the order
+of the keys and the other sections stay, and nothing is written when the
+result would not load (see
+[Edits by LeanProxy](configuration.md#edits-by-leanproxy)).
 
 ![The Add a server form: name, transport, command, arguments and environment, with the Add server and Reload config file buttons.](assets/screenshots/admin-add-server-light.png){ loading=lazy }
 

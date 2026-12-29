@@ -54,10 +54,11 @@ The header value is stored in the file as your shell expanded it.
 !!! note "Which config file is used"
     By default every command uses `~/.config/leanproxy_servers.yaml`. To use
     another file, set `LEANPROXY_CONFIG=/path/to/file.yaml`, or pass
-    `--config` to `server run`, `server health` and `status` (it takes
-    precedence over `LEANPROXY_CONFIG` there). `server add`, `server list`,
-    `server enable/disable/remove`, `add` and `migrate` ignore `--config` and
-    only read `LEANPROXY_CONFIG`. `doctor` ignores `LEANPROXY_CONFIG`. See
+    `--config` to `server run`, `server health`, `status` and
+    `bouncer validate-patterns` (it takes precedence over `LEANPROXY_CONFIG`
+    there). `server add`, `server list`, `server enable/disable/remove`,
+    `add` and `migrate` ignore `--config` and only read `LEANPROXY_CONFIG`.
+    `doctor` ignores `LEANPROXY_CONFIG`. See
     [Config File Locations](configuration.md#config-file-locations) for the
     full table.
 

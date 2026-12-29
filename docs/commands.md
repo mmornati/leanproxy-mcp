@@ -88,8 +88,7 @@ replaces it for that command:
 - `server health` and `status` have their own `--config`.
 - `status` has its own `--verbose` (more output, not debug logging) and no
   `-v` shorthand: `status -v` fails with `unknown shorthand flag: 'v'`.
-- `bouncer` has its own `--config`, defaulting to `leanproxy.yaml` in the
-  current directory.
+- `bouncer` has its own `--config`.
 
 ## Config file resolution
 
@@ -99,15 +98,14 @@ way:
 
 | Commands | Config file used |
 |----------|------------------|
-| `server run`, `server health`, `status` | Their own `--config`, else `$LEANPROXY_CONFIG`, else `~/.config/leanproxy_servers.yaml` |
+| `server run`, `server health`, `status`, `bouncer validate-patterns` | Their own `--config`, else `$LEANPROXY_CONFIG`, else `~/.config/leanproxy_servers.yaml` |
 | `policy check`, `tools pins`, `server login` | Global `--config`, else `$LEANPROXY_CONFIG`, else `~/.config/leanproxy_servers.yaml` |
 | `server add` / `remove` / `list` / `enable` / `disable`, `add` / `install`, `marketplace sync` / `outdated` / `update`, `compactor rebuild` | `$LEANPROXY_CONFIG`, else `~/.config/leanproxy_servers.yaml`. **`--config` is ignored** |
 | `daemon install` | Its own `--config`, recorded in the service. Without it the service uses `~/.config/leanproxy_servers.yaml` |
 | `doctor security` / `env` / `sandbox` | Global `--config`, else `$HOME/.config/leanproxy_servers.yaml`. **`$LEANPROXY_CONFIG` is ignored** |
 | `migrate` | `--target`, else `$LEANPROXY_CONFIG`, else `$HOME/.config/leanproxy_servers.yaml` |
-| `bouncer validate-patterns` | Its own `--config`, default `./leanproxy.yaml` (current directory) |
 | `namespace list` | Global `--config` only. No default: without it nothing is loaded |
-| `connect` | None itself. A gateway it starts uses `$LEANPROXY_CONFIG`, else `~/.config/leanproxy_servers.yaml`. **`--config` is ignored** |
+| `connect` | None itself. A gateway it starts uses the global `--config`, else `$LEANPROXY_CONFIG`, else `~/.config/leanproxy_servers.yaml`. **A gateway that is already running keeps its own** |
 | `cache`, `report`, `savings`, `cost`, `marketplace search`, `bouncer list-patterns`, `completion`, `version` | No config file |
 
 !!! tip
@@ -628,8 +626,9 @@ leanproxy-mcp connect [flags]
 | `--idle-exit` | duration | `10m` | How long a gateway started by `connect` keeps running after its last client left. `0`: until stopped |
 | `--dashboard` | string | `127.0.0.1:9090` | Dashboard address of a gateway started by `connect` (loopback only), or `off` |
 
-`--idle-exit` and `--dashboard` have no effect on a gateway that already
-runs. `connect` never starts a gateway when the service is installed or when
+The global `--config` names the config file of the gateway that `connect`
+starts. `--config`, `--idle-exit` and `--dashboard` have no effect on a
+gateway that already runs. `connect` never starts a gateway when the service is installed or when
 `--url` names another machine.
 
 Before it sends the token, `connect` asks the program that listens at the
@@ -768,7 +767,7 @@ Token-cost preview for io.github.example/github (stdio, ~35 tools): ~2625 native
   Config: /home/me/.config/leanproxy_servers.yaml
   Enabled: true
   Tools will be pinned automatically (trust-on-first-use) the first time this server starts;
-  review them with `leanproxy tools pins`.
+  review them with `leanproxy-mcp tools pins`.
 ```
 
 - Answering anything but `y`/`Y`, or running with a non-interactive stdin
@@ -933,7 +932,7 @@ score below 40 is low trust and `add` then requires
 on stderr asking you to run `marketplace sync`. An empty cache prints:
 
 ```
-Registry cache is empty. Run `leanproxy marketplace sync` to populate it, then retry this search.
+Registry cache is empty. Run `leanproxy-mcp marketplace sync` to populate it, then retry this search.
 ```
 
 ---
@@ -954,7 +953,7 @@ leanproxy-mcp marketplace outdated
 name       registry   installed   current
 github     official   1.0.0       1.2.3
 
-Run `leanproxy marketplace update <name>` to update one.
+Run `leanproxy-mcp marketplace update <name>` to update one.
 ```
 
 When nothing differs: `All installed servers are up to date.`
@@ -1339,7 +1338,7 @@ leanproxy-mcp bouncer [command] [--config <file>]
 
 | Flag | Type | Default | Description |
 |------|------|---------|-------------|
-| `--config` | string | `leanproxy.yaml` | Config file for `validate-patterns`, **relative to the current directory**. This is not the proxy's default config: pass `--config ~/.config/leanproxy_servers.yaml` to check that one |
+| `--config` | string | `""` | Config file for `validate-patterns`. Empty: `$LEANPROXY_CONFIG`, else `~/.config/leanproxy_servers.yaml` |
 
 There are no `bouncer enable` / `disable` commands: set `bouncer.enabled`
 in the config (see [Configuration](configuration.md)).
@@ -1406,7 +1405,7 @@ leanproxy-mcp bouncer list-patterns
 
 ### `bouncer validate-patterns` - Validate Patterns
 
-Load the config file named by `--config`, compile the custom patterns of
+Load the config file, compile the custom patterns of
 its `bouncer:` block (`patterns`, or its alias `custom_patterns`) together
 with the built-ins, and print how many are usable.
 
@@ -1420,7 +1419,10 @@ leanproxy-mcp bouncer validate-patterns [--config <file>]
 
 ```bash
 # Check the proxy's config
-leanproxy-mcp bouncer validate-patterns --config ~/.config/leanproxy_servers.yaml
+leanproxy-mcp bouncer validate-patterns
+
+# Check another file
+leanproxy-mcp bouncer validate-patterns --config ./new-config.yaml
 ```
 
 #### Output (success)
@@ -1437,7 +1439,7 @@ or a note when `bouncer.entropy_detection` is on.
 - **Config file not found** (exit 1):
 
     ```
-    Error: config file "leanproxy.yaml" not found. Pass --config to point at your leanproxy.yaml, or create one before running validate-patterns
+    Error: config file "/home/me/.config/leanproxy_servers.yaml" not found. Pass --config to point at your leanproxy_servers.yaml, or create one before running validate-patterns
     ```
 
 - **Pattern too large** (exit 1): longer than 10,000 bytes, or more than
@@ -2181,7 +2183,8 @@ Adding namespace 'engineering'
   Servers: github,jira
   Description: Engineering team
 
-Note: Namespace configuration should be added to leanproxy.yaml
+Note: nothing was written. Add the namespace to /home/me/.config/leanproxy_servers.yaml yourself,
+then list it with `leanproxy-mcp namespace list --config <that file>`.
 Example configuration:
   namespaces:
     engineering:
@@ -2196,7 +2199,7 @@ Example configuration:
 ```
 Assigning server 'github' to namespace 'engineering'
 
-Note: This operation requires updating leanproxy.yaml
+Note: nothing was written. Edit /home/me/.config/leanproxy_servers.yaml yourself:
 Add 'github' to the 'engineering' namespace servers list.
 ```
 

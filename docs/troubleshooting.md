@@ -155,10 +155,9 @@ bouncer:
    For random-looking tokens without a known prefix, you can also turn on
    the high-entropy detector with `bouncer.entropy_detection: true`.
 
-4. Validate the patterns. Pass `--config`: this command defaults to
-   `./leanproxy.yaml` in the current directory:
+4. Validate the patterns:
 ```bash
-leanproxy-mcp bouncer validate-patterns --config ~/.config/leanproxy_servers.yaml
+leanproxy-mcp bouncer validate-patterns
 ```
 
 5. Restart the proxy. A running proxy reloads only the server list.
@@ -321,9 +320,9 @@ leanproxy-mcp server list
 ```bash
 leanproxy-mcp server run --stdio --config ~/.config/leanproxy_servers.yaml
 ```
-   Unknown keys are ignored without a warning, so check the spelling of
-   any setting that seems to have no effect. Keys of removed features are
-   ignored with a warning in the log.
+   A misspelled key does not stop the proxy. Look for
+   `unknown config key is ignored` in the log: it gives the line and often
+   the right name.
 
 4. For a security-focused view of the loaded settings (`doctor` ignores
    `LEANPROXY_CONFIG`, so pass `--config` if you use another file):

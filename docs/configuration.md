@@ -8,9 +8,11 @@ for the files it writes.
 - The file is YAML. JSON also works, because YAML parses JSON.
 - Every block is optional. A file with only a `servers:` list is a valid
   config.
-- **Unknown keys are ignored without a warning.** A typo such as `reponse:`
-  is silently skipped. The only keys that log a warning are the
-  [removed ones](#removed-and-unsupported-keys).
+- **An unknown key is ignored, with a warning.** A typo such as `reponse:`
+  never stops the proxy, but its setting has no effect. See
+  [Unknown keys](#unknown-keys).
+- Commands and the dashboard can edit the file for you. See
+  [Edits by LeanProxy](#edits-by-leanproxy).
 - Values are checked when the file is loaded. An invalid value stops
   `server run` with an error that names the key. See
   [Validate Configuration](#validate-configuration).
@@ -24,14 +26,13 @@ Not every command reads the same overrides:
 
 | Commands | Path used, first match wins |
 |----------|-----------------------------|
-| `server run`, `server health`, `status` | Their own `--config` flag, then `$LEANPROXY_CONFIG`, then the default |
+| `server run`, `server health`, `status`, `bouncer validate-patterns` | Their own `--config` flag, then `$LEANPROXY_CONFIG`, then the default |
 | `policy check`, `tools pins`, `server login` | The global `--config` flag, then `$LEANPROXY_CONFIG`, then the default |
 | `server add`, `server remove`, `server list`, `server enable`, `server disable`, `add` (`install`), `marketplace sync`, `marketplace outdated`, `marketplace update`, `compactor rebuild` | `$LEANPROXY_CONFIG`, then the default. **`--config` is ignored** |
 | `daemon install` | Its own `--config` flag, recorded in the service, then the default |
-| `connect` | None itself. A gateway it starts reads `$LEANPROXY_CONFIG`, then the default |
+| `connect` | None itself. A gateway it starts reads the global `--config`, then `$LEANPROXY_CONFIG`, then the default. A gateway that is already running keeps its own file |
 | `doctor security`, `doctor env`, `doctor sandbox` | The global `--config` flag, then the default. **`$LEANPROXY_CONFIG` is ignored** |
 | `migrate` | `--target`, then `$LEANPROXY_CONFIG`, then the default |
-| `bouncer validate-patterns` | Its own `--config` flag, default **`./leanproxy.yaml`** in the current directory. Pass `--config ~/.config/leanproxy_servers.yaml` |
 
 !!! tip "Use one mechanism"
     To work with a file other than the default, export
@@ -42,6 +43,18 @@ Not every command reads the same overrides:
 A missing file is not an error for most commands: they run with the
 defaults. `server run` stops with `no servers configured in <path>` when the
 file is missing or lists no servers.
+
+## Edits by LeanProxy
+
+`server add`, `remove`, `enable` and `disable`, `add`, `migrate`,
+`marketplace update` and the dashboard change only the `servers:` list. Your
+comments, the order of the keys, the other sections and keys LeanProxy does
+not know all stay. Only the indentation and blank lines may change. A file
+that is a symbolic link stays one.
+
+The new file is loaded before it replaces the old one. If it would not load,
+nothing is written and the command says why. If your file is already broken,
+fix it first: it is left untouched.
 
 ## Front Ends at a Glance
 
@@ -875,12 +888,12 @@ Check the log after changing patterns.
 ### Validate Patterns
 
 ```bash
-leanproxy-mcp bouncer validate-patterns --config ~/.config/leanproxy_servers.yaml
+leanproxy-mcp bouncer validate-patterns
 ```
 
-It prints `Valid patterns: N (custom: X, built-in: 36)`. Without `--config`
-it reads `./leanproxy.yaml`. A skipped pattern is missing from the custom
-count.
+It checks the config file the proxy uses, or the one given with `--config`,
+and prints `Valid patterns: N (custom: X, built-in: 36)`. A skipped pattern
+is missing from the custom count.
 
 ### Enable/Disable Bouncer
 
@@ -2349,8 +2362,25 @@ log has one warning per key
 | `bouncer.sidecar_always_call` | v1.5 | Redaction by a local LLM. The pattern redaction is unchanged |
 | `optimization.lazy_loading`, `federation` | v0.10 | Never connected to any command (see issue [#303](https://github.com/mmornati/leanproxy-mcp/issues/303)) |
 
+### Unknown keys
+
+A key that LeanProxy does not know is ignored, and logged once with its file,
+its line and, when there is a similar one, the key you probably meant:
+
+```text
+level=WARN msg="unknown config key is ignored" key=reponse file=/home/me/.config/leanproxy_servers.yaml line=13 did_you_mean=response
+```
+
+It never stops the config from loading. These are not reported:
+
+- a top-level key that starts with `x-`, for your own notes or shared values;
+- a top-level key that defines a YAML anchor (`common: &common ...`), and
+  the merge key `<<`;
+- `namespaces`, `server.host` and `server.port`;
+- the removed keys above, which have their own warning.
+
 **Keys that never existed.** Older pages and examples showed keys that
-LeanProxy does not read. They are ignored without a warning:
+LeanProxy does not read:
 
 | Key | What to do instead |
 |-----|--------------------|
@@ -2373,7 +2403,7 @@ checked every time a command loads it. Two quick ways to check a file:
 leanproxy-mcp --config ~/.config/leanproxy_servers.yaml policy check <server>.<tool>
 
 # Checks the bouncer patterns only.
-leanproxy-mcp bouncer validate-patterns --config ~/.config/leanproxy_servers.yaml
+leanproxy-mcp bouncer validate-patterns
 ```
 
 An invalid file prints `validate config: <reason>` and exits with status 1.
