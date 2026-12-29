@@ -59,6 +59,7 @@ func assertCovers(t *testing.T, fast, plain *Redactor, text string) {
 // TestAnchoredRuleRetriesBeyondTheShortSlice: an attempt that fails on the
 // first anchorSpan bytes is not final.
 func TestAnchoredRuleRetriesBeyondTheShortSlice(t *testing.T) {
+	t.Parallel()
 	g := newFakeGen(5101)
 	fast, plain := builtinRedactor(), newPlainRedactor(PatternsToRegexps(BuiltInPatterns))
 	long := func(n int) string { return g.chars(alphaNum, n) }
@@ -217,6 +218,7 @@ func (d *docGen) doc() string {
 // keyword noise and long values, the optimized engine redacts at least
 // every byte the plain patterns redact.
 func TestOptimizedEngineCoversPlainPatterns(t *testing.T) {
+	t.Parallel()
 	fast, plain := builtinRedactor(), newPlainRedactor(PatternsToRegexps(BuiltInPatterns))
 	docs := 3000
 	if raceEnabled || testing.Short() {

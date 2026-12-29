@@ -50,7 +50,7 @@ func BenchmarkInjectionGuard_Request(b *testing.B) {
 // result of 2 KiB and 64 KiB through the middleware (the request check and,
 // since #315, the response classification).
 func BenchmarkInjectionGuard_RoundTrip(b *testing.B) {
-	for _, size := range []int{2 << 10, 64 << 10} {
+	for _, size := range []int{2 << 10, 64 << 10, 1 << 20, 8 << 20} {
 		b.Run(fmt.Sprintf("%dKiB", size>>10), func(b *testing.B) {
 			g := benchGuard(b)
 			page := benchPage(size)

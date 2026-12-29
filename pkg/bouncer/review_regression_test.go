@@ -48,14 +48,14 @@ func TestScanTimeIsLinearOnAdversarialText(t *testing.T) {
 		"spaces before operator":       "password" + strings.Repeat(" ", 600),
 	}
 	small, large := 256<<10, 1<<20
-	slowest := 5 * time.Second
+	slowest, runs := 5*time.Second, 2
 	if raceEnabled {
-		small, large, slowest = 16<<10, 64<<10, 20*time.Second
+		small, large, slowest, runs = 16<<10, 64<<10, 20*time.Second, 1
 	}
 	measure := func(unit string, size int) time.Duration {
 		text := []byte(strings.Repeat(unit, size/len(unit)))
 		best := time.Hour
-		for i := 0; i < 2; i++ {
+		for i := 0; i < runs; i++ {
 			start := time.Now()
 			r.findSpans(text)
 			if d := time.Since(start); d < best {
@@ -216,6 +216,7 @@ func TestDollarAndBracketPasswordsAreNotPlaceholders(t *testing.T) {
 // END line (and one that has) at every chunk boundary the stream can
 // produce: no body line may reach the output.
 func TestRedactStreamHoldsBackOpenPrivateKey(t *testing.T) {
+	t.Parallel()
 	g := newFakeGen(4204)
 	r := builtinRedactor()
 	lines := make([]string, 40)

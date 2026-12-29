@@ -30,8 +30,9 @@ type Config struct {
 	// ScanResponses turns response classification off when false (default
 	// true while the guard is enabled).
 	ScanResponses *bool `yaml:"scan_responses,omitempty"`
-	// MaxScanBytes caps how much text of one message is classified; beyond
-	// it the head and the tail are sampled (default 256 KiB).
+	// MaxScanBytes is the size of one classification window (default
+	// 256 KiB). A message with more text is classified in overlapping
+	// windows of this size, all of it: nothing is skipped.
 	MaxScanBytes int `yaml:"max_scan_bytes,omitempty"`
 	// Judge is the optional local LLM second opinion for borderline scores
 	// (off by default).
