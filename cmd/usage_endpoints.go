@@ -48,6 +48,9 @@ func (f *endpointFlags) register(c *cobra.Command, dashboardDefault string) {
 // admin, when not nil, adds the servers / clients / calls views to the
 // dashboard; its write actions need a dashboard token.
 func (f *endpointFlags) startEndpoints(admin dashboard.Admin) (metricsSrv, dashboardSrv *http.Server, err error) {
+	if err := f.checkTokens(); err != nil {
+		return nil, nil, err
+	}
 	dashboardToken, err := f.resolveDashboardToken()
 	if err != nil {
 		return nil, nil, err
@@ -81,6 +84,25 @@ func (f *endpointFlags) startEndpoints(admin dashboard.Admin) (metricsSrv, dashb
 		go summary()
 	}
 	return metricsSrv, dashboardSrv, nil
+}
+
+// checkTokens applies the serve token's strength rule (checkServeToken) to
+// the tokens given on the command line: a dashboard token lets its holder
+// add a stdio server, that is run a command, so a guessable one is refused
+// rather than accepted with a warning. A token read from
+// --dashboard-token-file goes through the same check when it is read.
+func (f *endpointFlags) checkTokens() error {
+	if f.dashboardToken != "" {
+		if err := checkServeToken(f.dashboardToken); err != nil {
+			return fmt.Errorf("--dashboard-token: %w", err)
+		}
+	}
+	if f.metricsToken != "" {
+		if err := checkServeToken(f.metricsToken); err != nil {
+			return fmt.Errorf("--metrics-token: %w", err)
+		}
+	}
+	return nil
 }
 
 var (

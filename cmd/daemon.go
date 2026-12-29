@@ -581,10 +581,31 @@ func dashboardLoginCode(base, token string) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	if resp.StatusCode == http.StatusNotFound {
+		return "", errDashboardNoSignIn
+	}
 	if resp.StatusCode != http.StatusOK {
 		return "", fmt.Errorf("the dashboard answered %s", resp.Status)
 	}
 	return strings.TrimSpace(string(body)), nil
+}
+
+// errDashboardNoSignIn is returned by dashboardLoginCode for a dashboard
+// that has no token: it is read-only and opens without signing in.
+var errDashboardNoSignIn = errors.New("the dashboard has no token: there is nothing to sign in to")
+
+// dashboardOpenURL returns the address to hand to the browser for the
+// dashboard at base: its sign-in page with a one-time code, or the
+// dashboard itself when it has no token.
+func dashboardOpenURL(base, token string) (string, error) {
+	code, err := dashboardLoginCode(base, token)
+	if errors.Is(err, errDashboardNoSignIn) {
+		return base + "/", nil
+	}
+	if err != nil {
+		return "", err
+	}
+	return base + "/login?code=" + url.QueryEscape(code), nil
 }
 
 func runDaemonOpen(cmd *cobra.Command, args []string) error {
@@ -602,12 +623,12 @@ func runDaemonOpen(cmd *cobra.Command, args []string) error {
 	}
 	// The browser gets a code that works once, for one minute: the
 	// dashboard token itself never reaches a command line, the browser's
-	// history or its address bar.
-	code, err := dashboardLoginCode(info.Dashboard, token)
+	// history or its address bar. The sign-in page trades the code for a
+	// session kept in that tab (sessionStorage), not in a cookie.
+	login, err := dashboardOpenURL(info.Dashboard, token)
 	if err != nil {
 		return fmt.Errorf("cannot sign in to the dashboard at %s: %w", info.Dashboard, err)
 	}
-	login := info.Dashboard + "/login?code=" + url.QueryEscape(code)
 	var opener string
 	switch runtime.GOOS {
 	case "darwin":
