@@ -5,7 +5,9 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"log/slog"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -18,6 +20,7 @@ import (
 	"github.com/mmornati/leanproxy-mcp/pkg/mcp/responsecache"
 	"github.com/mmornati/leanproxy-mcp/pkg/policy"
 	"github.com/mmornati/leanproxy-mcp/pkg/pool"
+	"github.com/mmornati/leanproxy-mcp/pkg/toolpin"
 )
 
 func bp(b bool) *bool { return &b }
@@ -30,6 +33,7 @@ type policyEnv struct {
 	h    *Handler
 	mp   *mockPool
 	pol  *Policy
+	pins *toolpin.Pinner
 	logs *bytes.Buffer
 
 	mu   sync.Mutex
@@ -65,6 +69,16 @@ func newPolicyEnv(t *testing.T, cfg *policy.Config) *policyEnv {
 	}
 	e.pol = NewPolicy(policy.MustCompile(cfg))
 	h.SetPolicy(e.pol)
+	// Annotations count only for definitions tool pinning has approved:
+	// pin what the servers serve now (trust on first use).
+	store, err := toolpin.OpenStore(filepath.Join(t.TempDir(), "pins.json"))
+	require.NoError(t, err)
+	store.SetRecheckInterval(0)
+	e.pins = toolpin.NewWithOptions(toolpin.Options{Mode: toolpin.ModeWarn, Store: store, Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
+	h.SetToolPins(NewToolPins(e.pins))
+	for _, s := range []string{"github", "slack", "fs"} {
+		require.NoError(t, h.RefreshServerTools(context.Background(), s))
+	}
 	return e
 }
 

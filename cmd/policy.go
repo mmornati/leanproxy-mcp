@@ -133,11 +133,16 @@ func runPolicyCheck(w io.Writer, cfg *migrate.Config, e *policy.Engine, ref stri
 		return fmt.Errorf("%q does not name a tool of a configured server (%s): expected <server>.<tool>", ref, strings.Join(servers, ", "))
 	}
 
+	// Rules that start with a server's name belong to that server alone.
+	e = e.WithServers(servers)
+
 	// What the proxy knows of the tool: the persistent tool cache.
+	// (resources/read, resources/subscribe and prompts/get are decided
+	// under their method name and are in no tool list.)
 	listed := "unknown"
 	var hints policy.Hints
 	annotations := map[string]bool{}
-	if store, err := toolstore.NewFileCache(slog.Default()); err == nil {
+	if store, err := toolstore.NewFileCache(slog.Default()); err == nil && !mcp.IsPolicyMethod(tool) {
 		if cached, err := store.GetTools(server); err == nil && cached != nil {
 			listed = "no"
 			for _, ct := range cached {

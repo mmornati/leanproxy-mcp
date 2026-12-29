@@ -42,9 +42,14 @@ import (
 // leanproxy.policy.decisions.
 type Policy struct {
 	engine  atomic.Pointer[policy.Engine]
+	scoped  atomic.Pointer[scopedEngine]
 	handler atomic.Pointer[Handler]
 	servers atomic.Pointer[func() []string]
 	redact  atomic.Pointer[func(string) string]
+
+	// hintsLogged remembers the tools whose annotations were reported as
+	// ignored ("server\x00tool"), to log each once.
+	hintsLogged sync.Map
 
 	// missAt throttles the refresh a call to an unlisted tool triggers,
 	// per server.
@@ -80,12 +85,32 @@ func (p *Policy) Set(e *policy.Engine) {
 	}
 }
 
-// Engine returns the installed engine (nil when disabled).
+// scopedEngine is the engine resolved against a set of server names.
+type scopedEngine struct {
+	base    *policy.Engine
+	servers string // the names, joined
+	engine  *policy.Engine
+}
+
+// Engine returns the installed engine (nil when disabled), resolved
+// against the configured servers: a rule whose pattern starts with a
+// server's name belongs to that server alone (policy.Engine.WithServers).
 func (p *Policy) Engine() *policy.Engine {
 	if p == nil {
 		return nil
 	}
-	return p.engine.Load()
+	base := p.engine.Load()
+	if base == nil {
+		return nil
+	}
+	names := p.serverNames()
+	key := strings.Join(names, "\x00")
+	if c := p.scoped.Load(); c != nil && c.base == base && c.servers == key {
+		return c.engine
+	}
+	e := base.WithServers(names)
+	p.scoped.Store(&scopedEngine{base: base, servers: key, engine: e})
+	return e
 }
 
 // SetServerNames tells the middleware which servers exist, to split
@@ -180,6 +205,100 @@ func callTarget(req *Request, servers func() []string) (server, tool string, arg
 	return s, t, req.Params, false, err == nil
 }
 
+// trustedHints returns the annotations of server's tool t for the policy
+// engine, when they can be relied on.
+//
+// Annotations are claims the server makes about its own tool. A rule such
+// as {annotations: {readOnlyHint: true}, action: allow} hands the decision
+// to whoever writes them, so they count only when the definition that
+// carries them is the one tool pinning has on record as approved (pinned
+// on first use or approved by the operator; the annotations are part of
+// the pinned hash). For any other tool, and when pinning is off, the hints
+// are absent: annotation rules do not match it, as for a tool that
+// declares none. This is logged once per tool.
+func (h *Handler) trustedHints(server string, t Tool) policy.Hints {
+	if t.Annotations == nil {
+		return policy.Hints{}
+	}
+	hints := toolHints(t)
+	if hints == (policy.Hints{}) {
+		return hints
+	}
+	p := h.pinner()
+	if p != nil {
+		if st, _ := p.Check(server, t.Name); st == toolpin.StatusApproved && p.Observed(server) {
+			return hints
+		}
+	}
+	if pol := h.policy.Load(); pol == nil {
+		return policy.Hints{}
+	} else if _, logged := pol.hintsLogged.LoadOrStore(server+"\x00"+t.Name, true); !logged {
+		reason := "its definition is not approved by tool pinning (`leanproxy-mcp tools pins list`)"
+		if p == nil {
+			reason = "tool pinning is off (security.tool_pinning.mode), so no definition is approved"
+		}
+		name, _ := toolpin.StripInvisible(t.Name)
+		h.logger.Warn("policy: ignoring the annotations a tool declares; rules with `annotations:` will not match it",
+			"server", server, "tool", name, "reason", reason)
+	}
+	return policy.Hints{}
+}
+
+// Resources and prompts.
+//
+// resources/read, resources/subscribe and prompts/get reach an upstream
+// server like a tool call does, and a server's resources and prompts can
+// expose as much as its tools. The policy decides them under a pseudo tool
+// name, the method itself:
+//
+//	<server>.resources/read   <server>.resources/subscribe   <server>.prompts/get
+//
+// so the same rules apply: {match: "github.resources/read", action: deny},
+// {match: "*.prompts/get", action: confirm}. With the default policy
+// (default: allow) nothing changes. With default: deny they are refused
+// like any tool no rule allows; {match: "*.resources/*", action: allow}
+// and {match: "*.prompts/get", action: allow} restore the earlier
+// behaviour. unknown_tools and annotations do not apply to them.
+
+// resourceTarget returns the upstream server a resources/read,
+// resources/subscribe or prompts/get request is routed to.
+func (p *Policy) resourceTarget(req *Request) (server string, ok bool) {
+	h := p.handler.Load()
+	if h == nil {
+		return "", false
+	}
+	var params struct {
+		URI  string `json:"uri"`
+		Name string `json:"name"`
+	}
+	switch req.Method {
+	case MethodResourcesRead, MethodResourcesSubscribe:
+		if json.Unmarshal(req.Params, &params) != nil || params.URI == "" {
+			return "", false
+		}
+		server, _, ok = h.resolveResource(params.URI)
+	case MethodPromptsGet:
+		if json.Unmarshal(req.Params, &params) != nil || params.Name == "" {
+			return "", false
+		}
+		server, _, ok = h.splitPromptName(params.Name)
+	}
+	return server, ok
+}
+
+// IsPolicyMethod reports whether tool is one of the method names the policy
+// decides like a tool (resources/read, resources/subscribe, prompts/get).
+func IsPolicyMethod(tool string) bool { return isResourceMethod(tool) }
+
+// isResourceMethod reports whether tool is a pseudo tool name.
+func isResourceMethod(tool string) bool {
+	switch tool {
+	case MethodResourcesRead, MethodResourcesSubscribe, MethodPromptsGet:
+		return true
+	}
+	return false
+}
+
 // toolHints converts a tool's annotations for the policy engine.
 func toolHints(t Tool) policy.Hints {
 	a := t.Annotations
@@ -265,7 +384,7 @@ func (p *Policy) decide(ctx context.Context, e *policy.Engine, server, tool stri
 		}
 		return e.Evaluate(server, name, policy.Hints{}), name, listing
 	}
-	return e.Evaluate(server, name, toolHints(t)), name, listing
+	return e.Evaluate(server, name, h.trustedHints(server, t)), name, listing
 }
 
 // Middleware enforces the policy on every tool call. A refused call never
@@ -278,10 +397,17 @@ func (p *Policy) Middleware() Middleware {
 				return next(ctx, req)
 			}
 			server, tool, args, invoke, ok := callTarget(req, p.serverNames)
-			if !ok {
+			var d policy.Decision
+			listing := toolListed
+			if ok {
+				d, tool, listing = p.decide(ctx, e, server, tool, invoke)
+			} else if server, ok = p.resourceTarget(req); ok {
+				// Not a tool: decided under the method's own name.
+				tool, args = req.Method, req.Params
+				d = e.Evaluate(server, tool, policy.Hints{})
+			} else {
 				return next(ctx, req)
 			}
-			d, tool, listing := p.decide(ctx, e, server, tool, invoke)
 			switch d.Action {
 			case policy.ActionAllow:
 				p.record(ctx, "allow", server, d)
@@ -450,6 +576,8 @@ func denyReason(server, tool string, d policy.Decision, listing toolListing) str
 		return fmt.Sprintf("the tool list of %s is not available (the server is unreachable or failed tools/list), so %q cannot be checked against it and calls to tools a server does not advertise are refused (policy.unknown_tools: deny). Retry once the server is up; list_servers shows its state", server, tool)
 	case d.Rule == policy.RuleUnknownTools:
 		return fmt.Sprintf("%s does not advertise a tool named %q in its tools/list, and calls to tools a server does not advertise are refused (policy.unknown_tools: deny). Use search_tools (or list_tools) to find the tool's exact name", server, tool)
+	case d.Rule == policy.RuleDefault && isResourceMethod(tool):
+		return fmt.Sprintf("no policy rule allows %s on server %s and policy.default is deny. To allow it, add a rule {match: %q, action: allow} (or {match: %q, action: allow} for every server) under policy.rules in the leanproxy config", tool, server, server+"."+tool, "*."+tool)
 	case d.Rule == policy.RuleDefault:
 		return fmt.Sprintf("no policy rule allows %s.%s and policy.default is deny. To allow it, add a rule {match: %q, action: allow} under policy.rules in the leanproxy config", server, tool, server+"."+tool)
 	default:
@@ -462,11 +590,15 @@ func denyReason(server, tool string, d policy.Decision, listing toolListing) str
 // change it, and machine-readable data. The upstream was not called.
 func policyRefusal(req *Request, server, tool string, d policy.Decision, outcome, why string) *Response {
 	var msg string
+	notCalled := "The tool was not called."
+	if isResourceMethod(tool) {
+		notCalled = "The server was not called."
+	}
 	switch outcome {
 	case "deny", "deny_unknown_tool":
-		msg = fmt.Sprintf("Call refused by leanproxy-mcp policy: %s. The tool was not called.", why)
+		msg = fmt.Sprintf("Call refused by leanproxy-mcp policy: %s. %s", why, notCalled)
 	default:
-		msg = fmt.Sprintf("Call refused by leanproxy-mcp policy: %s.%s requires confirmation (%s), but %s. The tool was not called. To allow it without confirmation, change that rule to `action: allow` under policy.rules in the leanproxy config.", server, tool, d.Label, why)
+		msg = fmt.Sprintf("Call refused by leanproxy-mcp policy: %s.%s requires confirmation (%s), but %s. "+notCalled+" To allow it without confirmation, change that rule to `action: allow` under policy.rules in the leanproxy config.", server, tool, d.Label, why)
 	}
 	resp := errorResponse(req, ErrCodeInvalidRequest, msg)
 	resp.Error.Data, _ = json.Marshal(map[string]string{
@@ -510,7 +642,7 @@ func (h *Handler) policyView(server string, tools []Tool) (visible []Tool, confi
 	}
 	visible = tools
 	for i, t := range tools {
-		switch e.Evaluate(server, t.Name, toolHints(t)).Action {
+		switch e.Evaluate(server, t.Name, h.trustedHints(server, t)).Action {
 		case policy.ActionDeny:
 			if hidden == 0 {
 				visible = append(make([]Tool, 0, len(tools)-1), tools[:i]...)
@@ -542,7 +674,7 @@ func (h *Handler) policyExclude() func(server, name string) bool {
 		if !ok {
 			t = Tool{Name: name}
 		}
-		return e.Evaluate(server, name, toolHints(t)).Action == policy.ActionDeny
+		return e.Evaluate(server, name, h.trustedHints(server, t)).Action == policy.ActionDeny
 	}
 }
 
@@ -550,7 +682,7 @@ func (h *Handler) policyExclude() func(server, name string) bool {
 // calling tool t of server.
 func (h *Handler) policyConfirm(server string, t Tool) bool {
 	e := h.policyEngine()
-	return e != nil && !e.Trivial() && e.Evaluate(server, t.Name, toolHints(t)).Action == policy.ActionConfirm
+	return e != nil && !e.Trivial() && e.Evaluate(server, t.Name, h.trustedHints(server, t)).Action == policy.ActionConfirm
 }
 
 // policyHiddenNote is the discovery note about tools the policy hides.

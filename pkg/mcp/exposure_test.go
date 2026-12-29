@@ -332,6 +332,7 @@ func TestExposure_ToolPinningWarnModeMarksChangedTools(t *testing.T) {
 
 func TestExposure_InvisibleCharactersStripped(t *testing.T) {
 	e := newExposureEnv(t, nil, exposure.ModePassthrough, nil)
+	e.h.SetToolPins(nil) // with pinning, the changed definition would be withheld
 	e.mu.Lock()
 	e.mp.tools["slack"] = []Tool{{Name: "post", Description: "Post\u200b a\u202e message.", InputSchema: json.RawMessage(`{"type":"object"}`)}}
 	e.mu.Unlock()

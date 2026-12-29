@@ -255,11 +255,11 @@ func TestSummaryAndDescribe(t *testing.T) {
 	}
 }
 
-func TestEvaluateIDDoesNotAllocate(t *testing.T) {
+func TestEvaluateDoesNotAllocate(t *testing.T) {
 	e := MustCompile(benchPolicy(40))
 	h := Hints{Destructive: bptr(true)}
-	if n := testing.AllocsPerRun(100, func() { _ = e.EvaluateID("srv39.tool_x", h) }); n != 0 {
-		t.Fatalf("EvaluateID allocates %.0f times", n)
+	if n := testing.AllocsPerRun(100, func() { _ = e.Evaluate("srv39", "tool_x", h) }); n != 0 {
+		t.Fatalf("Evaluate allocates %.0f times", n)
 	}
 }
 
@@ -285,7 +285,7 @@ func BenchmarkEvaluate(b *testing.B) {
 		b.Run(fmt.Sprintf("rules=%d/no-match", n+len(issueExample.Rules)), func(b *testing.B) {
 			b.ReportAllocs()
 			for i := 0; i < b.N; i++ {
-				_ = e.EvaluateID("github.create_issue", h)
+				_ = e.Evaluate("github", "create_issue", h)
 			}
 		})
 		b.Run(fmt.Sprintf("rules=%d/server+tool", n+len(issueExample.Rules)), func(b *testing.B) {
@@ -294,5 +294,124 @@ func BenchmarkEvaluate(b *testing.B) {
 				_ = e.Evaluate("github", "create_issue", h)
 			}
 		})
+	}
+}
+
+// TestRuleServerPartIsTheWholeServerName is the regression test for the
+// audit finding: globs ran over the joined "server.tool" string, so a rule
+// written for one server also decided for servers whose name merely starts
+// with it, and a dotted tool name could pass for another server's tool.
+func TestRuleServerPartIsTheWholeServerName(t *testing.T) {
+	allow := func(match string) *Engine {
+		return MustCompile(&Config{Default: "deny", Rules: []Rule{{Match: match, Action: "allow"}}})
+	}
+	type call struct {
+		server, tool string
+		want         Action
+	}
+	for match, calls := range map[string][]call{
+		"github.*": {
+			{"github", "create_issue", ActionAllow},
+			{"github", "a.b", ActionAllow},
+			{"github.internal", "create_issue", ActionDeny},
+			{"github.evil", "x", ActionDeny},
+			{"githubx", "create_issue", ActionDeny},
+			{"xgithub", "create_issue", ActionDeny},
+		},
+		"github.get_*": {
+			{"github", "get_issue", ActionAllow},
+			{"github.get_", "anything", ActionDeny},
+			{"github", "x.get_issue", ActionDeny},
+		},
+		"*.delete_*": {
+			{"github", "delete_repo", ActionAllow},
+			{"Intervals.icu", "delete_event", ActionAllow},
+			{"a", "x.delete_y", ActionDeny}, // the tool is "x.delete_y", not "delete_y"
+			{"delete_", "x", ActionDeny},
+		},
+		"Intervals.icu.get_*": {
+			{"Intervals.icu", "get_events", ActionAllow},
+			{"Intervals", "icu.get_events", ActionAllow}, // without the server list both readings hold
+			{"Intervals.icu.get_", "x", ActionDeny},
+		},
+		"io.github.owner/name.search": {
+			{"io.github.owner/name", "search", ActionAllow},
+			{"io.github.owner/name", "search2", ActionDeny},
+			{"io", "github.owner/name.search", ActionAllow},
+		},
+		"git*.push": {
+			{"github", "push", ActionAllow},
+			{"git", "push", ActionAllow},
+			{"git", "x.push", ActionDeny},
+		},
+		"*": {{"any.server", "any.tool", ActionAllow}},
+		"*delete*": {
+			{"github", "delete_repo", ActionAllow}, // no server part: the whole identity
+			{"github", "list", ActionDeny},
+		},
+		"s?.tool": {
+			{"s1", "tool", ActionAllow},
+			{"s", ".tool", ActionDeny},
+			{"s1.x", "tool", ActionDeny},
+		},
+		"srv.exact": {
+			{"srv", "exact", ActionAllow},
+			{"srv.exact", "", ActionDeny},
+		},
+	} {
+		e := allow(match)
+		for _, c := range calls {
+			if got := e.Evaluate(c.server, c.tool, Hints{}).Action; got != c.want {
+				t.Errorf("rule %q, call %s / %s: %s, want %s", match, c.server, c.tool, got, c.want)
+			}
+			if ex := e.Explain(c.server, c.tool, Hints{}, true); ex.Decision.Action != c.want {
+				t.Errorf("rule %q, Explain %s / %s: %s, want %s", match, c.server, c.tool, ex.Decision.Action, c.want)
+			}
+		}
+	}
+
+	// With the configured servers the longest name the pattern starts with
+	// owns the rule.
+	servers := []string{"Intervals", "Intervals.icu", "io", "io.github.owner/name", "github"}
+	for match, calls := range map[string][]call{
+		"Intervals.icu.get_*": {
+			{"Intervals.icu", "get_events", ActionAllow},
+			{"Intervals", "icu.get_events", ActionDeny},
+		},
+		"Intervals.*": {
+			{"Intervals", "anything", ActionAllow},
+			{"Intervals", "icu.get_events", ActionAllow},
+			{"Intervals.icu", "get_events", ActionDeny},
+		},
+		"io.github.owner/name.search": {
+			{"io.github.owner/name", "search", ActionAllow},
+			{"io", "github.owner/name.search", ActionDeny},
+		},
+		"*.search": {
+			{"io.github.owner/name", "search", ActionAllow},
+			{"github", "search", ActionAllow},
+		},
+		"unconfigured.*": {
+			{"unconfigured", "x", ActionAllow},
+			{"unconfigured.sub", "x", ActionDeny},
+		},
+	} {
+		e := allow(match).WithServers(servers)
+		for _, c := range calls {
+			if got := e.Evaluate(c.server, c.tool, Hints{}).Action; got != c.want {
+				t.Errorf("with servers, rule %q, call %s / %s: %s, want %s", match, c.server, c.tool, got, c.want)
+			}
+		}
+	}
+
+	// First match wins is unchanged, exact rules included.
+	e := MustCompile(&Config{Rules: []Rule{
+		{Match: "a.b.c", Action: "deny"},
+		{Match: "a.*", Action: "confirm"},
+	}}).WithServers([]string{"a", "a.b"})
+	for _, c := range []call{{"a.b", "c", ActionDeny}, {"a", "b.c", ActionConfirm}, {"a", "x", ActionConfirm}, {"a.b", "x", ActionAllow}} {
+		if got := e.Evaluate(c.server, c.tool, Hints{}).Action; got != c.want {
+			t.Errorf("ordered rules, call %s / %s: %s, want %s", c.server, c.tool, got, c.want)
+		}
 	}
 }
