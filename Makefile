@@ -80,7 +80,7 @@ install: tidy ## Build and install to GOPATH/bin
 	VERSION=$(VERSION) COMMIT=$(COMMIT) BUILD_TIME=$(BUILD_TIME) $(GO) install -ldflags="$(LDFLAGS)" -trimpath .
 
 .PHONY: run
-run: ## Run the application (ARGS='serve --help')
+run: ## Run the application (ARGS='server run --help')
 	@echo "Running..."
 	$(GO) run . $(ARGS)
 

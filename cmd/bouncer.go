@@ -21,7 +21,7 @@ var validatePatternsCmd = &cobra.Command{
 	Short: "Validate custom redaction patterns from config",
 	RunE: func(cmd *cobra.Command, args []string) error {
 		// Read the same leanproxy.yaml the server loads, so the `bouncer:`
-		// block validated here is exactly what `serve` will apply.
+		// block validated here is exactly what `server run` will apply.
 		full, err := migrate.LoadConfig(cmd.Context(), bouncerConfigPath)
 		if err != nil {
 			if errors.Is(err, migrate.ErrConfigNotFound) {

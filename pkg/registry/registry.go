@@ -61,7 +61,7 @@ type ServerEntry struct {
 	// `timeout` field of the server's stanza in leanproxy_servers.yaml).
 	// Zero means no override; callers should fall back to a documented
 	// default. This is the timeout the request layer uses when dispatching
-	// to this server — see cmd/serve.go handlers and pkg/pool/server.go.
+	// to this server — see pkg/pool/server.go.
 	Timeout      time.Duration
 	RegisteredAt time.Time
 	LastSeenAt   time.Time

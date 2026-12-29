@@ -12,9 +12,8 @@ import (
 	"github.com/spf13/cobra"
 )
 
-// endpointFlags are the dashboard and /metrics endpoint flags, shared by
-// `serve` and `server run` so both front ends expose the same endpoints
-// with the same security rules (#316).
+// endpointFlags are the dashboard and /metrics endpoint flags, the same
+// for both front ends of `server run`, with the same security rules (#316).
 type endpointFlags struct {
 	metricsBind           string
 	metricsToken          string
@@ -25,16 +24,15 @@ type endpointFlags struct {
 	dashboardAllowedHosts []string
 }
 
-// register adds the endpoint flags to c. dashboardDefault is the default
-// --dashboard-bind: `serve` keeps its historical 127.0.0.1:9090, `server
-// run` defaults to off (an MCP client may start several `server run
-// --stdio` processes, which cannot all bind the same port).
-func (f *endpointFlags) register(c *cobra.Command, dashboardDefault string) {
+// register adds the endpoint flags to c. Both endpoints default to off: an
+// MCP client may start several `server run --stdio` processes, which cannot
+// all bind the same port.
+func (f *endpointFlags) register(c *cobra.Command) {
 	fs := c.Flags()
 	fs.StringVar(&f.metricsBind, "metrics-bind", "", "Metrics endpoint bind address (e.g. 127.0.0.1:9091). Set to 'off' or empty to disable.")
 	fs.StringVar(&f.metricsToken, "metrics-token", "", "Bearer token for the metrics endpoint; required on a non-loopback --metrics-bind")
 	fs.StringSliceVar(&f.metricsAllowedHosts, "metrics-allowed-hosts", nil, "Extra Host header values accepted by the metrics endpoint, beyond the bind host and loopback names")
-	fs.StringVar(&f.dashboardBind, "dashboard-bind", dashboardDefault, "Dashboard endpoint bind address (e.g. 127.0.0.1:9090). Set to 'off' or empty to disable.")
+	fs.StringVar(&f.dashboardBind, "dashboard-bind", "", "Dashboard endpoint bind address (e.g. 127.0.0.1:9090). Set to 'off' or empty to disable.")
 	fs.StringVar(&f.dashboardToken, "dashboard-token", "", "Bearer token for dashboard access; required on a non-loopback --dashboard-bind, and then required from every client including loopback")
 	fs.StringVar(&f.dashboardTokenFile, "dashboard-token-file", "", "Read the dashboard token from this file (created with a random token if missing). The background service uses it so the token never appears in a process listing")
 	fs.StringSliceVar(&f.dashboardAllowedHosts, "dashboard-allowed-hosts", nil, "Extra Host header values accepted by the dashboard, beyond the bind host and loopback names")

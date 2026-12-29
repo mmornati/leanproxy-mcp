@@ -51,7 +51,7 @@
         "leanproxy.metricsEndpoint": {
           "type": "string",
           "default": "http://127.0.0.1:9091/metrics",
-          "description": "URL of the LeanProxy metrics endpoint: the address given to --metrics-bind (serve or server run) plus /metrics. Not the dashboard's port (9090). Set the --metrics-token, if any, with \"LeanProxy: Set Metrics Token\"."
+          "description": "URL of the LeanProxy metrics endpoint: the address given to --metrics-bind (server run) plus /metrics. Not the dashboard's port (9090). Set the --metrics-token, if any, with \"LeanProxy: Set Metrics Token\"."
         },
         "leanproxy.pollInterval": {
           "type": "number",

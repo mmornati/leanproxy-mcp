@@ -564,12 +564,12 @@ func addMCP07AuthNAuthZ(r *SecurityReport, cfg *migrate.Config, running *statusf
 			}
 		} else {
 			r.add(id, name, SecurityCheck{ID: "serve_token_file_mode", Title: "Serve token file permissions",
-				Status: StatusInfo, Evidence: "Token file not created yet; generated on first `serve`/`server run --http` start."})
+				Status: StatusInfo, Evidence: "Token file not created yet; generated on first `server run --http` start."})
 		}
 	}
 
 	r.add(id, name, SecurityCheck{ID: "dashboard_metrics_exposure", Title: "Dashboard and metrics endpoint exposure",
-		Status: StatusInfo, Evidence: "Bind address and token are `--dashboard-bind`/`--metrics-bind` flags of `serve` and `server run`, not persisted in the config; not available without a running proxy. Both refuse to start on a non-loopback bind without a token (#316)."})
+		Status: StatusInfo, Evidence: "Bind address and token are `--dashboard-bind`/`--metrics-bind` flags of `server run`, not persisted in the config; not available without a running proxy. Both refuse to start on a non-loopback bind without a token (#316)."})
 }
 
 // ---- MCP08: audit / telemetry ----------------------------------------------

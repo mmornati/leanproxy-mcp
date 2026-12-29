@@ -379,7 +379,7 @@ func init() {
 	runCmd.Flags().StringSliceVar(&runFlags.httpAllowedOrigins, "http-allowed-origins", nil, "Browser origins (https://app.example) allowed to call the HTTP front end (adds to server.http.allowed_origins)")
 	runCmd.Flags().BoolVar(&runFlags.noAuth, "no-auth", false, "Serve --http without a bearer token (only allowed on a loopback address)")
 	runCmd.Flags().DurationVar(&runFlags.idleExit, "idle-exit", 0, "With --http: stop once no client has been connected for this long (e.g. 10m); 0 keeps running. Used by `connect`, which starts the gateway on demand")
-	runFlags.endpoints.register(runCmd, "")
+	runFlags.endpoints.register(runCmd)
 	// Passed by `connect` when it starts the gateway with the default
 	// dashboard address: the dashboard then is a convenience, not a
 	// condition for serving MCP.
@@ -526,7 +526,7 @@ func runServerRun(cmd *cobra.Command, args []string) error {
 	initUsageStore(frontendLabel)
 
 	// Dashboard and /metrics (off unless --dashboard-bind/--metrics-bind),
-	// fed from the usage store like `serve`'s. Bound here, before the
+	// fed from the usage store. Bound here, before the
 	// upstream servers start, for the same reason as the MCP port; the
 	// manager's views are empty until attach, further down.
 	metricsSrv, dashboardSrv, err := startOptionalEndpoints(runFlags.endpoints, manager, runFlags.dashboardOptional)
@@ -751,8 +751,8 @@ func runServerRun(cmd *cobra.Command, args []string) error {
 	handler.LoadPersistentToolCache()
 	handler.StartBackgroundRefresh(refreshCtx)
 
-	// Token Firewall: the same redaction + injection middlewares `serve`
-	// runs, on by default (built-in patterns when there is no bouncer block).
+	// Token Firewall: the redaction + injection middlewares, on by
+	// default (built-in patterns when there is no bouncer block).
 	firewall := mcp.NewFirewall(cfg.Bouncer, cfg.Injection)
 
 	// Response cache (issue #299), off by default. It MUST be installed

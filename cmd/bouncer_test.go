@@ -212,5 +212,5 @@ func TestAllPatternDefs_ExportedSmoke(t *testing.T) {
 }
 
 // Compile-time sanity: the sentinel error must be importable from outside
-// the package so callers (cmd/bouncer, cmd/serve, ...) can branch on it.
+// the package so callers (cmd/bouncer, ...) can branch on it.
 var _ = migrate.ErrConfigNotFound

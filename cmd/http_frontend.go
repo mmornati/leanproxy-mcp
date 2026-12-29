@@ -87,8 +87,8 @@ func waitIdle(ctx context.Context, count func() int, closeIfIdle func() bool, id
 	}
 }
 
-// httpAuthSettings resolves the bearer token of the HTTP front end, the
-// same way `serve` resolves its own (#298): --http-token, else
+// httpAuthSettings resolves the bearer token of the HTTP front end
+// (#298): --http-token, else
 // $LEANPROXY_SERVE_TOKEN, else the serve token file under home (created
 // on first start). --no-auth returns no token and is refused on a
 // non-loopback address and together with --http-token. source says where
@@ -109,7 +109,7 @@ func httpAuthSettings(listenAddr, flagToken string, noAuth bool, envToken, home 
 		}
 		return flagToken, "--http-token flag", nil
 	}
-	return resolveServeToken("", envToken, home)
+	return resolveServeToken(envToken, home)
 }
 
 // httpFrontendOptions builds the front end's options from the server.http

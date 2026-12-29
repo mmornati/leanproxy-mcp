@@ -28,7 +28,7 @@ var policyCmd = &cobra.Command{
 	Use:   "policy",
 	Short: "Inspect the per-tool policy (allow / deny / confirm)",
 	Long: `The policy: block of the leanproxy config decides, for every tool call and in
-both front ends (server run --stdio and serve), whether it is allowed, denied or
+both front ends (server run --stdio and --http), whether it is allowed, denied or
 needs the user's confirmation. See "Per-tool policy" in docs/configuration.md.`,
 }
 
