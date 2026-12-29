@@ -9,6 +9,8 @@ import (
 	"path/filepath"
 	"sync"
 	"time"
+
+	"github.com/mmornati/leanproxy-mcp/internal/procinfo"
 )
 
 type ServerStatus struct {
@@ -38,8 +40,14 @@ type CostTracking struct {
 }
 
 type StatusInfo struct {
-	PID          int            `json:"pid"`
-	StartedAt    time.Time      `json:"started_at"`
+	PID       int       `json:"pid"`
+	StartedAt time.Time `json:"started_at"`
+	// ProcStart identifies the process that wrote the file beyond its pid
+	// (procinfo.StartToken): a file left behind by a process that was
+	// killed is not mistaken for a live proxy once its pid is reused.
+	// Empty in files written by older versions, which are judged on the
+	// pid alone as before.
+	ProcStart    string         `json:"proc_start,omitempty"`
 	ListenAddr   string         `json:"listen_addr"`
 	Servers      []ServerStatus `json:"servers"`
 	CostTracking *CostTracking  `json:"cost_tracking,omitempty"`
@@ -87,6 +95,69 @@ type FileStatusStore struct {
 	logger     *slog.Logger
 	mu         sync.RWMutex
 	info       StatusInfo
+	// removed is set by RemoveFile: nothing writes the file again, so a
+	// periodic update racing the shutdown cannot bring it back.
+	removed bool
+}
+
+// DirEnv overrides the directory the status files live in, like
+// LEANPROXY_TOOLCACHE_DIR does for the tool cache. Tests set it; when
+// unset they live in $HOME/.config/leanproxy/status.
+const DirEnv = "LEANPROXY_STATUS_DIR"
+
+// Dir returns the status directory: LEANPROXY_STATUS_DIR when set,
+// otherwise $HOME/.config/leanproxy/status. It does not create it.
+func Dir() (string, error) {
+	if dir := os.Getenv(DirEnv); dir != "" {
+		return filepath.Clean(dir), nil
+	}
+	home, err := homeDir()
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(home, ".config", "leanproxy", "status"), nil
+}
+
+// EnsureDir creates the status directory (see Dir) for the owner only and
+// returns it. A directory an older version left group- or world-readable is
+// tightened: the files in it name the user's servers and their errors.
+func EnsureDir() (string, error) {
+	dir, err := Dir()
+	if err != nil {
+		return "", err
+	}
+	if err := ensurePrivateDir(dir); err != nil {
+		return "", err
+	}
+	return dir, nil
+}
+
+func ensurePrivateDir(dir string) error {
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		return fmt.Errorf("statusfile: create status dir: %w", err)
+	}
+	info, err := os.Stat(dir)
+	if err != nil {
+		return fmt.Errorf("statusfile: stat status dir: %w", err)
+	}
+	if info.Mode().Perm()&0o077 != 0 {
+		if err := os.Chmod(dir, 0700); err != nil { // #nosec G302 -- a directory: 0700 is owner-only
+			return fmt.Errorf("statusfile: restrict status dir: %w", err)
+		}
+	}
+	return nil
+}
+
+// newStatusInfo is the StatusInfo of this process.
+func newStatusInfo(listenAddr string) StatusInfo {
+	token, _ := procinfo.StartToken(os.Getpid())
+	return StatusInfo{
+		PID:        os.Getpid(),
+		StartedAt:  time.Now(),
+		ProcStart:  token,
+		ListenAddr: listenAddr,
+		Servers:    []ServerStatus{},
+	}
 }
 
 func NewFileStatusStore(listenAddr string, logger *slog.Logger) (*FileStatusStore, error) {
@@ -94,26 +165,16 @@ func NewFileStatusStore(listenAddr string, logger *slog.Logger) (*FileStatusStor
 		logger = slog.Default()
 	}
 
-	home, err := homeDir()
+	statusDir, err := EnsureDir()
 	if err != nil {
 		return nil, err
-	}
-
-	statusDir := filepath.Join(home, ".config", "leanproxy", "status")
-	if err := os.MkdirAll(statusDir, 0700); err != nil {
-		return nil, fmt.Errorf("statusfile: create status dir: %w", err)
 	}
 
 	store := &FileStatusStore{
 		// One file per process (see instances.go).
 		statusFile: filepath.Join(statusDir, instanceFileName(os.Getpid())),
 		logger:     logger,
-		info: StatusInfo{
-			PID:        os.Getpid(),
-			StartedAt:  time.Now(),
-			ListenAddr: listenAddr,
-			Servers:    []ServerStatus{},
-		},
+		info:       newStatusInfo(listenAddr),
 	}
 
 	return store, nil
@@ -125,19 +186,14 @@ func NewFileStatusStoreFromConfigDir(listenAddr string, logger *slog.Logger, con
 	}
 
 	statusDir := filepath.Join(configDir, "status")
-	if err := os.MkdirAll(statusDir, 0700); err != nil {
-		return nil, fmt.Errorf("statusfile: create status dir: %w", err)
+	if err := ensurePrivateDir(statusDir); err != nil {
+		return nil, err
 	}
 
 	store := &FileStatusStore{
 		statusFile: filepath.Join(statusDir, "current.json"),
 		logger:     logger,
-		info: StatusInfo{
-			PID:        os.Getpid(),
-			StartedAt:  time.Now(),
-			ListenAddr: listenAddr,
-			Servers:    []ServerStatus{},
-		},
+		info:       newStatusInfo(listenAddr),
 	}
 
 	return store, nil
@@ -175,20 +231,47 @@ func (s *FileStatusStore) GetFilePath() string {
 	return s.statusFile
 }
 
+// RemoveFile removes the status file for good: an update that arrives
+// afterwards (the periodic publisher losing a race with the shutdown) does
+// not write it again.
 func (s *FileStatusStore) RemoveFile() {
-	os.Remove(s.statusFile)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.removed = true
+	_ = os.Remove(s.statusFile)
 }
 
+// writeLocked replaces the status file atomically (temporary file, then
+// rename): a reader sees the previous complete file or the new one, never a
+// truncated one.
 func (s *FileStatusStore) writeLocked() {
+	if s.removed {
+		return
+	}
 	data, err := json.MarshalIndent(s.info, "", "  ")
 	if err != nil {
 		s.logger.Warn("failed to marshal status", "error", err)
 		return
 	}
-
-	if err := os.WriteFile(s.statusFile, data, 0600); err != nil {
+	if err := writeFileAtomic(s.statusFile, data); err != nil {
 		s.logger.Warn("failed to write status file", "error", err)
 	}
+}
+
+// writeFileAtomic writes data to path through a temporary file of the same
+// directory, mode 0600. The temporary name is this process's own, so two
+// processes never write the same one.
+func writeFileAtomic(path string, data []byte) error {
+	tmp := fmt.Sprintf("%s.%d.tmp", path, os.Getpid())
+	if err := os.WriteFile(tmp, data, 0600); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	return nil
 }
 
 // ReadCurrentStatus returns the status of the running proxy: the shared
@@ -221,12 +304,11 @@ func ReadCurrentStatusFromConfigDir(configDir string) (*StatusInfo, error) {
 }
 
 func ListStatusFiles() ([]string, error) {
-	home, err := homeDir()
+	statusDir, err := Dir()
 	if err != nil {
 		return nil, err
 	}
 
-	statusDir := filepath.Join(home, ".config", "leanproxy", "status")
 	entries, err := os.ReadDir(statusDir)
 	if err != nil {
 		if os.IsNotExist(err) {
@@ -271,19 +353,14 @@ func newFileStatusStoreWithDir(logger *slog.Logger, dir string) (*FileStatusStor
 	}
 
 	statusDir := filepath.Join(dir, "status")
-	if err := os.MkdirAll(statusDir, 0700); err != nil {
-		return nil, fmt.Errorf("statusfile: create status dir: %w", err)
+	if err := ensurePrivateDir(statusDir); err != nil {
+		return nil, err
 	}
 
 	store := &FileStatusStore{
 		statusFile: filepath.Join(statusDir, "current.json"),
 		logger:     logger,
-		info: StatusInfo{
-			PID:        os.Getpid(),
-			StartedAt:  time.Now(),
-			ListenAddr: "test",
-			Servers:    []ServerStatus{},
-		},
+		info:       newStatusInfo("test"),
 	}
 
 	return store, nil
