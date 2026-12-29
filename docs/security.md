@@ -43,7 +43,7 @@ for usage, flags (`--json`, `--markdown`) and full sample output.
 |---|---|
 | MCP01 Secret Exposure | Redaction enabled; custom patterns compile; high-entropy detector; debug file logging |
 | MCP02 Excessive Privilege / Scope | Policy default; destructive-tool rules without `confirm`; `inherit_env: true`; cloud-credential env passthrough |
-| MCP03 Tool Poisoning / Rug Pull | Pinning mode; unapproved drift; description-scanner findings; invisible unicode |
+| MCP03 Tool Poisoning / Rug Pull | Pinning mode (`warn` and `block` are OK, `audit` is a warning, `off` fails); unapproved drift; description-scanner findings; invisible unicode |
 | MCP04 Supply Chain | Unpinned package versions (`npx -y pkg` with no `@version`); unverified marketplace installs; unsandboxed unverified servers |
 | MCP05 Command Injection | Stdio commands that invoke a shell (`sh -c`, `bash -c`, `cmd /c`, PowerShell `-Command`) |
 | MCP06 Intent-Flow Subversion | The [prompt-injection guard](#prompt-injection-protection)'s request and response risk-band policies |
@@ -616,10 +616,11 @@ bouncer:
   enabled: true
   patterns:
     - name: "my-secret"
-      type: "regex"
       pattern: "MY_SECRET=[A-Za-z0-9]{32,}"
-      replacement: "MY_SECRET=REDACTED"
 ```
+
+A pattern has these two keys only. A match is always replaced by
+`[SECRET_REDACTED]`.
 
 ## Prompt Injection Protection
 
@@ -832,6 +833,12 @@ patterns (reported as `injection/<name>`). Each finding has a severity
 | `base64-blob` | medium | 80+ characters of base64 with mixed case and digits |
 | `credential-reference` | low | tokens, passwords, API keys mentioned |
 | `long-description` | low | a description over `max_description_chars` (2,000) |
+
+Two common forms are not held against a tool. A parameter documented as
+"(optional, will use X from .env if not provided)" says that the server reads
+its own setting: it gives a medium `sensitive-path` finding, not a high one.
+Links to `json-schema.org`, which generated schemas contain, are not
+reported.
 
 A tool with a **high-severity** finding is never approved automatically, not
 even on first use: in `warn` and `block` mode it is hidden and refused until
@@ -1188,7 +1195,7 @@ logged (`invalid custom pattern, skipping`) and the proxy runs without it.
 Check patterns before deployment:
 
 ```bash
-leanproxy-mcp bouncer validate-patterns --config ~/.config/leanproxy_servers.yaml
+leanproxy-mcp bouncer validate-patterns
 ```
 
 ## Path Traversal Protection
