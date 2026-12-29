@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
+	"crypto/subtle"
 	"encoding/base64"
 	"errors"
 	"fmt"
@@ -140,7 +141,13 @@ func runOAuthLogin(ctx context.Context, out io.Writer, srv *migrate.ServerConfig
 		// the origin of the MCP endpoint, not the endpoint itself.
 		authorizationServer = oauthutil.Origin(srv.HTTP.URL)
 	}
-	metadataURL, metadata, err := oauthutil.DiscoverAuthorizationMetadata(ctx, credentials.AuthServerMetadataURL, authorizationServer)
+	// Endpoints named by the server's own metadata must suit where the
+	// resource lives; what the operator configured is trusted as written.
+	endpointPolicy := oauthutil.EndpointPolicy{
+		ResourceURL:    srv.HTTP.URL,
+		TrustedOrigins: []string{authCfg.AuthServerMetadataURL, authCfg.CredentialsIssuer},
+	}
+	metadataURL, metadata, err := oauthutil.DiscoverAuthorizationMetadataFor(ctx, endpointPolicy, credentials.AuthServerMetadataURL, authorizationServer)
 	if err != nil {
 		return fmt.Errorf("discover OAuth provider: %w", err)
 	}
@@ -177,7 +184,7 @@ func runOAuthLogin(ctx context.Context, out io.Writer, srv *migrate.ServerConfig
 		HTTPClient:                   oauthutil.NewValidatedOAuthHTTPClient(resource.Resource, metadataURL, metadata),
 	})
 	handler.SetBaseURL(srv.HTTP.URL)
-	if err := oauthutil.ValidateAuthorizationMetadata(metadata); err != nil {
+	if err := oauthutil.ValidateAuthorizationMetadataFor(endpointPolicy, metadata); err != nil {
 		return err
 	}
 	if credentials.ClientID == "" {
@@ -234,36 +241,13 @@ func runOAuthLogin(ctx context.Context, out io.Writer, srv *migrate.ServerConfig
 
 	loginCtx, cancel := context.WithTimeout(ctx, 5*time.Minute)
 	defer cancel()
-	callbackResult := make(chan error, 1)
-	var once sync.Once
-	mux := http.NewServeMux()
-	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodGet || r.URL.Path != "/oauth/callback" ||
-			r.Host != callbackHost || !remoteIsLoopback(r.RemoteAddr) {
-			http.NotFound(w, r)
-			return
-		}
-		accepted := false
-		var callbackErr error
-		once.Do(func() {
-			accepted = true
-			// The code can be exchanged once. Bind the exchange to the
-			// sign-in, not to the browser request: a tab closed early would
-			// cancel it and spend the code for nothing.
-			callbackErr = handler.ProcessAuthorizationCallback(loginCtx, r.URL.Query(), verifier)
-			callbackResult <- callbackErr
-		})
-		if !accepted {
-			http.Error(w, "This authorization response was already received.", http.StatusGone)
-			return
-		}
-		if callbackErr != nil {
-			http.Error(w, "Authorization failed. Return to the LeanProxy command for details.", http.StatusBadRequest)
-			return
-		}
-		_, _ = io.WriteString(w, "Authorization complete. You can close this browser tab.")
+	// The code can be exchanged once. Bind the exchange to the sign-in,
+	// not to the browser request: a tab closed early would cancel it and
+	// spend the code for nothing.
+	callbackHandler, callbackResult := newOAuthCallbackHandler(callbackHost, state, func(query url.Values) error {
+		return handler.ProcessAuthorizationCallback(loginCtx, query, verifier)
 	})
-	httpServer := &http.Server{Handler: mux, ReadHeaderTimeout: 5 * time.Second}
+	httpServer := newOAuthCallbackServer(callbackHandler)
 	serveDone := make(chan error, 1)
 	go func() { serveDone <- httpServer.Serve(listener) }()
 	defer func() {
@@ -312,6 +296,68 @@ func runOAuthLogin(ctx context.Context, out io.Writer, srv *migrate.ServerConfig
 		return fmt.Errorf("write sign-in result: %w", err)
 	}
 	return nil
+}
+
+// oauthCallbackMaxHeaderBytes bounds the request headers of the callback:
+// an authorization response is a short query string.
+const oauthCallbackMaxHeaderBytes = 16 << 10
+
+// newOAuthCallbackServer returns the loopback callback server. It answers
+// one short GET: every phase is bounded, so a local process cannot hold
+// connections open on it for the whole sign-in.
+func newOAuthCallbackServer(handler http.Handler) *http.Server {
+	return &http.Server{
+		Handler:           handler,
+		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       10 * time.Second,
+		// The handler exchanges the code with the provider before it
+		// answers (its HTTP client gives up after 30 s).
+		WriteTimeout:   45 * time.Second,
+		IdleTimeout:    10 * time.Second,
+		MaxHeaderBytes: oauthCallbackMaxHeaderBytes,
+	}
+}
+
+// newOAuthCallbackHandler returns the handler of the loopback callback and
+// the channel that receives the outcome of the one authorization response
+// it accepts.
+//
+// Only a request carrying the state of this sign-in is an authorization
+// response. Anything else — a web page or a local process requesting
+// /oauth/callback?code=x&state=y — is answered 400 and changes nothing: it
+// must not use up the single exchange and make the real response fail.
+// The state is compared in constant time.
+func newOAuthCallbackHandler(callbackHost, state string, process func(url.Values) error) (http.Handler, <-chan error) {
+	result := make(chan error, 1)
+	var once sync.Once
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet || r.URL.Path != "/oauth/callback" ||
+			r.Host != callbackHost || !remoteIsLoopback(r.RemoteAddr) {
+			http.NotFound(w, r)
+			return
+		}
+		query := r.URL.Query()
+		if state == "" || subtle.ConstantTimeCompare([]byte(query.Get("state")), []byte(state)) != 1 {
+			http.Error(w, "This is not the authorization response LeanProxy is waiting for (unknown state).", http.StatusBadRequest)
+			return
+		}
+		accepted := false
+		var callbackErr error
+		once.Do(func() {
+			accepted = true
+			callbackErr = process(query)
+			result <- callbackErr
+		})
+		if !accepted {
+			http.Error(w, "This authorization response was already received.", http.StatusGone)
+			return
+		}
+		if callbackErr != nil {
+			http.Error(w, "Authorization failed. Return to the LeanProxy command for details.", http.StatusBadRequest)
+			return
+		}
+		_, _ = io.WriteString(w, "Authorization complete. You can close this browser tab.")
+	}), result
 }
 
 func randomURLSafe(size int) (string, error) {

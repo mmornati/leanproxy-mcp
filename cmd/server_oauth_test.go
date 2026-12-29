@@ -21,6 +21,7 @@ import (
 	"github.com/mark3labs/mcp-go/client/transport"
 	"github.com/mmornati/leanproxy-mcp/pkg/migrate"
 	"github.com/mmornati/leanproxy-mcp/pkg/oauthstore"
+	"github.com/mmornati/leanproxy-mcp/pkg/oauthutil"
 )
 
 type synchronizedBuffer struct {
@@ -72,7 +73,9 @@ func TestOAuthLoginRegistersAndPersistsCredentialsAndToken(t *testing.T) {
 }
 
 func TestOAuthLoginRejectsInvalidCallbackWithoutSavingToken(t *testing.T) {
-	for _, invalid := range []string{"state", "issuer"} {
+	// A callback with a foreign state is no longer an authorization
+	// response at all: see TestOAuthLoginIgnoresCallbackWithForeignState.
+	for _, invalid := range []string{"issuer"} {
 		t.Run(invalid, func(t *testing.T) {
 			fixture, output, done := startLoginFixture(t, invalid)
 			defer fixture.Provider.Close()
@@ -96,6 +99,103 @@ func TestOAuthLoginRejectsInvalidCallbackWithoutSavingToken(t *testing.T) {
 				t.Fatalf("invalid callback token lookup error = %v, want ErrNoToken", err)
 			}
 		})
+	}
+}
+
+// A request to the loopback callback that does not carry the state of the
+// sign-in must not use up the single code exchange: the real authorization
+// response that follows still completes the sign-in.
+func TestOAuthLoginIgnoresCallbackWithForeignState(t *testing.T) {
+	fixture, output, done := startLoginFixture(t, "foreign-state-first")
+	defer fixture.Provider.Close()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("login failed after a forged callback: %v", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("login did not complete")
+	}
+	if !strings.Contains(output.String(), "OAuth sign-in completed") {
+		t.Fatalf("login output did not confirm success: %q", output.String())
+	}
+}
+
+func TestOAuthCallbackHandlerRequiresTheState(t *testing.T) {
+	const host = "127.0.0.1:43210"
+	calls := 0
+	handler, result := newOAuthCallbackHandler(host, "the-real-state", func(q url.Values) error {
+		calls++
+		if q.Get("code") != "real-code" {
+			t.Errorf("exchanged code %q", q.Get("code"))
+		}
+		return nil
+	})
+	get := func(target string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodGet, target, nil)
+		req.Host = host
+		req.RemoteAddr = "127.0.0.1:50000"
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		return rec
+	}
+	for _, forged := range []string{
+		"/oauth/callback?code=x&state=y",
+		"/oauth/callback?code=x",
+		"/oauth/callback?error=access_denied&state=the-real-stat",
+		"/oauth/callback?code=x&state=the-real-state-and-more",
+	} {
+		if rec := get(forged); rec.Code != http.StatusBadRequest {
+			t.Fatalf("GET %s = %d, want 400", forged, rec.Code)
+		}
+	}
+	select {
+	case err := <-result:
+		t.Fatalf("a forged callback ended the sign-in: %v", err)
+	default:
+	}
+	if calls != 0 {
+		t.Fatalf("a forged callback reached the code exchange (%d calls)", calls)
+	}
+	if rec := get("/oauth/callback?code=real-code&state=the-real-state"); rec.Code != http.StatusOK {
+		t.Fatalf("real callback = %d, want 200: %s", rec.Code, rec.Body.String())
+	}
+	if err := <-result; err != nil {
+		t.Fatalf("result = %v", err)
+	}
+	if rec := get("/oauth/callback?code=real-code&state=the-real-state"); rec.Code != http.StatusGone {
+		t.Fatalf("replayed callback = %d, want 410", rec.Code)
+	}
+	if calls != 1 {
+		t.Fatalf("code exchanged %d times, want 1", calls)
+	}
+	// The other checks still come first.
+	req := httptest.NewRequest(http.MethodGet, "/oauth/callback?code=real-code&state=the-real-state", nil)
+	req.Host = "evil.example:43210"
+	req.RemoteAddr = "127.0.0.1:50000"
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("foreign Host = %d, want 404", rec.Code)
+	}
+}
+
+func TestOAuthCallbackServerIsBounded(t *testing.T) {
+	srv := newOAuthCallbackServer(http.NotFoundHandler())
+	if srv.ReadHeaderTimeout <= 0 || srv.ReadTimeout <= 0 || srv.WriteTimeout <= 0 || srv.IdleTimeout <= 0 || srv.MaxHeaderBytes <= 0 {
+		t.Fatalf("unbounded callback server: %+v", srv)
+	}
+	if srv.WriteTimeout < 30*time.Second {
+		t.Fatalf("WriteTimeout %s is shorter than the token exchange it has to cover", srv.WriteTimeout)
+	}
+}
+
+func TestOAuthLoginRefusesLocalEndpointsFromPublicResourceMetadata(t *testing.T) {
+	// What runOAuthLogin enforces through its endpoint policy, without
+	// contacting anything: a public resource cannot name a local issuer.
+	policy := oauthutil.EndpointPolicy{ResourceURL: "https://mcp.example.com/mcp"}
+	if _, _, err := oauthutil.DiscoverAuthorizationMetadataFor(context.Background(), policy, "", "http://127.0.0.1:9090"); err == nil {
+		t.Fatal("a loopback issuer was accepted for a public resource")
 	}
 }
 
@@ -285,8 +385,22 @@ func startLoginFixture(t *testing.T, invalidCallback string) (*loginFixture, *sy
 			t.Errorf("requested scopes = %q", query.Get("scope"))
 		}
 		callbackState := query.Get("state")
-		if invalidCallback == "state" {
-			callbackState = "attacker-state"
+		if invalidCallback == "foreign-state-first" {
+			// Someone else reaches the callback first, without the state.
+			forged, _ := url.Parse(callbackURI)
+			forgedQuery := forged.Query()
+			forgedQuery.Set("code", "x")
+			forgedQuery.Set("state", "attacker-state")
+			forged.RawQuery = forgedQuery.Encode()
+			resp, err := http.Get(forged.String())
+			if err != nil {
+				t.Errorf("send forged callback: %v", err)
+			} else {
+				if resp.StatusCode != http.StatusBadRequest {
+					t.Errorf("forged callback status = %d, want 400", resp.StatusCode)
+				}
+				resp.Body.Close()
+			}
 		}
 		issuer := provider.URL
 		if invalidCallback == "issuer" {
