@@ -3,11 +3,16 @@ package streamhttp
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"mime"
+	"net"
 	"net/http"
+	"runtime/debug"
 	"strconv"
 	"strings"
 	"sync"
@@ -24,6 +29,18 @@ import (
 func (s *Server) routes(allowedHosts map[string]struct{}) http.Handler {
 	endpoint := http.HandlerFunc(s.serveEndpoint)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// net/http recovers a panicking handler too, but reports it on
+		// its ErrorLog, which is at Debug here: say it where it is seen.
+		defer func() {
+			if p := recover(); p != nil {
+				if p == http.ErrAbortHandler {
+					panic(p)
+				}
+				s.logger.Error("streamable HTTP: panic while serving a request", "method", r.Method, "panic", fmt.Sprint(p), "stack", string(debug.Stack()))
+				// Harmless when the response already started.
+				writeError(w, http.StatusInternalServerError, mcp.ErrCodeInternalError, "internal error")
+			}
+		}()
 		if _, ok := allowedHosts[strings.ToLower(r.Host)]; !ok {
 			s.logger.Warn("streamable HTTP: rejected request with an unrecognized Host header", "remote", r.RemoteAddr)
 			writeError(w, http.StatusForbidden, mcp.ErrCodeInvalidRequest, "Forbidden: unrecognized Host header")
@@ -46,6 +63,12 @@ func (s *Server) routes(allowedHosts map[string]struct{}) http.Handler {
 				w.WriteHeader(http.StatusNoContent)
 				return
 			}
+		}
+		if r.URL.Path == ChallengePath {
+			// Before the token check: this is how a client decides
+			// whether to send the token here at all.
+			s.handleChallenge(w, r)
+			return
 		}
 		if s.opts.Token != "" && !httpsec.ValidBearer(r, s.opts.Token) {
 			s.logger.Warn("streamable HTTP: rejected request with a missing or wrong bearer token", "remote", r.RemoteAddr)
@@ -73,6 +96,43 @@ func (s *Server) serveEndpoint(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Allow", "GET, POST, DELETE")
 		writeError(w, http.StatusMethodNotAllowed, mcp.ErrCodeInvalidRequest, "Method Not Allowed")
 	}
+}
+
+// handleChallenge answers a client's nonce with Proof, showing that this
+// listener knows the token without disclosing it. A server without a
+// token has nothing to prove and answers 404.
+func (s *Server) handleChallenge(w http.ResponseWriter, r *http.Request) {
+	if s.opts.Token == "" {
+		writeError(w, http.StatusNotFound, mcp.ErrCodeInvalidRequest, "Not Found: this gateway has no token")
+		return
+	}
+	if r.Method != http.MethodPost {
+		w.Header().Set("Allow", "POST")
+		writeError(w, http.StatusMethodNotAllowed, mcp.ErrCodeInvalidRequest, "Method Not Allowed")
+		return
+	}
+	rc := http.NewResponseController(w)
+	_ = rc.SetReadDeadline(time.Now().Add(s.opts.ReadHeaderTimeout))
+	var body struct {
+		Nonce string `json:"nonce"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1024)).Decode(&body); err != nil {
+		writeError(w, http.StatusBadRequest, mcp.ErrCodeParseError, "Bad Request: send {\"nonce\": \"<base64url of 32 random bytes>\"}")
+		return
+	}
+	nonce, err := base64.RawURLEncoding.DecodeString(body.Nonce)
+	if err != nil || len(nonce) != ChallengeNonceBytes {
+		writeError(w, http.StatusBadRequest, mcp.ErrCodeInvalidRequest, "Bad Request: the nonce must be 32 bytes, base64url without padding")
+		return
+	}
+	_, port, _ := net.SplitHostPort(s.Addr())
+	out, _ := json.Marshal(struct {
+		Proof string `json:"proof"`
+	}{hex.EncodeToString(Proof(s.opts.Token, port, nonce))})
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	_, _ = w.Write(out)
 }
 
 // writeError writes a transport-level error: an HTTP status with a
@@ -218,13 +278,52 @@ func (s *Server) handlePost(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Before a byte of the body is read: a request naming a session that
+	// does not exist is refused, and a request naming none can only be an
+	// initialize, which is small. Only a client holding a session can
+	// make the server buffer a large body.
+	limit := s.opts.MaxBodyBytes
+	if id := r.Header.Get(HeaderSessionID); id == "" {
+		limit = min(limit, smallBodyBytes)
+	} else if s.lookup(id, s.principalOf(r)) == nil {
+		writeError(w, http.StatusNotFound, mcp.ErrCodeInvalidRequest, "Not Found: unknown or expired session")
+		return
+	}
+
+	tooLargeMsg := "request body exceeds " + strconv.FormatInt(limit, 10) + " bytes"
+	if r.ContentLength > limit {
+		writeError(w, http.StatusRequestEntityTooLarge, mcp.ErrCodeInvalidRequest, tooLargeMsg)
+		return
+	}
 	rc := http.NewResponseController(w)
 	_ = rc.SetReadDeadline(time.Now().Add(s.opts.ReadTimeout))
-	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, s.opts.MaxBodyBytes))
+	// A large body, or one of undeclared length, takes one of a few slots:
+	// parallel requests cannot each hold MaxBodyBytes of memory.
+	large := r.ContentLength < 0 || r.ContentLength > smallBodyBytes
+	if large {
+		wait := time.NewTimer(s.opts.ReadTimeout)
+		select {
+		case s.bodySem <- struct{}{}:
+			wait.Stop()
+		case <-r.Context().Done():
+			wait.Stop()
+			return
+		case <-wait.C:
+			w.Header().Set("Retry-After", "5")
+			writeError(w, http.StatusServiceUnavailable, mcp.ErrCodeServerError, "Service Unavailable: too many large requests at once")
+			return
+		}
+	}
+	if large {
+		// Held until the request is answered: the body stays in memory
+		// for as long as the call it carries.
+		defer func() { <-s.bodySem }()
+	}
+	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, limit))
 	if err != nil {
 		var tooLarge *http.MaxBytesError
 		if errors.As(err, &tooLarge) {
-			writeError(w, http.StatusRequestEntityTooLarge, mcp.ErrCodeInvalidRequest, "request body exceeds "+strconv.FormatInt(s.opts.MaxBodyBytes, 10)+" bytes")
+			writeError(w, http.StatusRequestEntityTooLarge, mcp.ErrCodeInvalidRequest, tooLargeMsg)
 			return
 		}
 		writeError(w, http.StatusBadRequest, mcp.ErrCodeParseError, "failed to read the request body")
@@ -270,9 +369,10 @@ func (s *Server) handlePost(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer sess.end()
+	sess.markUsed()
 
 	ctx := mcp.WithClientSession(r.Context(), sess.cs)
-	var requests []*envelope
+	var requests, notifications []*envelope
 	for i := range msgs {
 		m := &msgs[i]
 		switch {
@@ -280,11 +380,18 @@ func (s *Server) handlePost(w http.ResponseWriter, r *http.Request) {
 			if !sess.deliverResponse(m.ID, m.Result, m.Error) {
 				s.logger.Debug("streamable HTTP: dropping an answer to an unknown or canceled server-to-client request")
 			}
-		case m.isNotification():
+		case m.Method == mcp.NotificationCancelled && m.isNotification():
+			// Cancellations and answers never wait behind a handler: they
+			// are applied here, before any other notification runs.
 			s.handleNotification(ctx, sess, m)
+		case m.isNotification():
+			notifications = append(notifications, m)
 		default:
 			requests = append(requests, m)
 		}
+	}
+	for _, m := range notifications {
+		s.handleNotification(ctx, sess, m)
 	}
 	if len(requests) == 0 {
 		w.WriteHeader(http.StatusAccepted)
@@ -363,7 +470,7 @@ func (s *Server) handleNotification(ctx context.Context, sess *session, m *envel
 		return
 	}
 	req := &mcp.Request{JSONRPC: m.JSONRPC, Method: m.Method, Params: m.Params}
-	if _, err := s.h.HandleRequest(ctx, req); err != nil {
+	if _, err := s.handle(ctx, req); err != nil {
 		s.logger.Debug("streamable HTTP: notification handler error", "method", m.Method, "error", err)
 	}
 }
@@ -397,8 +504,11 @@ func (s *Server) serveRequest(ctx context.Context, sess *session, m *envelope, s
 		}
 		return encodeResponse(&mcp.Response{JSONRPC: mcp.JSONRPCVersion, Error: mcp.NewError(mcp.ErrCodeInternalError, "request canceled"), ID: id})
 	}
-	resp, err := s.h.HandleRequest(rctx, req)
-	<-s.sem
+	resp, err := func() (*mcp.Response, error) {
+		// Deferred: a handler that panics must not keep the slot.
+		defer func() { <-s.sem }()
+		return s.handle(rctx, req)
+	}()
 	if err != nil {
 		s.logger.Error("streamable HTTP: handler error", "method", req.Method, "error", err)
 	}
@@ -409,6 +519,20 @@ func (s *Server) serveRequest(ctx context.Context, sess *session, m *envelope, s
 		resp = &mcp.Response{JSONRPC: mcp.JSONRPCVersion, Error: mcp.NewError(mcp.ErrCodeInternalError, "internal error: no response"), ID: id}
 	}
 	return encodeResponse(resp)
+}
+
+// handle runs req through the handler. A panic in the handler becomes an
+// error response for this request, logged at Error with its stack, so it
+// neither takes the whole POST (or batch) down nor goes unseen.
+func (s *Server) handle(ctx context.Context, req *mcp.Request) (resp *mcp.Response, err error) {
+	defer func() {
+		if p := recover(); p != nil {
+			s.logger.Error("streamable HTTP: panic in the request handler", "method", req.Method, "panic", fmt.Sprint(p), "stack", string(debug.Stack()))
+			resp = &mcp.Response{JSONRPC: mcp.JSONRPCVersion, Error: mcp.NewError(mcp.ErrCodeInternalError, "internal error"), ID: req.ID}
+			err = nil
+		}
+	}()
+	return s.h.HandleRequest(ctx, req)
 }
 
 // progressTokenOf returns params._meta.progressToken, or nil.

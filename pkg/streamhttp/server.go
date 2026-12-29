@@ -36,6 +36,7 @@ package streamhttp
 
 import (
 	"context"
+	"crypto/hmac"
 	"crypto/sha256"
 	"errors"
 	"fmt"
@@ -68,6 +69,19 @@ const (
 	DefaultWriteTimeout       = 30 * time.Second
 	DefaultIdleTimeout        = 120 * time.Second
 	DefaultHeartbeat          = 25 * time.Second
+	// ChallengePath is where a client asks the listener to prove that it
+	// knows the bearer token, before sending the token to it (see
+	// Proof). It is outside the MCP endpoint and needs no token.
+	ChallengePath = "/.well-known/leanproxy/challenge"
+	// ChallengeNonceBytes is the size of the client's nonce.
+	ChallengeNonceBytes = 32
+	// smallBodyBytes is the largest POST body read without a session and
+	// without a slot of the large-body limiter: an initialize request and
+	// ordinary calls are far smaller.
+	smallBodyBytes = 1 << 20
+	// largeBodySlots is how many bodies above smallBodyBytes are read at
+	// once, so parallel uploads cannot each hold MaxBodyBytes of memory.
+	largeBodySlots = 4
 	// maxHeaderBytes bounds the request headers (net/http's default is
 	// 1 MiB; MCP requests carry a handful of short headers).
 	maxHeaderBytes = 64 << 10
@@ -162,6 +176,8 @@ type Server struct {
 	logger         *slog.Logger
 	allowedOrigins map[string]struct{}
 	sem            chan struct{}
+	// bodySem limits the large POST bodies being read (largeBodySlots).
+	bodySem chan struct{}
 
 	ln      net.Listener
 	httpSrv *http.Server
@@ -209,6 +225,7 @@ func New(h Handler, opts Options) (*Server, error) {
 		logger:         opts.Logger,
 		allowedOrigins: httpsec.OriginSet(opts.AllowedOrigins),
 		sem:            make(chan struct{}, opts.MaxConcurrent),
+		bodySem:        make(chan struct{}, largeBodySlots),
 		sessions:       make(map[string]*session),
 		stop:           make(chan struct{}),
 	}, nil
@@ -278,6 +295,22 @@ func (s *Server) SessionCount() int {
 	return len(s.sessions)
 }
 
+// CloseIfIdle refuses every new session from now on when no session is
+// open, and reports whether it did. The check and the refusal are one
+// step under the server's lock: an initialize either lands before it (and
+// CloseIfIdle reports false) or is answered 503 from that instant, never
+// accepted and then cut by the shutdown that follows. The caller then
+// calls Shutdown.
+func (s *Server) CloseIfIdle() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if len(s.sessions) > 0 {
+		return false
+	}
+	s.closing = true
+	return true
+}
+
 // Shutdown ends every session (canceling their requests and closing their
 // streams), then stops the HTTP server, waiting at most until ctx ends.
 func (s *Server) Shutdown(ctx context.Context) error {
@@ -337,24 +370,41 @@ func (s *Server) expireIdle(now time.Time) int {
 	return len(expired)
 }
 
-// evictLeastRecentlyActive ends the session that has been idle the longest
-// (no request in flight, no GET stream open) to make room for a new one. It
-// reports false when every session is in use.
+// evictLeastRecentlyActive ends one session that is not in use (no request
+// in flight, no GET stream open) to make room for a new one of principal.
+// It reports false when every session is in use.
 //
 // Many clients never send DELETE: without this, their abandoned sessions
 // would hold the cap until they expire and lock new clients out meanwhile.
 // A client whose session is evicted gets 404 on its next request and, as
 // the transport spec says, starts a new session.
-func (s *Server) evictLeastRecentlyActive() bool {
+//
+// The victim is chosen so that a client opening sessions in a loop pays
+// for it before anyone else does: a session of the same principal before
+// one of another, then a session that did nothing since its initialize
+// (what such a loop leaves behind) before one that was used, then the
+// least recently active.
+func (s *Server) evictLeastRecentlyActive(principal [32]byte) bool {
 	s.mu.Lock()
 	var victim *session
+	var victimRank int
 	var oldest time.Time
 	for _, sess := range s.sessions {
 		sess.mu.Lock()
-		idle, last := sess.active == 0, sess.lastActive
+		idle, last, used := sess.active == 0, sess.lastActive, sess.used
 		sess.mu.Unlock()
-		if idle && (victim == nil || last.Before(oldest)) {
-			victim, oldest = sess, last
+		if !idle {
+			continue
+		}
+		rank := 0
+		if sess.principal != principal {
+			rank += 2
+		}
+		if used {
+			rank++
+		}
+		if victim == nil || rank < victimRank || (rank == victimRank && last.Before(oldest)) {
+			victim, victimRank, oldest = sess, rank, last
 		}
 	}
 	if victim != nil {
@@ -380,7 +430,7 @@ func (s *Server) newSession(principal [32]byte) (*session, error) {
 	if err != nil {
 		return nil, err
 	}
-	if !s.hasRoom() && s.expireIdle(time.Now()) == 0 && !s.evictLeastRecentlyActive() {
+	if !s.hasRoom() && s.expireIdle(time.Now()) == 0 && !s.evictLeastRecentlyActive(principal) {
 		// Room is made from sessions not in use: the expired ones, else
 		// the least recently active one.
 		return nil, errTooManySessions
@@ -445,6 +495,25 @@ func (s *Server) remove(sess *session) {
 	s.mu.Unlock()
 	sess.shutdown()
 }
+
+// Proof is what a listener that knows token answers to a challenge: an
+// HMAC-SHA256, keyed with the token, of a fixed context string, the TCP
+// port the gateway listens on and the client's nonce. It shows knowledge
+// of the token without disclosing it, and the nonce makes each answer
+// single-use. The port binds the proof to the address the client meant
+// to reach: another listener cannot obtain it by relaying the challenge
+// to a gateway of the same user on another port.
+func Proof(token, port string, nonce []byte) []byte {
+	mac := hmac.New(sha256.New, []byte(token))
+	mac.Write([]byte(proofContext))
+	mac.Write([]byte(port))
+	mac.Write([]byte{0})
+	mac.Write(nonce)
+	return mac.Sum(nil)
+}
+
+// proofContext separates this use of the token from any other.
+const proofContext = "leanproxy-mcp gateway listener proof v1\x00"
 
 // principalOf fingerprints the credential of an authenticated request.
 // Every client of a single-token server shares a principal; the binding

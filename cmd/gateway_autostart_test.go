@@ -206,8 +206,11 @@ func TestWaitIdle(t *testing.T) {
 		}
 		return 0
 	}
+	closeIfIdle := func() bool { return !busy.Load() }
 	done := make(chan bool, 1)
-	go func() { done <- waitIdle(context.Background(), count, 40*time.Millisecond, 5*time.Millisecond) }()
+	go func() {
+		done <- waitIdle(context.Background(), count, closeIfIdle, 40*time.Millisecond, 5*time.Millisecond)
+	}()
 	select {
 	case <-done:
 		t.Fatal("stopped while a client was connected")
@@ -229,8 +232,39 @@ func TestWaitIdle(t *testing.T) {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	if waitIdle(ctx, func() int { return 0 }, time.Hour, time.Millisecond) {
+	if waitIdle(ctx, func() int { return 0 }, func() bool { return true }, time.Hour, time.Millisecond) {
 		t.Fatal("a canceled wait reported idle")
+	}
+}
+
+// A client that arrives between the last tick and the decision keeps the
+// gateway up: the decision belongs to closeIfIdle, and a refusal starts
+// the idle period over.
+func TestWaitIdleDefersToCloseIfIdle(t *testing.T) {
+	var asked atomic.Int32
+	var first, second time.Time
+	closeIfIdle := func() bool {
+		if asked.Add(1) == 1 {
+			first = time.Now()
+			return false // a session was opened just now
+		}
+		second = time.Now()
+		return true
+	}
+	done := make(chan bool, 1)
+	go func() {
+		done <- waitIdle(context.Background(), func() int { return 0 }, closeIfIdle, 40*time.Millisecond, 5*time.Millisecond)
+	}()
+	select {
+	case idle := <-done:
+		if !idle || asked.Load() != 2 {
+			t.Fatalf("idle=%v after %d decisions, want true after 2", idle, asked.Load())
+		}
+		if gap := second.Sub(first); gap < 30*time.Millisecond {
+			t.Fatalf("asked again %s after a refusal, before a new idle period", gap)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("did not stop once closeIfIdle agreed")
 	}
 }
 

@@ -52,10 +52,17 @@ func idleCheckInterval(idle time.Duration) time.Duration {
 }
 
 // waitIdle returns true once count has reported no client for a whole idle
-// period, and false when ctx ends first. A client that holds its session
-// open (the stream `connect` keeps for server-initiated messages) keeps
-// the gateway up for as long as it runs.
-func waitIdle(ctx context.Context, count func() int, idle, interval time.Duration) bool {
+// period and closeIfIdle then confirmed it, and false when ctx ends first.
+// A client that holds its session open (the stream `connect` keeps for
+// server-initiated messages) keeps the gateway up for as long as it runs.
+//
+// closeIfIdle is streamhttp.Server.CloseIfIdle: it checks once more that
+// no session is open and, in the same step, refuses new ones. Without it a
+// client arriving between the last tick and the shutdown would get a
+// session that is ended milliseconds later; with it that client is told
+// 503 and `connect` starts a fresh gateway. When it reports a session,
+// the idle period starts over.
+func waitIdle(ctx context.Context, count func() int, closeIfIdle func() bool, idle, interval time.Duration) bool {
 	t := time.NewTicker(interval)
 	defer t.Stop()
 	since := time.Now()
@@ -68,9 +75,13 @@ func waitIdle(ctx context.Context, count func() int, idle, interval time.Duratio
 				since = now
 				continue
 			}
-			if now.Sub(since) >= idle {
+			if now.Sub(since) < idle {
+				continue
+			}
+			if closeIfIdle() {
 				return true
 			}
+			since = now
 		}
 	}
 }
@@ -167,7 +178,7 @@ func handleHTTP(handler *mcp.Handler, opts streamhttp.Options, sig <-chan os.Sig
 		idleCtx, stopIdle := context.WithCancel(context.Background())
 		defer stopIdle()
 		go func() {
-			if waitIdle(idleCtx, srv.SessionCount, idleExit, idleCheckInterval(idleExit)) {
+			if waitIdle(idleCtx, srv.SessionCount, srv.CloseIfIdle, idleExit, idleCheckInterval(idleExit)) {
 				close(idle)
 			}
 		}()
