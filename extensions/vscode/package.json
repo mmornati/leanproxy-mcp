@@ -84,13 +84,12 @@
     "lint": "eslint src --ext ts"
   },
   "devDependencies": {
-    "@types/glob": "^8.1.0",
     "@types/mocha": "^10.0.10",
-    "@types/node": "^22.0.0",
+    "@types/node": "^26.6.12",
     "@types/vscode": "^1.95.0",
-    "@vscode/test-electron": "^2.4.1",
+    "@vscode/test-electron": "^4.0.0",
     "@vscode/vsce": "4.1.1",
-    "eslint": "^9.0.0",
+    "eslint": "^10.17.0",
     "mocha": "^10.8.0",
     "typescript": "^5.7.0"
   }
