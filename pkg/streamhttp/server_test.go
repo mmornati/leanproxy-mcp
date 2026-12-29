@@ -104,10 +104,15 @@ func (f *fakeUpstream) Close() error                                { return nil
 type countingHandler struct {
 	*mcp.Handler
 	n atomic.Int64
+	// before, when set, runs ahead of the handler (to block or panic).
+	before atomic.Pointer[func(ctx context.Context, req *mcp.Request)]
 }
 
 func (c *countingHandler) HandleRequest(ctx context.Context, req *mcp.Request) (*mcp.Response, error) {
 	c.n.Add(1)
+	if f := c.before.Load(); f != nil {
+		(*f)(ctx, req)
+	}
 	return c.Handler.HandleRequest(ctx, req)
 }
 

@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"net"
 	"net/http"
 	"net/url"
 	"strings"
@@ -168,7 +167,7 @@ func fetchProtectedResource(ctx context.Context, resourceURL, metadataURL string
 	}
 	if len(document.AuthorizationServers) > 0 {
 		for _, issuer := range document.AuthorizationServers {
-			if err := ValidateSecureURL(issuer); err != nil {
+			if err := ValidateEndpointURL(resourceURL, issuer); err != nil {
 				return ProtectedResource{}, fmt.Errorf("authorization server in protected-resource metadata: %w", err)
 			}
 		}
@@ -192,12 +191,22 @@ func fetchProtectedResource(ctx context.Context, resourceURL, metadataURL string
 
 // DiscoverAuthorizationMetadata returns the exact metadata URL to use and
 // rejects insecure endpoints before OAuthHandler starts registration/login.
+//
+// It does not know the MCP resource: prefer DiscoverAuthorizationMetadataFor,
+// which also refuses endpoints on local addresses for a public resource.
 func DiscoverAuthorizationMetadata(ctx context.Context, configuredURL, authorizationServer string) (string, *transport.AuthServerMetadata, error) {
+	return DiscoverAuthorizationMetadataFor(ctx, EndpointPolicy{}, configuredURL, authorizationServer)
+}
+
+// DiscoverAuthorizationMetadataFor is DiscoverAuthorizationMetadata under
+// policy: the authorization server, its metadata URL and every endpoint the
+// metadata names must be acceptable for the policy's MCP resource.
+func DiscoverAuthorizationMetadataFor(ctx context.Context, policy EndpointPolicy, configuredURL, authorizationServer string) (string, *transport.AuthServerMetadata, error) {
 	if configuredURL != "" {
-		if err := ValidateSecureURL(configuredURL); err != nil {
+		if err := policy.Validate(configuredURL); err != nil {
 			return "", nil, fmt.Errorf("authorization-server metadata URL: %w", err)
 		}
-		metadata, err := fetchAuthorizationMetadata(ctx, configuredURL)
+		metadata, err := fetchAuthorizationMetadata(ctx, policy, configuredURL)
 		if err != nil {
 			return "", nil, err
 		}
@@ -207,7 +216,7 @@ func DiscoverAuthorizationMetadata(ctx context.Context, configuredURL, authoriza
 		if authorizationServer != "" && !sameIssuer(metadata.Issuer, authorizationServer) {
 			return "", nil, fmt.Errorf("configured authorization-server metadata issuer %q does not match protected resource authorization server %q", metadata.Issuer, authorizationServer)
 		}
-		if err := ValidateAuthorizationMetadata(metadata); err != nil {
+		if err := ValidateAuthorizationMetadataFor(policy, metadata); err != nil {
 			return "", nil, err
 		}
 		return configuredURL, metadata, nil
@@ -215,11 +224,11 @@ func DiscoverAuthorizationMetadata(ctx context.Context, configuredURL, authoriza
 	if authorizationServer == "" {
 		return "", nil, errors.New("protected resource did not advertise an authorization server")
 	}
-	if err := ValidateSecureURL(authorizationServer); err != nil {
+	if err := policy.Validate(authorizationServer); err != nil {
 		return "", nil, fmt.Errorf("authorization server: %w", err)
 	}
 	for _, candidate := range authorizationMetadataURLs(authorizationServer) {
-		metadata, err := fetchAuthorizationMetadata(ctx, candidate)
+		metadata, err := fetchAuthorizationMetadata(ctx, policy, candidate)
 		if err != nil {
 			return "", nil, err
 		}
@@ -229,7 +238,7 @@ func DiscoverAuthorizationMetadata(ctx context.Context, configuredURL, authoriza
 		if !sameIssuer(metadata.Issuer, authorizationServer) {
 			return "", nil, fmt.Errorf("authorization-server metadata at %q declares issuer %q, not %q", candidate, metadata.Issuer, authorizationServer)
 		}
-		if err := ValidateAuthorizationMetadata(metadata); err != nil {
+		if err := ValidateAuthorizationMetadataFor(policy, metadata); err != nil {
 			return "", nil, err
 		}
 		return candidate, metadata, nil
@@ -237,7 +246,7 @@ func DiscoverAuthorizationMetadata(ctx context.Context, configuredURL, authoriza
 	return "", nil, fmt.Errorf("no OAuth authorization-server metadata found for issuer %q", authorizationServer)
 }
 
-func fetchAuthorizationMetadata(ctx context.Context, endpoint string) (*transport.AuthServerMetadata, error) {
+func fetchAuthorizationMetadata(ctx context.Context, policy EndpointPolicy, endpoint string) (*transport.AuthServerMetadata, error) {
 	if err := ValidateSecureURL(endpoint); err != nil {
 		return nil, fmt.Errorf("authorization-server metadata URL: %w", err)
 	}
@@ -246,7 +255,7 @@ func fetchAuthorizationMetadata(ctx context.Context, endpoint string) (*transpor
 		return nil, fmt.Errorf("create authorization-server metadata request: %w", err)
 	}
 	req.Header.Set("Accept", "application/json")
-	resp, err := metadataHTTPClient().Do(req)
+	resp, err := metadataHTTPClientFor(policy).Do(req)
 	if err != nil {
 		return nil, fmt.Errorf("fetch authorization-server metadata: %w", err)
 	}
@@ -266,7 +275,16 @@ func fetchAuthorizationMetadata(ctx context.Context, endpoint string) (*transpor
 	return &metadata, nil
 }
 
+// ValidateAuthorizationMetadata checks the required fields, the security of
+// every endpoint and S256 PKCE support. It does not know the MCP resource:
+// prefer ValidateAuthorizationMetadataFor.
 func ValidateAuthorizationMetadata(metadata *transport.AuthServerMetadata) error {
+	return ValidateAuthorizationMetadataFor(EndpointPolicy{}, metadata)
+}
+
+// ValidateAuthorizationMetadataFor is ValidateAuthorizationMetadata with
+// every endpoint also checked against policy.
+func ValidateAuthorizationMetadataFor(policy EndpointPolicy, metadata *transport.AuthServerMetadata) error {
 	if metadata == nil {
 		return errors.New("authorization-server metadata is missing")
 	}
@@ -280,7 +298,7 @@ func ValidateAuthorizationMetadata(metadata *transport.AuthServerMetadata) error
 			}
 			return fmt.Errorf("authorization-server metadata is missing %s", field)
 		}
-		if err := ValidateSecureURL(endpoint); err != nil {
+		if err := policy.Validate(endpoint); err != nil {
 			return fmt.Errorf("authorization-server %s: %w", field, err)
 		}
 	}
@@ -290,10 +308,24 @@ func ValidateAuthorizationMetadata(metadata *transport.AuthServerMetadata) error
 	return nil
 }
 
+// ValidateSecureURL accepts an absolute https URL, or an http URL on a
+// loopback host, without credentials or fragment. It says nothing about
+// who named the URL: for an OAuth endpoint taken from a server's metadata
+// use EndpointPolicy, which also considers where the MCP resource lives.
 func ValidateSecureURL(raw string) error {
 	u, err := url.Parse(raw)
 	if err != nil || u.Host == "" || u.Hostname() == "" || u.User != nil || u.Fragment != "" || u.RawFragment != "" {
 		return fmt.Errorf("invalid absolute URL %q", raw)
+	}
+	if !isASCII(u.Hostname()) {
+		// net/http maps a Unicode host with IDNA before it connects: what
+		// is validated here must be the host that is contacted.
+		return fmt.Errorf("URL %q has a non-ASCII host: write it in its ASCII (punycode, xn--) form", raw)
+	}
+	if ambiguousNumericHost(u.Hostname()) {
+		// "127.1", "0x7f.0.0.1", "2130706433": an address to some parsers
+		// and a name to others.
+		return fmt.Errorf("URL %q names a numeric host that is not a canonical IP address", raw)
 	}
 	if u.Scheme == "https" {
 		return nil
@@ -478,11 +510,11 @@ func isTokenChar(b byte) bool {
 }
 
 func isLoopbackHost(host string) bool {
-	if strings.EqualFold(host, "localhost") {
+	if strings.EqualFold(canonicalHost(host), "localhost") {
 		return true
 	}
-	ip := net.ParseIP(host)
-	return ip != nil && ip.IsLoopback()
+	addr, ok := hostAddr(host)
+	return ok && addr.IsLoopback()
 }
 
 // IsLoopbackHost reports whether host is localhost or a loopback IP literal.
@@ -511,9 +543,15 @@ func contains(values []string, value string) bool {
 	return false
 }
 
-func metadataHTTPClient() *http.Client {
+func metadataHTTPClient() *http.Client { return metadataHTTPClientFor(EndpointPolicy{}) }
+
+// metadataHTTPClientFor is the discovery client for documents whose URL
+// was named by someone else (an authorization server listed by the
+// resource): policy is also checked against the address connected to.
+func metadataHTTPClientFor(policy EndpointPolicy) *http.Client {
 	return &http.Client{
-		Timeout: 15 * time.Second,
+		Timeout:   15 * time.Second,
+		Transport: guardTransport(http.DefaultTransport, policy),
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
 			if len(via) >= 10 {
 				return fmt.Errorf("%w: too many redirects", errUnsafeMetadataRedirect)
@@ -527,4 +565,13 @@ func metadataHTTPClient() *http.Client {
 			return nil
 		},
 	}
+}
+
+func isASCII(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] >= 0x80 {
+			return false
+		}
+	}
+	return true
 }

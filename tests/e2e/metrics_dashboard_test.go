@@ -232,7 +232,7 @@ servers: []
 		"--listen", "127.0.0.1:0",
 		"--metrics-bind", "off",
 		"--dashboard-bind", fmt.Sprintf("0.0.0.0:%d", port),
-		"--dashboard-token", "supersecret",
+		"--dashboard-token", "supersecret-dashboard-token",
 		"--upstream", "http://127.0.0.1:1",
 	}, pidFile, logFile); err != nil {
 		t.Fatalf("failed to start serve: %v", err)
@@ -246,12 +246,13 @@ servers: []
 	if err != nil {
 		t.Fatal(err)
 	}
-	req.Header.Set("Authorization", "Bearer supersecret")
+	req.Header.Set("Authorization", "Bearer supersecret-dashboard-token")
 	waitForAuthedHTTP(t, req, 10*time.Second)
 
 	// Loopback request without a token: issue #316 requires the token from
-	// every client once one is configured, loopback included.
-	resp, err := http.Get(fmt.Sprintf("http://127.0.0.1:%d/", port))
+	// every client once one is configured, loopback included. (The page
+	// shell at / is public and holds no data; the data routes are not.)
+	resp, err := http.Get(fmt.Sprintf("http://127.0.0.1:%d/api/dashboard", port))
 	if err != nil {
 		t.Fatalf("request to loopback dashboard failed: %v", err)
 	}
@@ -262,7 +263,7 @@ servers: []
 
 	// Loopback request with the token in the Authorization header succeeds.
 	req2, _ := http.NewRequest(http.MethodGet, fmt.Sprintf("http://127.0.0.1:%d/", port), nil)
-	req2.Header.Set("Authorization", "Bearer supersecret")
+	req2.Header.Set("Authorization", "Bearer supersecret-dashboard-token")
 	resp2, err := http.DefaultClient.Do(req2)
 	if err != nil {
 		t.Fatalf("authenticated request to loopback dashboard failed: %v", err)
@@ -274,7 +275,7 @@ servers: []
 
 	// A forged Host header is rejected even with a valid token.
 	req3, _ := http.NewRequest(http.MethodGet, fmt.Sprintf("http://127.0.0.1:%d/", port), nil)
-	req3.Header.Set("Authorization", "Bearer supersecret")
+	req3.Header.Set("Authorization", "Bearer supersecret-dashboard-token")
 	req3.Host = "evil.example"
 	resp3, err := http.DefaultClient.Do(req3)
 	if err != nil {
@@ -459,7 +460,7 @@ servers: []
 		"--config", configPath,
 		"--listen", "127.0.0.1:0",
 		"--metrics-bind", fmt.Sprintf("127.0.0.1:%d", port),
-		"--metrics-token", "metricssecret",
+		"--metrics-token", "metricssecret-token-0123",
 		"--dashboard-bind", "off",
 		"--upstream", "http://127.0.0.1:1",
 	}, pidFile, logFile); err != nil {
@@ -470,7 +471,7 @@ servers: []
 	url := fmt.Sprintf("http://127.0.0.1:%d/metrics", port)
 
 	req, _ := http.NewRequest(http.MethodGet, url, nil)
-	req.Header.Set("Authorization", "Bearer metricssecret")
+	req.Header.Set("Authorization", "Bearer metricssecret-token-0123")
 	waitForAuthedHTTP(t, req, 10*time.Second)
 
 	resp, err := http.Get(url)
@@ -483,7 +484,7 @@ servers: []
 	}
 
 	req2, _ := http.NewRequest(http.MethodGet, url, nil)
-	req2.Header.Set("Authorization", "Bearer metricssecret")
+	req2.Header.Set("Authorization", "Bearer metricssecret-token-0123")
 	resp2, err := http.DefaultClient.Do(req2)
 	if err != nil {
 		t.Fatalf("GET /metrics with token failed: %v", err)

@@ -2,11 +2,11 @@ package dashboard
 
 import (
 	"encoding/json"
+	"html/template"
 	"io"
 	"log/slog"
 	"net"
 	"net/http"
-	"net/http/cookiejar"
 	"net/http/httptest"
 	"path/filepath"
 	"strings"
@@ -159,28 +159,38 @@ func TestDashboardWithoutUsageSource(t *testing.T) {
 	if rec := get(t, h, "/api/dashboard/json"); rec.Code != http.StatusServiceUnavailable {
 		t.Errorf("JSON status = %d, want 503", rec.Code)
 	}
-	rec := get(t, h, "/")
+	if rec := get(t, h, "/"); rec.Code != http.StatusOK {
+		t.Errorf("index = %d", rec.Code)
+	}
+	rec := get(t, h, "/api/dashboard")
 	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "Usage data unavailable") {
-		t.Errorf("index = %d %s", rec.Code, rec.Body.String())
+		t.Errorf("cards = %d %s", rec.Code, rec.Body.String())
 	}
 }
 
-func TestDashboardIndexRendersCardsAndServers(t *testing.T) {
-	rec := get(t, fixtureServer().routes(), "/")
-	body := rec.Body.String()
+// The index is a shell that asks for the cards, the usage line and the
+// server table; those fragments carry the figures.
+func TestDashboardIndexLoadsCardsAndServers(t *testing.T) {
+	h := fixtureServer().routes()
+	rec := get(t, h, "/")
+	index := rec.Body.String()
 	if rec.Code != http.StatusOK {
 		t.Fatalf("status = %d", rec.Code)
 	}
-	// The index includes the cards and server-table partials (it used to
-	// fail mid-render: they were parsed into a separate template set).
-	for _, want := range []string{"Saved today", "6.0K", "Saved this week", "20.0K", "40.0%", "server-2.tool-c", "server-1", "</html>"} {
-		if !strings.Contains(body, want) {
+	for _, want := range []string{`hx-get="/api/dashboard"`, `hx-get="/api/dashboard/meta"`, `hx-get="/api/dashboard/servers"`, `data-auth="none"`, "</html>"} {
+		if !strings.Contains(index, want) {
 			t.Errorf("index missing %q", want)
 		}
 	}
+	body := get(t, h, "/api/dashboard").Body.String() + get(t, h, "/api/dashboard/meta").Body.String() + get(t, h, "/api/dashboard/servers").Body.String()
+	for _, want := range []string{"Saved today", "6.0K", "Saved this week", "20.0K", "40.0%", "server-2.tool-c", "server-1", "chars/4", "2 servers today", "3 tools today"} {
+		if !strings.Contains(body, want) {
+			t.Errorf("fragments missing %q", want)
+		}
+	}
 	for _, dead := range []string{"Spend", "Prompt Hashes"} {
-		if strings.Contains(body, dead) {
-			t.Errorf("index still shows %q", dead)
+		if strings.Contains(index+body, dead) {
+			t.Errorf("dashboard still shows %q", dead)
 		}
 	}
 }
@@ -467,7 +477,7 @@ func TestDashboardSecurityHeaders(t *testing.T) {
 		resp.Body.Close()
 
 		checks := map[string]string{
-			"Content-Security-Policy": "default-src 'self'; script-src 'self'",
+			"Content-Security-Policy": "default-src 'self'; script-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'",
 			"X-Frame-Options":         "DENY",
 			"Referrer-Policy":         "no-referrer",
 			"X-Content-Type-Options":  "nosniff",
@@ -480,66 +490,6 @@ func TestDashboardSecurityHeaders(t *testing.T) {
 	}
 }
 
-func TestDashboardLoginCookieFlow(t *testing.T) {
-	srv, err := ListenAndServe(Config{Bind: "127.0.0.1:0", Token: "mytoken"}, slog.Default())
-	if err != nil {
-		t.Fatalf("ListenAndServe failed: %v", err)
-	}
-	defer srv.Close()
-	if !waitForServer(srv.Addr) {
-		t.Fatal("server did not start within timeout")
-	}
-
-	base := "http://" + srv.Addr
-
-	// No credentials at all: even a loopback client must now be rejected
-	// once a token is configured (issue #316 removes the loopback bypass).
-	resp, err := http.Get(base + "/")
-	if err != nil {
-		t.Fatalf("GET / failed: %v", err)
-	}
-	resp.Body.Close()
-	if resp.StatusCode != http.StatusUnauthorized {
-		t.Errorf("status without credentials = %d, want 401", resp.StatusCode)
-	}
-
-	jar, err := cookiejar.New(nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	client := &http.Client{Jar: jar}
-
-	loginResp, err := client.Get(base + "/login?token=mytoken")
-	if err != nil {
-		t.Fatalf("GET /login failed: %v", err)
-	}
-	loginResp.Body.Close()
-	if loginResp.StatusCode != http.StatusOK {
-		t.Fatalf("GET /login status = %d, want 200", loginResp.StatusCode)
-	}
-
-	// The cookie the client jar now holds should authenticate subsequent
-	// requests without an Authorization header.
-	resp2, err := client.Get(base + "/")
-	if err != nil {
-		t.Fatalf("GET / with cookie failed: %v", err)
-	}
-	resp2.Body.Close()
-	if resp2.StatusCode != http.StatusOK {
-		t.Errorf("status with cookie = %d, want 200", resp2.StatusCode)
-	}
-
-	// A wrong token at /login gets 401 and no cookie is set.
-	badResp, err := http.Get(base + "/login?token=wrongtoken")
-	if err != nil {
-		t.Fatalf("GET /login (wrong token) failed: %v", err)
-	}
-	badResp.Body.Close()
-	if badResp.StatusCode != http.StatusUnauthorized {
-		t.Errorf("status for wrong login token = %d, want 401", badResp.StatusCode)
-	}
-}
-
 func TestDashboardToolPinsEndpoint(t *testing.T) {
 	store, err := toolpin.OpenStore(filepath.Join(t.TempDir(), "pins.json"))
 	if err != nil {
@@ -548,14 +498,75 @@ func TestDashboardToolPinsEndpoint(t *testing.T) {
 	p := toolpin.NewWithOptions(toolpin.Options{Mode: toolpin.ModeWarn, Store: store, Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
 	p.Observe("dashsrv", nil, []toolpin.Definition{{Name: "t", Description: "one"}})
 	p.Observe("dashsrv", nil, []toolpin.Definition{{Name: "t", Description: "<script>alert(1)</script> two"}})
+	var detail string
+	for _, ev := range toolpin.RecentEvents() {
+		if ev.Server == "dashsrv" && ev.Detail != "" {
+			detail = ev.Detail
+		}
+	}
+	if detail == "" {
+		t.Fatal("the fixture produced no event with a detail")
+	}
 
 	rec := httptest.NewRecorder()
-	handleToolPins(rec, httptest.NewRequest(http.MethodGet, "/api/dashboard/tool-pins", nil))
+	(&server{detailed: true}).handleToolPins(rec, httptest.NewRequest(http.MethodGet, "/api/dashboard/tool-pins", nil))
 	body := rec.Body.String()
 	if !strings.Contains(body, "tool_changed") || !strings.Contains(body, "dashsrv") {
 		t.Fatalf("tool pinning events missing: %s", body)
 	}
 	if strings.Contains(body, "<script>") {
 		t.Fatalf("event details must be HTML-escaped: %s", body)
+	}
+	if !strings.Contains(body, template.HTMLEscapeString(detail)) {
+		t.Fatalf("with a token the detail %q must be shown: %s", detail, body)
+	}
+
+	// Without a token (read-only, open to every local process) the events
+	// stay but their detail text does not, like the other views.
+	rec = httptest.NewRecorder()
+	(&server{}).handleToolPins(rec, httptest.NewRequest(http.MethodGet, "/api/dashboard/tool-pins", nil))
+	body = rec.Body.String()
+	if !strings.Contains(body, "tool_changed") || !strings.Contains(body, "dashsrv") {
+		t.Fatalf("token-less tool pinning events missing: %s", body)
+	}
+	if strings.Contains(body, template.HTMLEscapeString(detail)) || !strings.Contains(body, "shown when the dashboard has a token") {
+		t.Fatalf("token-less dashboard shows the pin detail %q: %s", detail, body)
+	}
+}
+
+// The dashboard's HTTP server bounds every phase of a connection: an idle
+// keep-alive connection used to stay open for as long as the proxy ran.
+func TestDashboardServerTimeouts(t *testing.T) {
+	srv, err := ListenAndServe(Config{Bind: "127.0.0.1:0"}, slog.New(slog.DiscardHandler))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+	if srv.ReadHeaderTimeout <= 0 || srv.ReadTimeout <= 0 || srv.IdleTimeout <= 0 || srv.MaxHeaderBytes <= 0 {
+		t.Fatalf("timeouts: header %s, read %s, idle %s, max header %d: all must be set",
+			srv.ReadHeaderTimeout, srv.ReadTimeout, srv.IdleTimeout, srv.MaxHeaderBytes)
+	}
+	if srv.WriteTimeout <= adminActionTimeout {
+		t.Fatalf("WriteTimeout %s must exceed the slowest admin action (%s)", srv.WriteTimeout, adminActionTimeout)
+	}
+}
+
+// An idle keep-alive connection is closed by the server.
+func TestDashboardClosesIdleConnections(t *testing.T) {
+	ts := httptest.NewUnstartedServer((&server{}).handler("", slog.New(slog.DiscardHandler)))
+	ts.Config.IdleTimeout = 100 * time.Millisecond
+	ts.Start()
+	defer ts.Close()
+	conn, err := net.Dial("tcp", ts.Listener.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	if _, err := io.WriteString(conn, "GET /static/app.css HTTP/1.1\r\nHost: x\r\n\r\n"); err != nil {
+		t.Fatal(err)
+	}
+	_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+	if _, err := io.Copy(io.Discard, conn); err != nil {
+		t.Fatalf("the server did not close the idle connection: %v", err)
 	}
 }

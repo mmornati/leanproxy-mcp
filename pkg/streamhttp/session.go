@@ -55,7 +55,11 @@ type session struct {
 	// active counts the requests in flight and the open GET stream: a
 	// session in use never expires.
 	active int
-	get    *stream
+	// used is set by the first request or stream after initialize. A
+	// session that was never used is the first evicted (see
+	// evictLeastRecentlyActive).
+	used bool
+	get  *stream
 	// posts are the POST streams of the requests in flight, oldest first.
 	posts []*stream
 	// progress maps the progress token of a request in flight to its
@@ -90,6 +94,14 @@ func (s *session) end() {
 	defer s.mu.Unlock()
 	s.active--
 	s.touchLocked()
+}
+
+// markUsed records that the client did something with the session after
+// its initialize.
+func (s *session) markUsed() {
+	s.mu.Lock()
+	s.used = true
+	s.mu.Unlock()
 }
 
 // expired reports whether the session sat idle longer than idle.
@@ -198,6 +210,7 @@ func (s *session) attachGet(st *stream) bool {
 		return false
 	}
 	s.get = st
+	s.used = true
 	s.active++
 	s.touchLocked()
 	return true

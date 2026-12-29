@@ -105,14 +105,24 @@ func doRequest(h http.Handler, method, path string, form url.Values, headers map
 
 var adminHeader = map[string]string{"X-LeanProxy-Admin": "1"}
 
-func TestAdminIndexShowsServersAndEscapesErrors(t *testing.T) {
-	body := doRequest(adminHandler(sampleAdmin(), "tok"), "GET", "/", nil, nil).Body.String()
+// The page is a shell: its sections are filled by the fragment requests,
+// which carry the data and escape what the upstream servers said.
+func TestAdminIndexIsAShellAndFragmentsEscapeErrors(t *testing.T) {
+	h := adminHandler(sampleAdmin(), "tok")
+	index := doRequest(h, "GET", "/", nil, nil).Body.String()
+	for _, want := range []string{`href="/static/app.css"`, "Add a server", `hx-get="/admin/servers"`, `hx-get="/admin/overview"`, `data-auth="required"`} {
+		if !strings.Contains(index, want) {
+			t.Errorf("index lacks %q", want)
+		}
+	}
+	body := doRequest(h, "GET", "/admin/servers", nil, nil).Body.String() +
+		doRequest(h, "GET", "/admin/overview", nil, nil).Body.String()
 	for _, want := range []string{
 		"garmin", "github", "Authentication refused", "h-down", "h-ok", "h-disabled",
-		"pid 4242", "/cfg.yaml", `href="/static/app.css"`, "Add a server", "1 down",
+		"pid 4242", "/cfg.yaml", "1 down",
 	} {
 		if !strings.Contains(body, want) {
-			t.Errorf("index lacks %q", want)
+			t.Errorf("fragments lack %q", want)
 		}
 	}
 	// Upstream-controlled text is escaped, and the page has no inline
@@ -120,7 +130,7 @@ func TestAdminIndexShowsServersAndEscapesErrors(t *testing.T) {
 	if strings.Contains(body, "<script>x</script>") {
 		t.Error("an upstream error message reached the page unescaped")
 	}
-	if strings.Contains(body, "<style") || strings.Contains(body, "<script>") {
+	if strings.Contains(index+body, "<style") || strings.Contains(index+body, "<script>") {
 		t.Error("the page has an inline <style> or <script>")
 	}
 }
@@ -286,17 +296,6 @@ func TestTemplateHelpers(t *testing.T) {
 	}
 }
 
-func TestLoginRedirectsABrowser(t *testing.T) {
-	h := handleLogin("tok", nil)
-	req := httptest.NewRequest("GET", "/login?token=tok", nil)
-	req.Header.Set("Accept", "text/html,application/xhtml+xml")
-	rec := httptest.NewRecorder()
-	h.ServeHTTP(rec, req)
-	if rec.Code != http.StatusSeeOther || rec.Header().Get("Location") != "/" || len(rec.Result().Cookies()) != 1 {
-		t.Fatalf("browser login = %d %q", rec.Code, rec.Header().Get("Location"))
-	}
-}
-
 // The page is nothing without its assets: each must be served, with a
 // type the browser accepts under X-Content-Type-Options: nosniff.
 func TestStaticAssetsAreServed(t *testing.T) {
@@ -304,6 +303,7 @@ func TestStaticAssetsAreServed(t *testing.T) {
 	for path, wantType := range map[string]string{
 		"/static/app.css":     "text/css",
 		"/static/app.js":      "javascript",
+		"/static/login.js":    "javascript",
 		"/static/htmx.min.js": "javascript",
 	} {
 		rec := doRequest(h, "GET", path, nil, nil)
@@ -362,61 +362,62 @@ func TestLoginCodeWorksOnce(t *testing.T) {
 	}
 
 	sessions := newBrowserSessions()
-	login := handleLogin("the-long-lived-token", codes, sessions)
-	first := httptest.NewRecorder()
-	login(first, httptest.NewRequest("GET", "/login?code="+code, nil))
-	cookies := first.Result().Cookies()
-	if first.Code != http.StatusOK || len(cookies) != 1 {
-		t.Fatalf("first use = %d, cookies %v", first.Code, cookies)
+	exchange := handleLoginSession(codes, sessions, newAttemptLimiter(100, time.Minute))
+	redeem := func(code string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest("POST", "/login/session", strings.NewReader(url.Values{"code": {code}}.Encode()))
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		rec := httptest.NewRecorder()
+		exchange(rec, req)
+		return rec
 	}
-	// The cookie is a session id with a lifetime, never the token.
-	cookie := cookies[0]
-	if cookie.Value == "the-long-lived-token" || len(cookie.Value) < 32 || cookie.MaxAge <= 0 {
-		t.Fatalf("cookie = %q (MaxAge %d): want a random session id that expires", cookie.Value, cookie.MaxAge)
+	first := redeem(code)
+	id := strings.TrimSpace(first.Body.String())
+	// The answer is a random session id, never the token, and sets no
+	// cookie.
+	if first.Code != http.StatusOK || len(id) < 32 || id == "the-long-lived-token" || len(first.Result().Cookies()) != 0 {
+		t.Fatalf("first use = %d %q, cookies %v", first.Code, id, first.Result().Cookies())
+	}
+	if first.Header().Get("Cache-Control") != "no-store" {
+		t.Error("the session id must not be cached")
 	}
 	reached := false
 	guarded := requireBearerToken("the-long-lived-token", slog.New(slog.DiscardHandler), sessions)(
 		http.HandlerFunc(func(http.ResponseWriter, *http.Request) { reached = true }))
-	withCookie := func(value string) int {
+	withBearer := func(value string) int {
 		reached = false
 		req := httptest.NewRequest("GET", "/", nil)
-		req.AddCookie(&http.Cookie{Name: dashboardCookieName, Value: value})
+		req.Header.Set("Authorization", "Bearer "+value)
 		rec := httptest.NewRecorder()
 		guarded.ServeHTTP(rec, req)
 		return rec.Code
 	}
-	if withCookie(cookie.Value) != http.StatusOK || !reached {
-		t.Fatal("the session cookie must sign the browser in")
+	if withBearer(id) != http.StatusOK || !reached {
+		t.Fatal("the session id must sign the browser in as a bearer")
 	}
-	// Neither the token as a cookie nor the session id as a bearer works.
-	if withCookie("the-long-lived-token") != http.StatusUnauthorized || reached {
-		t.Fatal("the token must not be accepted as a cookie")
-	}
-	req := httptest.NewRequest("GET", "/", nil)
-	req.Header.Set("Authorization", "Bearer "+cookie.Value)
-	rec := httptest.NewRecorder()
-	guarded.ServeHTTP(rec, req)
-	if rec.Code != http.StatusUnauthorized {
-		t.Fatal("a session id must not work as a bearer token")
+	if withBearer("the-long-lived-token") != http.StatusOK || !reached {
+		t.Fatal("the token itself must keep working as a bearer")
 	}
 	// An expired session is refused.
 	sessions.mu.Lock()
-	sessions.ids[cookie.Value] = time.Now().Add(-time.Second)
+	sessions.ids[id] = time.Now().Add(-time.Second)
 	sessions.mu.Unlock()
-	if withCookie(cookie.Value) != http.StatusUnauthorized {
+	if withBearer(id) != http.StatusUnauthorized || reached {
 		t.Fatal("an expired session was accepted")
 	}
-	second := httptest.NewRecorder()
-	login(second, httptest.NewRequest("GET", "/login?code="+code, nil))
-	if second.Code != http.StatusUnauthorized || len(second.Result().Cookies()) != 0 {
+	if second := redeem(code); second.Code != http.StatusUnauthorized || second.Body.Len() > 64 {
 		t.Fatalf("second use of a code = %d, want 401", second.Code)
 	}
 	for _, bad := range []string{"", "nope"} {
-		rec := httptest.NewRecorder()
-		login(rec, httptest.NewRequest("GET", "/login?code="+bad, nil))
-		if rec.Code != http.StatusUnauthorized {
+		if rec := redeem(bad); rec.Code != http.StatusUnauthorized {
 			t.Errorf("code %q = %d, want 401", bad, rec.Code)
 		}
+	}
+	// The code is read from the body only: a GET-able URL must not spend it.
+	fresh, _ := codes.mint()
+	rec := httptest.NewRecorder()
+	exchange(rec, httptest.NewRequest("POST", "/login/session?code="+fresh, nil))
+	if rec.Code != http.StatusUnauthorized || !codes.redeem(fresh) {
+		t.Fatalf("a code in the query string = %d, want 401 and the code unspent", rec.Code)
 	}
 
 	// An expired code is refused.

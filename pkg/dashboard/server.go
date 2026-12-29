@@ -77,10 +77,20 @@ type DashboardData struct {
 	// the response governor being off (the default) looks like.
 	NoToolData bool
 	Servers    []ServerRow
+}
 
-	// HasAdmin and Admin carry the admin views of the index page.
+// shellPage is what the index page renders: which sections exist, never
+// what is in them. The page is served without authentication (the browser
+// cannot attach its session to a navigation), so every figure, name and
+// path comes from the fragment requests its script authenticates.
+type shellPage struct {
+	// HasAdmin: the servers and activity sections exist.
 	HasAdmin bool
-	Admin    adminPage
+	// Writable: the add-server form exists.
+	Writable bool
+	// AuthRequired: the dashboard has a token, so the page's script must
+	// hold a session before it asks for anything.
+	AuthRequired bool
 }
 
 // ServerRow is one row of the server table (today's window).
@@ -142,16 +152,35 @@ var toolPinTemplate = template.Must(template.New("toolPins").Parse(`
 {{end}}
 `))
 
-func handleToolPins(w http.ResponseWriter, r *http.Request) {
+// handleToolPins renders the latest tool pinning events. Without a token
+// the dashboard is readable by every local process: like the other views
+// (see servers), it then keeps what happened and to which tool, but not
+// the detail text, which quotes upstream-controlled tool definitions.
+func (s *server) handleToolPins(w http.ResponseWriter, r *http.Request) {
 	events := toolpin.RecentEvents()
 	if len(events) > 50 {
 		events = events[:50]
+	}
+	if !s.detailed {
+		hidden := make([]toolpin.Event, len(events))
+		for i, ev := range events {
+			if ev.Detail != "" {
+				ev.Detail = pinDetailHidden
+			}
+			ev.Diff = ""
+			hidden[i] = ev
+		}
+		events = hidden
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	if err := toolPinTemplate.Execute(w, events); err != nil {
 		globalLogger.Error("failed to render tool pinning events", "error", err)
 	}
 }
+
+// pinDetailHidden replaces a pin event's detail on a dashboard without a
+// token.
+const pinDetailHidden = "(shown when the dashboard has a token)"
 
 // server holds the dashboard's data source; its methods are the handlers.
 type server struct {
@@ -163,7 +192,22 @@ type server struct {
 	// detailed is true when the dashboard has a token: only then do the
 	// admin views carry raw error text and stderr lines.
 	detailed bool
+	// authRequired is true when the dashboard has a token.
+	authRequired bool
 }
+
+// Limits of the dashboard's HTTP server. No endpoint streams: the page
+// polls. The write timeout leaves room for the slowest admin action
+// (adminActionTimeout); the idle timeout closes keep-alive connections a
+// client opened and forgot, which would otherwise hold a file descriptor
+// each for as long as the proxy runs.
+const (
+	readHeaderTimeout = 5 * time.Second
+	readTimeout       = 15 * time.Second
+	writeTimeout      = adminActionTimeout + 15*time.Second
+	idleTimeout       = 60 * time.Second
+	maxHeaderBytes    = 64 << 10
+)
 
 func ListenAndServe(cfg Config, logger *slog.Logger) (*http.Server, error) {
 	globalLogger = logger
@@ -205,22 +249,17 @@ func ListenAndServe(cfg Config, logger *slog.Logger) (*http.Server, error) {
 		actualPort = port
 	}
 
-	codes := newLoginCodes()
-	protected := newServer(cfg).routes()
-	// Mints a one-time sign-in code; behind the token like everything else.
-	protected.HandleFunc("POST /login/code", handleLoginCode(codes))
-	topMux := http.NewServeMux()
-	sessions := newBrowserSessions()
-	topMux.HandleFunc("GET /login", handleLogin(cfg.Token, codes, sessions))
-	topMux.Handle("/", requireBearerToken(cfg.Token, logger, sessions)(protected))
-
 	allowedHosts := httpsec.AllowedHosts(host, actualPort, cfg.AllowedHosts)
-	handler := httpsec.SecurityHeaders()(httpsec.ValidateHost(allowedHosts)(topMux))
+	handler := httpsec.SecurityHeaders()(httpsec.ValidateHost(allowedHosts)(newServer(cfg).handler(cfg.Token, logger)))
 
 	srv := &http.Server{
 		Addr:              ln.Addr().String(),
 		Handler:           handler,
-		ReadHeaderTimeout: 5 * time.Second,
+		ReadHeaderTimeout: readHeaderTimeout,
+		ReadTimeout:       readTimeout,
+		WriteTimeout:      writeTimeout,
+		IdleTimeout:       idleTimeout,
+		MaxHeaderBytes:    maxHeaderBytes,
 	}
 
 	go func() {
@@ -233,24 +272,53 @@ func ListenAndServe(cfg Config, logger *slog.Logger) (*http.Server, error) {
 	return srv, nil
 }
 
-// routes returns every route that requires the dashboard token (when one
-// is configured); /login is registered separately, unprotected, since it
-// is how a browser exchanges the token for a cookie in the first place.
+// handler returns the whole dashboard: the public page shell, assets and
+// sign-in endpoints, and everything else behind the token.
+//
+// Public, because a browser navigation carries no Authorization header
+// and they hold no data: GET / (the shell), /static/*, GET /login (the
+// sign-in page) and POST /login/session (redeems a one-time code).
+// POST /login/code needs the token itself; every other route accepts the
+// token or a browser session.
+func (s *server) handler(token string, logger *slog.Logger) http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /{$}", s.handleIndex)
+	mux.Handle("GET /static/", staticHandler)
+	if token == "" {
+		mux.Handle("/", s.routes())
+		return mux
+	}
+	codes := newLoginCodes()
+	sessions := newBrowserSessions()
+	limiter := newAttemptLimiter(loginMaxFailures, loginFailureWindow)
+	mux.HandleFunc("GET /login", s.handleLoginPage)
+	mux.HandleFunc("POST /login/session", handleLoginSession(codes, sessions, limiter))
+	mux.Handle("POST /login/code", requireToken(token, handleLoginCode(codes)))
+	mux.HandleFunc("POST /logout", handleLogout(sessions))
+	mux.Handle("/", requireBearerToken(token, logger, sessions)(s.routes()))
+	return mux
+}
+
+var staticHandler = http.StripPrefix("/static/", http.FileServer(http.FS(staticFS)))
+
+// routes returns the page and every data route, without authentication
+// (see handler).
 func (s *server) routes() *http.ServeMux {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /api/dashboard", s.handleCards)
+	mux.HandleFunc("GET /api/dashboard/meta", s.handleUsageMeta)
 	mux.HandleFunc("GET /api/dashboard/json", s.handleJSON)
 	mux.HandleFunc("GET /api/dashboard/servers", s.handleServerTable)
-	mux.HandleFunc("GET /api/dashboard/tool-pins", handleToolPins)
+	mux.HandleFunc("GET /api/dashboard/tool-pins", s.handleToolPins)
 	mux.HandleFunc("GET /api/dashboard/servers/{server}", s.handleServerDrilldown)
-	mux.Handle("GET /static/", http.StripPrefix("/static/", http.FileServer(http.FS(staticFS))))
+	mux.Handle("GET /static/", staticHandler)
 	mux.HandleFunc("GET /{$}", s.handleIndex)
 	s.adminRoutes(mux)
 	return mux
 }
 
 func newServer(cfg Config) *server {
-	return &server{usage: cfg.Usage, admin: cfg.Admin, writable: cfg.Admin != nil && cfg.Token != "", detailed: cfg.Token != ""}
+	return &server{usage: cfg.Usage, admin: cfg.Admin, writable: cfg.Admin != nil && cfg.Token != "", detailed: cfg.Token != "", authRequired: cfg.Token != ""}
 }
 
 func (s *server) summary() *metrics.UsageSummary {
@@ -321,13 +389,16 @@ func (s *server) render(w http.ResponseWriter, name string, data any) {
 	}
 }
 
+// handleIndex serves the page shell (see shellPage): no data, so it can
+// be cached nowhere and read by anyone without harm.
 func (s *server) handleIndex(w http.ResponseWriter, r *http.Request) {
-	data := collectDashboardData(s.summary())
-	if s.admin != nil {
-		data.HasAdmin = true
-		data.Admin = s.adminData("", "")
-	}
-	s.render(w, "index", data)
+	s.render(w, "index", shellPage{HasAdmin: s.admin != nil, Writable: s.writable, AuthRequired: s.authRequired})
+}
+
+// handleUsageMeta renders the line under the usage heading: the estimator
+// and today's server and tool counts.
+func (s *server) handleUsageMeta(w http.ResponseWriter, r *http.Request) {
+	s.render(w, "usageMeta", collectDashboardData(s.summary()))
 }
 
 func (s *server) handleCards(w http.ResponseWriter, r *http.Request) {

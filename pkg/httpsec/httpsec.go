@@ -129,6 +129,12 @@ func originMatchesHost(origin, host string) bool {
 	return origin == host
 }
 
+// ContentSecurityPolicy is the dashboard's CSP: everything same-origin
+// only (so no inline script or style), forms may only post back to the
+// dashboard, no <base> can redirect its relative URLs, and no page may
+// frame it.
+const ContentSecurityPolicy = "default-src 'self'; script-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'"
+
 // SecurityHeaders returns middleware that sets the response headers
 // required by issue #316 for the dashboard: a same-origin-only CSP,
 // clickjacking and MIME-sniffing protection, and no referrer leakage.
@@ -136,7 +142,7 @@ func SecurityHeaders() func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			h := w.Header()
-			h.Set("Content-Security-Policy", "default-src 'self'; script-src 'self'")
+			h.Set("Content-Security-Policy", ContentSecurityPolicy)
 			h.Set("X-Frame-Options", "DENY")
 			h.Set("Referrer-Policy", "no-referrer")
 			h.Set("X-Content-Type-Options", "nosniff")

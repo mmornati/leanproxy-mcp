@@ -266,3 +266,17 @@ func TestMetricsRequiresConfiguredToken(t *testing.T) {
 		t.Errorf("status with correct token = %d, want 200", resp3.StatusCode)
 	}
 }
+
+// The metrics server bounds every phase of a connection (an idle
+// keep-alive connection used to stay open indefinitely).
+func TestMetricsServerTimeouts(t *testing.T) {
+	srv, err := ListenAndServeConfig(Config{Bind: "127.0.0.1:0"}, slog.New(slog.DiscardHandler))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+	if srv.ReadHeaderTimeout <= 0 || srv.ReadTimeout <= 0 || srv.WriteTimeout <= 0 || srv.IdleTimeout <= 0 || srv.MaxHeaderBytes <= 0 {
+		t.Fatalf("timeouts: header %s, read %s, write %s, idle %s, max header %d: all must be set",
+			srv.ReadHeaderTimeout, srv.ReadTimeout, srv.WriteTimeout, srv.IdleTimeout, srv.MaxHeaderBytes)
+	}
+}

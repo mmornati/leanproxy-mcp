@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"log/slog"
 	"net/url"
 	"os"
 	"os/signal"
@@ -14,6 +15,7 @@ import (
 	"time"
 
 	"github.com/mmornati/leanproxy-mcp/pkg/bridge"
+	"github.com/mmornati/leanproxy-mcp/pkg/statusfile"
 	"github.com/mmornati/leanproxy-mcp/pkg/streamhttp"
 	"github.com/spf13/cobra"
 )
@@ -40,6 +42,10 @@ Unlike "server run --stdio", it starts no upstream server: it is a thin
 relay to the one gateway of this machine, so the client shares the
 gateway's servers with every other client. If the gateway restarts, the
 bridge initializes again on the next request.
+
+Before the token is sent, the program listening at the gateway's address
+must prove that it knows it: another program that took the port gets
+nothing.
 
 When no gateway is running, connect starts it: no service to install. The
 gateway it starts is shared by every later connect and stops by itself
@@ -173,7 +179,17 @@ func runConnect(cmd *cobra.Command, args []string) error {
 	if err != nil {
 		return err
 	}
-	opts := bridge.Options{URL: endpoint, Token: token}
+	if token != "" && gatewayWithoutAuth(ownGateways(home), endpoint) {
+		// Nothing to authenticate to, so nothing to send or to protect.
+		slog.Info("the gateway runs without authentication: the token is not used", "url", endpoint)
+		token = ""
+	}
+	opts := bridge.Options{URL: endpoint, Token: token, Unproven: gatewayVoucher(func() []statusfile.StatusInfo { return ownGateways(home) })}
+	if bridge.TokenInCleartext(endpoint, token) {
+		// Not refused: a tunnel or a trusted network may be in between,
+		// and it worked before. But it must be said.
+		slog.Warn("the gateway token is sent unencrypted: the URL is plain http on another machine. Use https (a TLS proxy in front of the gateway) or an SSH tunnel to a loopback address", "url", endpoint)
+	}
 	if autostart {
 		var extraEnv []string
 		if connectFlags.tokenFile != "" && token != "" {

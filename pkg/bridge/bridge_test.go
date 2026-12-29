@@ -4,6 +4,8 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -16,6 +18,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/mmornati/leanproxy-mcp/pkg/streamhttp"
 )
 
 // fakeGateway is a minimal Streamable HTTP MCP endpoint.
@@ -32,6 +36,24 @@ type fakeGateway struct {
 	// push is written to the GET stream of each new listener.
 	push    string
 	deleted []string
+	// noChallenge makes it a gateway of an older release: no challenge
+	// endpoint, so the path answers 401 like any request without token.
+	noChallenge bool
+	// hook, when set, runs first and reports whether it answered.
+	hook func(w http.ResponseWriter, r *http.Request) bool
+}
+
+// answerChallenge is the gateway's side of the listener proof.
+func answerChallenge(w http.ResponseWriter, r *http.Request, token string) {
+	var in struct {
+		Nonce string `json:"nonce"`
+	}
+	_ = json.NewDecoder(r.Body).Decode(&in)
+	nonce, _ := base64.RawURLEncoding.DecodeString(in.Nonce)
+	local, _ := r.Context().Value(http.LocalAddrContextKey).(net.Addr)
+	addr, _, _ := streamhttp.CanonicalAddr(local)
+	w.Header().Set("Content-Type", "application/json")
+	fmt.Fprintf(w, `{"proof":%q}`, hex.EncodeToString(streamhttp.Proof(token, addr, nonce)))
 }
 
 func (g *fakeGateway) note(format string, args ...any) {
@@ -41,6 +63,13 @@ func (g *fakeGateway) note(format string, args ...any) {
 }
 
 func (g *fakeGateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if g.hook != nil && g.hook(w, r) {
+		return
+	}
+	if r.URL.Path == streamhttp.ChallengePath && !g.noChallenge {
+		answerChallenge(w, r, "tok")
+		return
+	}
 	if r.Header.Get("Authorization") != "Bearer tok" {
 		http.Error(w, "unauthorized", http.StatusUnauthorized)
 		return
@@ -119,18 +148,33 @@ type harness struct {
 	in    *io.PipeWriter
 	lines chan string
 	done  chan struct{}
+	// stop cancels the bridge's context, as SIGTERM does to `connect`.
+	stop context.CancelFunc
+	url  string
 }
 
 func start(t *testing.T, token string, push string) *harness {
 	t.Helper()
-	gw := &fakeGateway{t: t, sessions: map[string]bool{}, push: push}
+	return startWith(t, &fakeGateway{push: push}, Options{Token: token}, nil)
+}
+
+// startWith runs a bridge with opts (URL and Logger are filled in) against
+// gw; tune adjusts the bridge before it runs.
+func startWith(t *testing.T, gw *fakeGateway, opts Options, tune func(*Bridge)) *harness {
+	t.Helper()
+	gw.t, gw.sessions = t, map[string]bool{}
 	srv := httptest.NewServer(gw)
 	t.Cleanup(srv.Close)
 
 	inR, inW := io.Pipe()
 	outR, outW := io.Pipe()
-	b := New(Options{URL: srv.URL, Token: token, Logger: slog.New(slog.DiscardHandler)}, outW)
-	h := &harness{gw: gw, in: inW, lines: make(chan string, 64), done: make(chan struct{})}
+	opts.URL, opts.Logger = srv.URL, slog.New(slog.DiscardHandler)
+	b := New(opts, outW)
+	if tune != nil {
+		tune(b)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	h := &harness{gw: gw, in: inW, lines: make(chan string, 64), done: make(chan struct{}), stop: cancel, url: srv.URL}
 	go func() {
 		sc := bufio.NewScanner(outR)
 		sc.Buffer(make([]byte, 1<<20), 1<<20)
@@ -139,11 +183,11 @@ func start(t *testing.T, token string, push string) *harness {
 		}
 	}()
 	go func() {
-		_ = b.Run(context.Background(), inR)
+		_ = b.Run(ctx, inR)
 		outW.Close()
 		close(h.done)
 	}()
-	t.Cleanup(func() { inW.Close() })
+	t.Cleanup(func() { inW.Close(); cancel() })
 	return h
 }
 
@@ -279,8 +323,11 @@ func TestBridgeAnswersFailedRequestsWithAnError(t *testing.T) {
 
 	bad := start(t, "wrong", "")
 	bad.send(t, `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}`)
-	if line := bad.expect(t, `"id":1`, `"error"`); !strings.Contains(line, "refused the token") {
-		t.Fatalf("a 401 must say the token was refused: %s", line)
+	// With the listener proof, a wrong token is found out before it is
+	// sent: the gateway's proof does not match it. (This used to be the
+	// gateway's 401, "refused the token".)
+	if line := bad.expect(t, `"id":1`, `"error"`); !strings.Contains(line, "does not know the gateway token") || !strings.Contains(line, "serve.token") {
+		t.Fatalf("a wrong token must be explained: %s", line)
 	}
 	bad.send(t, `{"jsonrpc":"2.0","method":"notifications/initialized"}`)
 	bad.send(t, `not json`)

@@ -2,9 +2,7 @@ package cmd
 
 import (
 	"context"
-	"errors"
 	"fmt"
-	"io/fs"
 	"net"
 	"os"
 	"os/exec"
@@ -19,9 +17,9 @@ import (
 // itself some time after its last client left.
 //
 // There is still one gateway per machine: every `connect` (one per client
-// session) relays to the same address, a lock file lets only one of them
-// start the gateway when several open at once, and a second gateway could
-// not bind the address anyway.
+// session) relays to the same address, a lock on a file lets only one of
+// them start the gateway when several open at once, and a second gateway
+// could not bind the address anyway.
 
 const (
 	// defaultGatewayIdleExit is how long an on-demand gateway outlives
@@ -30,11 +28,8 @@ const (
 	// gatewayStartTimeout bounds the wait for a started gateway to
 	// accept connections.
 	gatewayStartTimeout = 20 * time.Second
-	// gatewayLockStale is the age past which a start lock is taken to be
-	// left over from a `connect` that died while starting the gateway.
-	gatewayLockStale = gatewayStartTimeout + 10*time.Second
-	gatewayStartPoll = 100 * time.Millisecond
-	gatewayLockName  = "gateway.start.lock"
+	gatewayStartPoll    = 100 * time.Millisecond
+	gatewayLockName     = "gateway.start.lock"
 )
 
 // gatewayStarter makes sure a gateway listens at addr.
@@ -134,30 +129,17 @@ func (g *gatewayStarter) sleep(ctx context.Context, deadline time.Time) error {
 	}
 }
 
-// tryLock takes the start lock. It returns a nil release when another
-// process holds it. A lock older than gatewayLockStale is removed: its
-// owner died before releasing it.
+// tryLock takes the start lock (see lockGatewayStart, per platform). It
+// returns a nil release when another process holds it.
 func (g *gatewayStarter) tryLock() (release func(), err error) {
 	if err := os.MkdirAll(filepath.Dir(g.lockPath), 0o700); err != nil {
 		return nil, fmt.Errorf("create the gateway lock directory: %w", err)
 	}
-	for attempt := 0; attempt < 2; attempt++ {
-		f, err := os.OpenFile(g.lockPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600) // #nosec G304 -- a fixed name under the user's own config directory
-		if err == nil {
-			_, _ = fmt.Fprintf(f, "%d\n", os.Getpid())
-			_ = f.Close()
-			return func() { _ = os.Remove(g.lockPath) }, nil
-		}
-		if !errors.Is(err, fs.ErrExist) {
-			return nil, fmt.Errorf("take the gateway start lock: %w", err)
-		}
-		info, statErr := os.Stat(g.lockPath)
-		if statErr != nil || time.Since(info.ModTime()) < gatewayLockStale {
-			return nil, nil
-		}
-		_ = os.Remove(g.lockPath)
+	release, err = lockGatewayStart(g.lockPath)
+	if err != nil {
+		return nil, fmt.Errorf("take the gateway start lock: %w", err)
 	}
-	return nil, nil
+	return release, nil
 }
 
 // spawnGateway starts the gateway described by spec as a process of its

@@ -101,42 +101,6 @@ func TestGatewayStarterReportsAGatewayThatDiesWhileStarting(t *testing.T) {
 	}
 }
 
-func TestGatewayStarterTimesOutBehindAStuckStarter(t *testing.T) {
-	h := &fakeGatewayHost{}
-	lock := filepath.Join(t.TempDir(), "lock")
-	// A live lock held by another connect that never finishes.
-	if err := os.WriteFile(lock, []byte("1\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	s := h.starter(t, lock)
-	s.timeout = 50 * time.Millisecond
-	err := s.ensure(context.Background())
-	if err == nil || !strings.Contains(err.Error(), "did not come up") {
-		t.Fatalf("want a timeout, got %v", err)
-	}
-	if n := h.spawns.Load(); n != 0 {
-		t.Fatalf("a gateway was started while another connect held the lock (%d spawns)", n)
-	}
-}
-
-func TestGatewayStarterTakesOverAStaleLock(t *testing.T) {
-	h := &fakeGatewayHost{}
-	lock := filepath.Join(t.TempDir(), "lock")
-	if err := os.WriteFile(lock, []byte("1\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	old := time.Now().Add(-2 * gatewayLockStale)
-	if err := os.Chtimes(lock, old, old); err != nil {
-		t.Fatal(err)
-	}
-	if err := h.starter(t, lock).ensure(context.Background()); err != nil {
-		t.Fatal(err)
-	}
-	if n := h.spawns.Load(); n != 1 {
-		t.Fatalf("%d spawns behind a stale lock, want 1", n)
-	}
-}
-
 func TestGatewayStarterStopsWithItsContext(t *testing.T) {
 	h := &fakeGatewayHost{bootTime: time.Hour}
 	ctx, cancel := context.WithCancel(context.Background())
@@ -206,8 +170,11 @@ func TestWaitIdle(t *testing.T) {
 		}
 		return 0
 	}
+	closeIfIdle := func() bool { return !busy.Load() }
 	done := make(chan bool, 1)
-	go func() { done <- waitIdle(context.Background(), count, 40*time.Millisecond, 5*time.Millisecond) }()
+	go func() {
+		done <- waitIdle(context.Background(), count, closeIfIdle, 40*time.Millisecond, 5*time.Millisecond)
+	}()
 	select {
 	case <-done:
 		t.Fatal("stopped while a client was connected")
@@ -229,8 +196,39 @@ func TestWaitIdle(t *testing.T) {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	if waitIdle(ctx, func() int { return 0 }, time.Hour, time.Millisecond) {
+	if waitIdle(ctx, func() int { return 0 }, func() bool { return true }, time.Hour, time.Millisecond) {
 		t.Fatal("a canceled wait reported idle")
+	}
+}
+
+// A client that arrives between the last tick and the decision keeps the
+// gateway up: the decision belongs to closeIfIdle, and a refusal starts
+// the idle period over.
+func TestWaitIdleDefersToCloseIfIdle(t *testing.T) {
+	var asked atomic.Int32
+	var first, second time.Time
+	closeIfIdle := func() bool {
+		if asked.Add(1) == 1 {
+			first = time.Now()
+			return false // a session was opened just now
+		}
+		second = time.Now()
+		return true
+	}
+	done := make(chan bool, 1)
+	go func() {
+		done <- waitIdle(context.Background(), func() int { return 0 }, closeIfIdle, 40*time.Millisecond, 5*time.Millisecond)
+	}()
+	select {
+	case idle := <-done:
+		if !idle || asked.Load() != 2 {
+			t.Fatalf("idle=%v after %d decisions, want true after 2", idle, asked.Load())
+		}
+		if gap := second.Sub(first); gap < 30*time.Millisecond {
+			t.Fatalf("asked again %s after a refusal, before a new idle period", gap)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("did not stop once closeIfIdle agreed")
 	}
 }
 

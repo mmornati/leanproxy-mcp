@@ -3,6 +3,7 @@ package cmd
 import (
 	"encoding/json"
 	"net/http"
+	"strings"
 	"testing"
 	"time"
 
@@ -98,5 +99,43 @@ func TestStartEndpointsServesUsageFromStore(t *testing.T) {
 	today := body.Usage.Today
 	if today.SavedTokens != 3600+600 || today.TopServer != "github" || today.TopTool != "github.search_code" {
 		t.Fatalf("today = %+v", today)
+	}
+}
+
+// --dashboard-token and --metrics-token follow the serve token's strength
+// rule: a short or whitespace-holding token is refused before anything
+// listens.
+func TestStartEndpointsRefusesWeakTokens(t *testing.T) {
+	strong := "0123456789abcdef0123456789abcdef"
+	for name, f := range map[string]endpointFlags{
+		"--dashboard-token": {dashboardBind: "127.0.0.1:0", dashboardToken: "x"},
+		"--metrics-token":   {metricsBind: "127.0.0.1:0", metricsToken: "short"},
+		"whitespace":        {dashboardBind: "127.0.0.1:0", dashboardToken: "0123456789 abcdef0123"},
+	} {
+		m, d, err := f.startEndpoints(nil)
+		if err == nil {
+			t.Errorf("%s: a weak token was accepted", name)
+		}
+		if m != nil || d != nil {
+			t.Errorf("%s: nothing may be left running after a refused start", name)
+			closeEndpoint(m)
+			closeEndpoint(d)
+		}
+		if err != nil && name != "whitespace" && !strings.Contains(err.Error(), name) {
+			t.Errorf("%s: the error does not name the flag: %v", name, err)
+		}
+	}
+	f := endpointFlags{metricsBind: "127.0.0.1:0", metricsToken: strong, dashboardBind: "127.0.0.1:0", dashboardToken: strong}
+	m, d, err := f.startEndpoints(nil)
+	if err != nil || m == nil || d == nil {
+		t.Fatalf("strong tokens: %v", err)
+	}
+	closeEndpoint(m)
+	closeEndpoint(d)
+}
+
+func closeEndpoint(s *http.Server) {
+	if s != nil {
+		_ = s.Close()
 	}
 }

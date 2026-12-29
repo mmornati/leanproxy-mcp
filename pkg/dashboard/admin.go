@@ -226,6 +226,7 @@ func (s *server) adminData(notice, failure string) adminPage {
 }
 
 func (s *server) adminRoutes(mux *http.ServeMux) {
+	mux.HandleFunc("GET /admin/overview", s.handleAdminOverview)
 	mux.HandleFunc("GET /admin/servers", s.handleAdminServers)
 	mux.HandleFunc("GET /admin/sessions", s.handleAdminSessions)
 	mux.HandleFunc("GET /admin/calls", s.handleAdminCalls)
@@ -267,6 +268,16 @@ func (s *server) adminJSON(get func(*http.Request) any) http.HandlerFunc {
 	}
 }
 
+// handleAdminOverview renders the proxy's own facts (pid, front end,
+// version, config path) shown next to the Servers heading.
+func (s *server) handleAdminOverview(w http.ResponseWriter, r *http.Request) {
+	p := adminPage{Now: time.Now()}
+	if s.admin != nil {
+		p.Overview = s.admin.Overview()
+	}
+	s.render(w, "adminOverview", p)
+}
+
 func (s *server) handleAdminServers(w http.ResponseWriter, r *http.Request) {
 	s.render(w, "adminServers", s.adminData("", ""))
 }
@@ -289,10 +300,11 @@ func (s *server) handleAdminCalls(w http.ResponseWriter, r *http.Request) {
 
 // adminWrite wraps a write action: it refuses when the dashboard is
 // read-only, bounds the body and the time, and answers with the refreshed
-// server table carrying the outcome. The request already passed the token
-// check and httpsec.ValidateHost's same-origin check for state-changing
-// methods; the X-LeanProxy-Admin header is one more thing a cross-site
-// form cannot send.
+// server table carrying the outcome. The request already passed the
+// Authorization check (the token or a browser session, never a cookie:
+// nothing the browser attaches by itself) and httpsec.ValidateHost's
+// same-origin check for state-changing methods; the X-LeanProxy-Admin
+// header is one more thing a cross-site form cannot send.
 func (s *server) adminWrite(action func(ctx context.Context, r *http.Request) (string, error)) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if s.admin == nil {

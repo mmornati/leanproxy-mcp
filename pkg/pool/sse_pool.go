@@ -5,27 +5,37 @@ import (
 	"encoding/json"
 	"fmt"
 	"log/slog"
-	"net"
 	"net/http"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/mark3labs/mcp-go/client"
+	"github.com/mark3labs/mcp-go/client/transport"
 	"github.com/mark3labs/mcp-go/mcp"
 	"github.com/mmornati/leanproxy-mcp/pkg/migrate"
+	"github.com/mmornati/leanproxy-mcp/pkg/oauthutil"
 	"github.com/mmornati/leanproxy-mcp/pkg/proxy"
 	"github.com/mmornati/leanproxy-mcp/pkg/telemetry"
 )
 
 type SSEServer struct {
-	name        string
-	config      *migrate.ServerConfig
-	mcpClient   *client.Client
-	state       ServerState
-	mu          sync.RWMutex
-	reconnectMu sync.Mutex
-	logger      *slog.Logger
+	name      string
+	config    *migrate.ServerConfig
+	mcpClient *client.Client
+	state     ServerState
+	mu        sync.RWMutex
+	// reconnectGate serializes connect: a one-slot channel rather than a
+	// mutex, so a caller waiting for another's connection (up to its
+	// 30 s handshake) still gives up when its own context ends.
+	reconnectGate chan struct{}
+	// transport carries every connection of this server, one after the
+	// other (see newUpstreamTransport).
+	transport *http.Transport
+	// stopped is closed by Close: it ends a handshake in progress.
+	stopped  chan struct{}
+	stopOnce sync.Once
+	logger   *slog.Logger
 	// initResult is the InitializeResult of the current connection, from
 	// mcp-go's own Initialize (the handshake is never sent as a tool call).
 	initResult atomic.Pointer[InitializeResult]
@@ -42,17 +52,36 @@ type SSEServer struct {
 }
 
 func NewSSEServer(name string, config *migrate.ServerConfig, logger *slog.Logger) *SSEServer {
-	if logger == nil {
-		logger = slog.Default()
-	}
-
 	return &SSEServer{
 		name:   name,
 		config: config,
 		state:  StateStarting,
-		logger: logger,
+		// Whatever this server logs is scrubbed of URL secrets and bounded.
+		logger:        upstreamLogger(logger),
+		reconnectGate: make(chan struct{}, 1),
+		transport:     newUpstreamTransport(),
+		stopped:       make(chan struct{}),
 	}
 }
+
+// lockReconnect takes the connect gate, or gives up when ctx ends.
+func (s *SSEServer) lockReconnect(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	select {
+	case s.reconnectGate <- struct{}{}:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (s *SSEServer) unlockReconnect() { <-s.reconnectGate }
+
+// failConnect records a failed connection attempt (a server closed
+// meanwhile stays stopped, see setState).
+func (s *SSEServer) failConnect() { s.setState(StateError) }
 
 func (s *SSEServer) getState() ServerState {
 	s.mu.RLock()
@@ -60,9 +89,15 @@ func (s *SSEServer) getState() ServerState {
 	return s.state
 }
 
+// setState records state. StateStopped is final: a call or a lost-connection
+// callback still running when the server is closed must not mark it
+// disconnected, which the next request would take as "connect again".
 func (s *SSEServer) setState(state ServerState) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.state == StateStopped {
+		return
+	}
 	s.state = state
 }
 
@@ -75,23 +110,23 @@ func (s *SSEServer) buildClient() (*client.Client, error) {
 	}
 
 	baseURL := s.config.HTTP.URL
-	s.logger.Debug("sse_pool: creating SSE client", "server", s.name, "url", baseURL)
+	s.logger.Debug("sse_pool: creating SSE client", "server", s.name, "url", logURL(baseURL))
 
-	// Bound the TCP connect phase: mcp-go's default http.Client has no dial
-	// timeout, so a blackholed endpoint would block Start (holding
-	// reconnectMu) for the OS TCP timeout. No http.Client.Timeout is set on
-	// purpose — that would also kill the long-lived SSE stream.
-	// The traceparent-injecting RoundTripper (issue #317) wraps the dial-
-	// timeout-bounded base transport; see the http_pool.go buildClient
-	// comment for why this is always installed.
+	// The server's own transport bounds the TCP connect phase (mcp-go's
+	// default http.Client has no dial timeout, so a blackholed endpoint
+	// would block Start for the OS TCP timeout) and is reused by every
+	// reconnection. No http.Client.Timeout is set on purpose — that would
+	// also kill the long-lived SSE stream.
+	// The traceparent-injecting RoundTripper (issue #317) wraps it; see the
+	// http_pool.go buildClient comment for why this is always installed,
+	// and for the redirect policy.
 	httpClient := &http.Client{
-		Transport: telemetry.WrapTransport(&http.Transport{
-			Proxy:       http.ProxyFromEnvironment,
-			DialContext: (&net.Dialer{Timeout: 15 * time.Second}).DialContext,
-		}),
+		Transport:     telemetry.WrapTransport(s.transport),
+		CheckRedirect: oauthutil.SameOriginRedirectPolicy,
 	}
 
-	c, err := client.NewSSEMCPClient(baseURL, client.WithHeaders(headers), client.WithHTTPClient(httpClient))
+	c, err := client.NewSSEMCPClient(baseURL, client.WithHeaders(headers), client.WithHTTPClient(httpClient),
+		transport.WithSSELogger(transportLogger(s.logger, s.name, nil)))
 	if err != nil {
 		return nil, fmt.Errorf("sse_pool: create client: %w", err)
 	}
@@ -126,8 +161,10 @@ func (s *SSEServer) closeClient() {
 }
 
 func (s *SSEServer) connect(ctx context.Context) (*client.Client, error) {
-	s.reconnectMu.Lock()
-	defer s.reconnectMu.Unlock()
+	if err := s.lockReconnect(ctx); err != nil {
+		return nil, fmt.Errorf("sse_pool: wait to connect %s: %w", s.name, err)
+	}
+	defer s.unlockReconnect()
 
 	// Read the client and state under a single lock and use the locked local
 	// from here on: returning s.mcpClient after unlocking races a concurrent
@@ -148,10 +185,13 @@ func (s *SSEServer) connect(ctx context.Context) (*client.Client, error) {
 	}
 
 	s.closeClient()
+	// The previous connection's keep-alive connections are of no use to
+	// the next one's stream.
+	s.transport.CloseIdleConnections()
 
 	c, err := s.buildClient()
 	if err != nil {
-		s.setState(StateError)
+		s.failConnect()
 		return nil, err
 	}
 	inbound := &inboundRequests{}
@@ -162,7 +202,7 @@ func (s *SSEServer) connect(ctx context.Context) (*client.Client, error) {
 	// reader loop to it, so canceling it here would drop the connection right
 	// after Initialize. Start() enforces its own connect timeout internally.
 	if err := c.Start(context.WithoutCancel(ctx)); err != nil {
-		s.setState(StateError)
+		s.failConnect()
 		c.Close()
 		return nil, fmt.Errorf("sse_pool: start: %w", err)
 	}
@@ -170,17 +210,37 @@ func (s *SSEServer) connect(ctx context.Context) (*client.Client, error) {
 	s.logger.Debug("sse_pool: initializing SSE client", "server", s.name)
 	initCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
+	// Close ends the handshake rather than waiting it out.
+	stopWatch := make(chan struct{})
+	defer close(stopWatch)
+	go func() {
+		select {
+		case <-s.stopped:
+			cancel()
+		case <-stopWatch:
+		}
+	}()
 	initRes, err := c.Initialize(initCtx, mcpInitializeRequest(UpstreamClientCapabilities(s.config, transportAcceptsRequests(migrate.TransportSSE))))
 	if err != nil {
-		s.setState(StateError)
+		s.failConnect()
 		c.Close()
 		return nil, fmt.Errorf("sse_pool: initialize: %w", err)
 	}
 
+	// Publish the client only if the server was not closed (removed, or
+	// the pool shut down) during Start and Initialize, in one step with
+	// the state: Close does not take the connect gate, and a client stored
+	// after it would keep a live stream to a server nobody owns anymore.
 	s.mu.Lock()
+	if s.state == StateStopped {
+		s.mu.Unlock()
+		c.Close()
+		s.transport.CloseIdleConnections()
+		return nil, fmt.Errorf("sse_pool: server %s is closed", s.name)
+	}
 	s.mcpClient = c
+	s.state = StateRunning
 	s.mu.Unlock()
-	s.setState(StateRunning)
 	gen := s.generation.Add(1)
 	s.initResult.Store(fromMCPInitializeResult(initRes, gen))
 	s.events.emit(ServerEvent{Server: s.name, Kind: EventSessionStarted, Generation: gen})
@@ -214,8 +274,12 @@ func (s *SSEServer) sessionMethod(ctx context.Context, c *client.Client, method 
 }
 
 func (s *SSEServer) Close() error {
-	s.closeClient()
+	// Stopped first: a connect in progress then discards its client
+	// instead of publishing it after this returns.
 	s.setState(StateStopped)
+	s.stopOnce.Do(func() { close(s.stopped) })
+	s.closeClient()
+	s.transport.CloseIdleConnections()
 	return nil
 }
 
@@ -293,7 +357,7 @@ func NewSSEPool(logger *slog.Logger) *SSEPool {
 	ctx, cancel := context.WithCancel(context.Background())
 	return &SSEPool{
 		servers:      make(map[string]*SSEServer),
-		logger:       logger,
+		logger:       upstreamLogger(logger),
 		ctx:          ctx,
 		cancel:       cancel,
 		rateLimiters: newServerRateLimiters(),
@@ -322,7 +386,8 @@ func (p *SSEPool) StartServer(ctx context.Context, config *migrate.ServerConfig)
 	// positive requests_per_second (see pkg/pool/ratelimit.go).
 	p.rateLimiters.set(config.Name, config.RateLimit)
 
-	p.logger.Info("sse_pool: server created", "name", config.Name, "url", config.HTTP.URL)
+	p.logger.Info("sse_pool: server created", "name", config.Name, "url", logURL(config.HTTP.URL))
+	warnCleartextCredentials(p.logger, "sse_pool", config)
 
 	go func() {
 		initCtx, cancel := context.WithTimeout(p.ctx, 30*time.Second)
