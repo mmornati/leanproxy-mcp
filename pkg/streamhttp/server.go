@@ -45,6 +45,7 @@ import (
 	"net/http"
 	"net/netip"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/mmornati/leanproxy-mcp/pkg/httpsec"
@@ -85,6 +86,9 @@ const (
 	// decoded at once, so parallel uploads cannot each hold MaxBodyBytes
 	// of memory while they come in.
 	largeBodySlots = 4
+	// queueFactor times MaxConcurrent requests may wait for a slot; more
+	// are answered 503.
+	queueFactor = 4
 	// maxHeaderBytes bounds the request headers (net/http's default is
 	// 1 MiB; MCP requests carry a handful of short headers).
 	maxHeaderBytes = 64 << 10
@@ -181,6 +185,9 @@ type Server struct {
 	sem            chan struct{}
 	// bodySem limits the large POST bodies being read (largeBodySlots).
 	bodySem chan struct{}
+	// admitted counts the client requests running or waiting for a slot
+	// of sem (see admit).
+	admitted atomic.Int64
 
 	ln      net.Listener
 	httpSrv *http.Server

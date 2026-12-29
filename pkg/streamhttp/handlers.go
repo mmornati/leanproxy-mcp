@@ -105,12 +105,17 @@ func (s *Server) serveEndpoint(w http.ResponseWriter, r *http.Request) {
 // It answers 404 unless both ends of the connection are loopback
 // addresses: only a local client (`connect`) needs it, and an answer is
 // material for guessing the token offline, which must not be handed to
-// the network. A server without a token has nothing to prove: 404 too.
+// the network. Behind a reverse proxy on this machine every connection
+// looks local, so a request that carries a forwarding header, or whose
+// Host is not a loopback name with the listener's own port, gets 404 as
+// well (a proxy should not expose this path in the first place). A server
+// without a token has nothing to prove: 404 too.
 func (s *Server) handleChallenge(w http.ResponseWriter, r *http.Request) {
 	local, _ := r.Context().Value(http.LocalAddrContextKey).(net.Addr)
 	addr, localLoopback, ok := CanonicalAddr(local)
 	peer, err := netip.ParseAddrPort(r.RemoteAddr)
-	if s.opts.Token == "" || !ok || !localLoopback || err != nil || !peer.Addr().Unmap().IsLoopback() {
+	if s.opts.Token == "" || !ok || !localLoopback || err != nil || !peer.Addr().Unmap().IsLoopback() ||
+		forwarded(r.Header) || !s.loopbackHostHeader(r.Host) {
 		writeError(w, http.StatusNotFound, mcp.ErrCodeInvalidRequest, "Not Found")
 		return
 	}
@@ -140,6 +145,31 @@ func (s *Server) handleChallenge(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	_, _ = w.Write(out)
+}
+
+// forwarded reports whether a proxy added its mark to the request.
+func forwarded(h http.Header) bool {
+	for name := range h {
+		switch {
+		case name == "Forwarded", name == "Via", name == "X-Real-Ip",
+			strings.HasPrefix(name, "X-Forwarded-"):
+			return true
+		}
+	}
+	return false
+}
+
+// loopbackHostHeader reports whether host is "localhost" or a literal
+// loopback address, with the port this server listens on.
+func (s *Server) loopbackHostHeader(host string) bool {
+	name, port, err := net.SplitHostPort(host)
+	if err != nil {
+		return false
+	}
+	if _, listenPort, err := net.SplitHostPort(s.Addr()); err != nil || port != listenPort {
+		return false
+	}
+	return httpsec.IsLoopbackHost(name)
 }
 
 // writeError writes a transport-level error: an HTTP status with a
@@ -414,6 +444,15 @@ func (s *Server) handlePost(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusAccepted)
 		return
 	}
+	// Requests beyond the concurrency cap wait for a slot, each holding
+	// its decoded message: only so many may. Answers and cancellations
+	// were applied above and are never refused here.
+	if !s.admit(len(requests)) {
+		w.Header().Set("Retry-After", "5")
+		writeError(w, http.StatusServiceUnavailable, mcp.ErrCodeServerError, "Service Unavailable: too many requests waiting")
+		return
+	}
+	defer s.admitted.Add(-int64(len(requests)))
 
 	st := newStream(sess, w, canSSE, jsonOK, s.opts.WriteTimeout)
 	responses := make([][]byte, len(requests))
@@ -536,6 +575,18 @@ func (s *Server) serveRequest(ctx context.Context, sess *session, m *envelope, s
 		resp = &mcp.Response{JSONRPC: mcp.JSONRPCVersion, Error: mcp.NewError(mcp.ErrCodeInternalError, "internal error: no response"), ID: id}
 	}
 	return encodeResponse(resp)
+}
+
+// admit counts n more requests running or waiting for a slot, unless that
+// would exceed MaxConcurrent running plus queueFactor times as many
+// waiting.
+func (s *Server) admit(n int) bool {
+	limit := int64(s.opts.MaxConcurrent) * (1 + queueFactor)
+	if s.admitted.Add(int64(n)) > limit {
+		s.admitted.Add(-int64(n))
+		return false
+	}
+	return true
 }
 
 // handle runs req through the handler. A panic in the handler becomes an

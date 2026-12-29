@@ -125,15 +125,23 @@ func TestCanonicalAddr(t *testing.T) {
 func TestChallengeIsLoopbackOnly(t *testing.T) {
 	ts := startServer(t, nil)
 	body := `{"nonce":"` + base64.RawURLEncoding.EncodeToString(make([]byte, ChallengeNonceBytes)) + `"}`
-	call := func(remote string, local net.Addr) int {
+	_, port, _ := net.SplitHostPort(ts.srv.Addr())
+	callWith := func(remote string, local net.Addr, host string, hdr map[string]string) int {
 		req := httptest.NewRequest(http.MethodPost, ChallengePath, strings.NewReader(body))
 		req.RemoteAddr = remote
+		req.Host = host
+		for k, v := range hdr {
+			req.Header.Set(k, v)
+		}
 		if local != nil {
 			req = req.WithContext(context.WithValue(req.Context(), http.LocalAddrContextKey, local))
 		}
 		rec := httptest.NewRecorder()
 		ts.srv.handleChallenge(rec, req)
 		return rec.Code
+	}
+	call := func(remote string, local net.Addr) int {
+		return callWith(remote, local, "127.0.0.1:"+port, nil)
 	}
 	lo := &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 8765}
 	lan := &net.TCPAddr{IP: net.IPv4(192, 168, 1, 5), Port: 8765}
@@ -154,6 +162,61 @@ func TestChallengeIsLoopbackOnly(t *testing.T) {
 			t.Errorf("peer %s, local %v: status %d, want %d", tc.remote, tc.local, got, tc.want)
 		}
 	}
+}
+
+// A reverse proxy on this machine makes every client look local: its marks
+// and a Host that is not this listener's loopback address give 404.
+func TestChallengeIsNotServedThroughAProxy(t *testing.T) {
+	ts := startServer(t, func(o *Options) { o.AllowedHosts = []string{"mcp.example.com"} })
+	_, port, _ := net.SplitHostPort(ts.srv.Addr())
+	body := `{"nonce":"` + base64.RawURLEncoding.EncodeToString(make([]byte, ChallengeNonceBytes)) + `"}`
+	for _, name := range []string{"Forwarded", "X-Forwarded-For", "X-Forwarded-Host", "X-Forwarded-Proto", "X-Real-IP", "Via"} {
+		expectStatus(t, ts.challenge(t, http.MethodPost, body, map[string]string{name: "x"}), http.StatusNotFound)
+	}
+	// An allowed, but not loopback, Host reaches the MCP endpoint, not
+	// the challenge.
+	expectStatus(t, ts.challenge(t, http.MethodPost, body, map[string]string{"Host": "mcp.example.com:" + port}), http.StatusNotFound)
+	expectStatus(t, ts.challenge(t, http.MethodPost, body, map[string]string{"Host": "localhost:" + port}), http.StatusOK)
+	expectStatus(t, ts.challenge(t, http.MethodPost, body, map[string]string{"Host": "[::1]:" + port}), http.StatusOK)
+	expectStatus(t, ts.challenge(t, http.MethodPost, body, nil), http.StatusOK)
+}
+
+// Only so many requests wait for a slot; answers and cancellations are
+// never refused for it.
+func TestWaitingRequestsAreCapped(t *testing.T) {
+	ts := startServer(t, func(o *Options) { o.MaxConcurrent = 1 })
+	sid := ts.initialize("2025-11-25", `{}`)
+	hang := func(id int) string {
+		return fmt.Sprintf(`{"jsonrpc":"2.0","id":%d,"method":"tools/call","params":{"name":"invoke_tool","arguments":{"server":"docs","tool":"hang"}}}`, id)
+	}
+	limit := 1 + queueFactor
+	var wg sync.WaitGroup
+	for i := 0; i < limit; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_ = readBody(t, ts.request(http.MethodPost, sid, hang(100+i), nil))
+		}()
+	}
+	deadline := time.Now().Add(testWait)
+	for ts.srv.admitted.Load() < int64(limit) && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	resp := ts.request(http.MethodPost, sid, hang(999), nil)
+	expectStatus(t, resp, http.StatusServiceUnavailable)
+	if resp.Header.Get("Retry-After") == "" {
+		t.Fatal("503 without Retry-After")
+	}
+	// Cancellations and answers still go through, and free the queue.
+	expectStatus(t, ts.request(http.MethodPost, sid, `{"jsonrpc":"2.0","id":"x","result":{}}`, nil), http.StatusAccepted)
+	for i := 0; i < limit; i++ {
+		expectStatus(t, ts.request(http.MethodPost, sid, fmt.Sprintf(`{"jsonrpc":"2.0","method":"%s","params":{"requestId":%d}}`, mcp.NotificationCancelled, 100+i), nil), http.StatusAccepted)
+	}
+	wg.Wait()
+	if n := ts.srv.admitted.Load(); n != 0 {
+		t.Fatalf("%d requests still counted", n)
+	}
+	expectStatus(t, ts.request(http.MethodPost, sid, `{"jsonrpc":"2.0","id":2,"method":"ping"}`, nil), http.StatusOK)
 }
 
 // CloseIfIdle and the admission of a session are one decision.
