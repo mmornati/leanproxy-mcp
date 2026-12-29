@@ -38,6 +38,10 @@
   tool with `leanproxy-mcp policy check <server>.<tool>`.
 - **The built-in Redis and filesystem servers are read-only by default.** To write, set
   `LEANPROXY_REDIS_READ_ONLY=false` or `LEANPROXY_FILESYSTEM_READ_ONLY=false`.
+- **Tools of the built-in Postgres, Redis and filesystem servers may need your approval again**,
+  because some of their descriptions changed: `postgresql_query`, `postgresql_execute`,
+  `redis_keys`, `read_file`, `read_multiple_files`, `write_file` and `search_files`. Approve them
+  with the two commands above.
 - **`add` asks before it passes one of your environment variables to a server** because a registry
   entry asked for it. In a script, name each one: `--allow-env-ref NAME`.
 - **`migrate --yes` skips the servers of the current directory** (`.vscode/mcp.json`). Add
@@ -97,8 +101,18 @@
 
 ### Tools
 
-- `migrate` keeps your existing config: other sections, comments and unknown keys stay, and the
-  previous file is saved with the suffix `.bak`. The preview shows the full command and its source.
+- **A misspelled config key is reported.** The log names the key, its line and the likely right one.
+  The config still loads. See [Unknown keys](docs/configuration.md#unknown-keys).
+- Commands and the dashboard that edit the config keep your comments, key order and unknown keys, and
+  write nothing when the result would not load.
+- `bouncer validate-patterns` checks the proxy's own config file by default, not `./leanproxy.yaml`.
+  `connect --config` sets the config of the gateway it starts.
+- `doctor security` rates tool pinning by what the mode withholds: `warn` is OK, `audit` is a warning,
+  `off` fails.
+- The tool scanner no longer rates a parameter documented as "(optional, will use X from .env if not
+  provided)" as high severity, and no longer reports links to `json-schema.org`.
+- `migrate` adds to your existing config instead of replacing it, and saves the previous file with
+  the suffix `.bak`. The preview shows the full command and its source.
 - `tools pins list` shows a tool that the server no longer lists as `removed`.
 - `policy check` says which rule decides, and applies the same logic as the proxy.
 - The built-in servers limit a tool call to 60 seconds (`LEANPROXY_TOOL_TIMEOUT`) and a request to 8
