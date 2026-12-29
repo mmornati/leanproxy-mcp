@@ -331,7 +331,7 @@ func approveEnvRefs(cmd *cobra.Command, refs []migrate.EnvReference, allowed []s
 	for _, a := range allowed {
 		approved[a] = true
 	}
-	var refused []string
+	refused := make([]string, 0, len(refs))
 	seen := map[string]bool{}
 	for _, r := range refs {
 		if approved[r.Var] || seen[r.Var] {

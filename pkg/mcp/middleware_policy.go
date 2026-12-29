@@ -256,7 +256,7 @@ func (h *Handler) trustedHints(server string, t Tool) (policy.Hints, bool) {
 // (default: allow) nothing changes. With default: deny they are refused
 // like any tool no rule allows; {match: "*.resources/*", action: allow}
 // and {match: "*.prompts/get", action: allow} restore the earlier
-// behaviour. unknown_tools and annotations do not apply to them.
+// behavior. unknown_tools and annotations do not apply to them.
 
 // resourceTarget returns the upstream server a resources/read,
 // resources/subscribe or prompts/get request is routed to. It reads the

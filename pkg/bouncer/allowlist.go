@@ -119,10 +119,12 @@ func (p *SecretPattern) Matches(input string) bool {
 // "pass" and "pwd" only as a whole name or after a separator (not
 // "bypass" or "compass"), the longer words also as a suffix (dbPassword,
 // SecretAccessKey, X-Api-Key, github_token).
+// #nosec G101 -- a pattern that finds credential names, not a credential
 const credentialAssignmentKey = `(?:[A-Za-z0-9_.-]*[_.-])?(?:pass|pwd)|[A-Za-z0-9_.-]*(?:password|passwd|passphrase|secret|token|api[_-]?key|(?:access|private|account|shared|signing|encryption|master)[_-]?key)`
 
 // tokenPrefixVariants repeats the prefixed token formats above; it is
 // compiled case-insensitively for the token-prefix-case-variant pattern.
+// #nosec G101 -- a pattern that finds token formats, not a token
 const tokenPrefixVariants = `gh[pousr]_[A-Za-z0-9]{36,}|github_pat_[A-Za-z0-9_]{22,}|glpat-[A-Za-z0-9_-]{20,}|[sr]k_(?:live|test)_[A-Za-z0-9]{24,}|xox[bpars]-[A-Za-z0-9-]{20,}|sk-(?:(?:proj|svcacct|admin)-[A-Za-z0-9_-]{40,}|ant-[A-Za-z0-9_-]{32,}|[A-Za-z0-9]{40,})|npm_[A-Za-z0-9]{36}|ya29\.[A-Za-z0-9_-]{20,}`
 
 var BuiltInPatterns = []SecretPattern{

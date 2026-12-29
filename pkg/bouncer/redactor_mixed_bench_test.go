@@ -95,7 +95,7 @@ func buildMixedJSON(size int) []byte {
 		Meta     map[string]string `json:"meta"`
 		Password string            `json:"password,omitempty"`
 	}
-	var blocks []block
+	blocks := make([]block, 0, 4096)
 	total := 0
 	nextSecret, nSecrets := 50*1024, 0
 	for i := 0; total < size; i++ {

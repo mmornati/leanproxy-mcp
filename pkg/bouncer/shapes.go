@@ -668,11 +668,11 @@ func isCommandWord(v []byte) bool {
 	if v[0] == '<' {
 		v = v[1:]
 	}
-	if len(v) == 0 || !((v[0] >= 'a' && v[0] <= 'z') || v[0] == '/' || v[0] == '.' || v[0] == '~') {
+	if len(v) == 0 || ((v[0] < 'a' || v[0] > 'z') && v[0] != '/' && v[0] != '.' && v[0] != '~') {
 		return false
 	}
 	for _, c := range v {
-		if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '/' || c == '.' || c == '_' || c == '-' || c == '~') {
+		if (c < 'a' || c > 'z') && (c < '0' || c > '9') && c != '/' && c != '.' && c != '_' && c != '-' && c != '~' {
 			return false
 		}
 	}
@@ -693,7 +693,7 @@ func isCommandWord(v []byte) bool {
 // z.string().min(8) or Optional[str]. A value that only contains a
 // bracket ("$(pa55", "[Admin]123", "{s3cret}!") is not code.
 func isCodeExpression(v []byte) bool {
-	if len(v) == 0 || !(v[0] == '_' || isASCIILetter(v[0])) {
+	if len(v) == 0 || (v[0] != '_' && !isASCIILetter(v[0])) {
 		return false
 	}
 	for i := 1; i < len(v); i++ {

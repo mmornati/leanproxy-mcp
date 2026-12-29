@@ -152,14 +152,9 @@ func (m *kwMatcher) addOpts(kw string, ruleIdx int, o kwOpts) {
 	}
 }
 
-// scan sets in mask the bit of every rule whose keyword occurs in s and
-// reports whether any bit was set.
-func (m *kwMatcher) scan(s []byte, mask []uint64) bool {
-	return m.scanHits(s, mask, nil)
-}
-
-// scanHits is scan that also appends to hits the position of every keyword
-// occurrence of a windowed rule. Hits come out ordered by line: two
+// scanHits sets in mask the bit of every rule whose keyword occurs in s,
+// reports whether any bit was set, and appends to hits (when not nil) the
+// position of every keyword occurrence of a windowed rule. Hits come out ordered by line: two
 // keyword occurrences found out of byte order overlap, so they share a line.
 func (m *kwMatcher) scanHits(s []byte, mask []uint64, hits *[]kwHit) bool {
 	hit := false
@@ -465,7 +460,7 @@ func (r *Redactor) scanSpans(st *scratch, s []byte, keyCtx bool, dst []span) []s
 		}
 		return mergeSpans(append(dst, st.aux...))
 	}
-	if !hit && len(r.always) == 0 && !(keyCtx && r.entropy) {
+	if !hit && len(r.always) == 0 && (!keyCtx || !r.entropy) {
 		return dst
 	}
 	return r.runRules(st, s, keyCtx, dst)

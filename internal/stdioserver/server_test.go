@@ -45,7 +45,7 @@ func serve(t *testing.T, s *Server, input string) []mcp.Response {
 	if err := s.Serve(context.Background(), strings.NewReader(input), &out); err != nil {
 		t.Fatalf("Serve: %v", err)
 	}
-	var responses []mcp.Response
+	responses := make([]mcp.Response, 0, 8)
 	scanner := bufio.NewScanner(&out)
 	scanner.Buffer(make([]byte, 0, 64<<10), 64<<20)
 	for scanner.Scan() {

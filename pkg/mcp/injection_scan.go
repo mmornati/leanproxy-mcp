@@ -96,7 +96,7 @@ func inScope(k scanKind, s bouncer.JSONString, data []byte) bool {
 // messages[i].content[j].data, messages[i].content.resource.blob.
 func binaryMember(p []bouncer.JSONPathElem) bool {
 	n := len(p)
-	if n < 3 || !(keyIs(p[0], "content") || keyIs(p[0], "contents") || keyIs(p[0], "messages")) || p[1].Index < 0 {
+	if n < 3 || (!keyIs(p[0], "content") && !keyIs(p[0], "contents") && !keyIs(p[0], "messages")) || p[1].Index < 0 {
 		return false
 	}
 	rest := p[2 : n-1] // between the item and the member

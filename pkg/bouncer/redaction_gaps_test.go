@@ -357,8 +357,9 @@ func TestLineWindowsMatchWholeTextScan(t *testing.T) {
 		}
 		return mergeSpans(out)
 	}
-	var parts []string
-	for _, c := range gapCases(g) {
+	cases := gapCases(g)
+	parts := make([]string, 0, len(cases))
+	for _, c := range cases {
 		parts = append(parts, c.text)
 	}
 	for _, c := range builtinPatternCases() {
