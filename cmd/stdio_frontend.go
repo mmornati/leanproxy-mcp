@@ -13,6 +13,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/mmornati/leanproxy-mcp/internal/logx"
 	"github.com/mmornati/leanproxy-mcp/pkg/mcp"
 	"github.com/mmornati/leanproxy-mcp/pkg/migrate"
 )
@@ -141,6 +142,14 @@ type stdioFrontend struct {
 	mu       sync.Mutex
 	inflight map[string]*inflightRequest
 
+	// notifications holds the client's notifications (other than
+	// cancellations and `initialized`, handled by the reader itself) for
+	// the one goroutine that passes them to the handler, in order. The
+	// reader never waits for the handler: a notification that takes long
+	// (it may be relayed to upstream servers) must not delay the
+	// cancellation that follows it.
+	notifications chan *mcp.Request
+
 	// session is the client's MCP session (nil when the handler keeps
 	// none); it receives the client's answers to server-to-client
 	// requests.
@@ -178,6 +187,8 @@ func serveStdio(ctx context.Context, r io.Reader, w io.Writer, handler requestHa
 		sem:          make(chan struct{}, maxConc),
 		queue:        make(chan *queuedRequest, stdioQueueSize(maxConc)),
 		inflight:     make(map[string]*inflightRequest),
+
+		notifications: make(chan *mcp.Request, stdioNotificationQueueSize),
 	}
 
 	// One MCP session for the lifetime of this client: every request
@@ -206,8 +217,11 @@ func serveStdio(ctx context.Context, r io.Reader, w io.Writer, handler requestHa
 		f.dispatchLoop()
 	}()
 
+	go f.notificationLoop(reqCtx)
+
 	shutdownReq, readErr := f.readLoop(reqCtx, bufio.NewReader(r))
 	close(f.queue)
+	close(f.notifications)
 	// Nothing more is read from the client: a server-to-client request
 	// still waiting for its answer never gets one, so fail it now rather
 	// than make the call that triggered it wait for the grace period.
@@ -388,6 +402,16 @@ func (f *stdioFrontend) dispatchLoop() {
 func (f *stdioFrontend) run(q *queuedRequest) {
 	defer func() { <-f.sem }()
 	defer f.finish(q)
+	// A panic while handling one request (a client message or an upstream
+	// answer this proxy cannot digest) fails that request, not the
+	// process and every other request with it.
+	defer logx.Recover(f.logger, "stdio request "+q.req.Method, func(any) {
+		f.write(&mcp.Response{
+			JSONRPC: mcp.JSONRPCVersion,
+			Error:   mcp.NewError(mcp.ErrCodeInternalError, "internal error"),
+			ID:      q.req.ID,
+		})
+	})
 	f.dispatch(q.ctx, q.req, q.entry)
 }
 
@@ -413,15 +437,41 @@ func (f *stdioFrontend) writeShuttingDown(req *mcp.Request) {
 	})
 }
 
+// stdioNotificationQueueSize bounds the notifications waiting for the
+// handler. Beyond it they are dropped: a client sending them faster than
+// they are handled must not hold up the reader, nor grow memory.
+const stdioNotificationQueueSize = 256
+
 // handleNotification processes a message without an id. It never writes a
-// response. A cancel notification is handled here; other notifications go
-// through the handler (e.g. notifications/initialized) and their result, if
-// any, is discarded.
+// response. A cancel notification is handled here, at once. So is
+// `notifications/initialized`, which only touches the session and must be
+// in effect before the request that follows it. Any other notification is
+// queued for notificationLoop and its result, if any, is discarded.
 func (f *stdioFrontend) handleNotification(ctx context.Context, req *mcp.Request) {
-	if req.Method == methodCancelled {
+	switch req.Method {
+	case methodCancelled:
 		f.cancelRequest(req.Params)
-		return
+	case mcp.MethodInitialized:
+		f.notify(ctx, req)
+	default:
+		select {
+		case f.notifications <- req:
+		default:
+			f.logger.Warn("dropping a client notification: too many are waiting to be handled", "method", req.Method, "waiting", stdioNotificationQueueSize)
+		}
 	}
+}
+
+// notificationLoop passes the queued notifications to the handler, one at
+// a time and in order, until the queue is closed.
+func (f *stdioFrontend) notificationLoop(ctx context.Context) {
+	for req := range f.notifications {
+		f.notify(ctx, req)
+	}
+}
+
+func (f *stdioFrontend) notify(ctx context.Context, req *mcp.Request) {
+	defer logx.Recover(f.logger, "stdio notification "+req.Method)
 	if _, err := f.handler.HandleRequest(ctx, req); err != nil {
 		f.logger.Debug("notification handler error", "method", req.Method, "error", err)
 	}
