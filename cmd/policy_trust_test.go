@@ -54,9 +54,16 @@ func TestPolicyCheck_AnnotationTrust(t *testing.T) {
 	if res := check("fs.read", "readOnlyHint=true"); res.Decision != "deny" || res.AnnotationsTrusted {
 		t.Errorf("unpinned tool: %+v", res)
 	}
-	if res := check("fs.wipe"); res.Decision != "confirm" {
+	// The confirm rule applies as a floor, and the default below it is
+	// stricter.
+	if res := check("fs.wipe"); res.Decision != "deny" || len(res.Steps) == 0 || !res.Steps[0].Floor {
 		t.Errorf("unpinned tool, restrictive rule: %+v", res)
 	}
+	cfg.Policy.Default = "allow"
+	if res := check("fs.wipe"); res.Decision != "confirm" || res.Rule != policy.RuleLabel(0, "fs.wipe") {
+		t.Errorf("unpinned tool, the floor decides over the default allow: %+v", res)
+	}
+	cfg.Policy.Default = "deny"
 
 	// Approved in the pin file: the annotations count.
 	store, err := toolpin.OpenStore(pins)
