@@ -106,11 +106,11 @@ type Options struct {
 	Wake func(ctx context.Context) error
 	// Unproven is called when the listener at addr ("ip:port") did not
 	// prove that it knows the token because it has no challenge endpoint:
-	// a gateway of an older release, one running without authentication,
-	// or one set up behind a proxy. It decides from other evidence (the
-	// gateway's status file) whether to go on, and whether the token may
-	// be sent. Nil refuses every such listener.
-	Unproven func(ctx context.Context, addr string) (sendToken bool, err error)
+	// a gateway of an older release. It decides from other evidence (the
+	// gateway's status file) whether that listener may be trusted with
+	// the token all the same; an error refuses it. Nil refuses every such
+	// listener.
+	Unproven func(ctx context.Context, addr string) error
 }
 
 // Bridge relays one stdio client to the gateway.
@@ -136,11 +136,9 @@ type Bridge struct {
 	// reinit serializes re-initializations.
 	reinit sync.Mutex
 
-	// prove is true when every connection must prove it reaches the
-	// gateway (see proof.go); noToken is set when the gateway was found
-	// to run without authentication, and the token is then kept back.
-	prove   bool
-	noToken atomic.Bool
+	// prove is true when a connection to this machine must prove that it
+	// reaches the gateway (see proof.go).
+	prove bool
 
 	// Limits, replaced in tests.
 	maxLine       int
@@ -168,7 +166,7 @@ func New(opts Options, out io.Writer) *Bridge {
 	}
 	b.client = opts.Client
 	if b.client == nil {
-		b.prove = NeedsProof(opts.URL, opts.Token)
+		b.prove = needsProof(opts.URL, opts.Token)
 		b.client = &http.Client{Transport: b.newTransport(), CheckRedirect: refuseRedirect}
 	} else if b.client.CheckRedirect == nil {
 		// A copy: the caller's client is not ours to change.
@@ -544,39 +542,33 @@ func (b *Bridge) send(ctx context.Context, msg []byte, isInit bool, limit time.D
 
 // do sends the request build returns and waits at most limit (when not
 // zero) for the response headers; the body may then take as long as it
-// needs. It sends again, once, when the connection it was given changed
-// whether the token may be sent (see errTokenPolicy).
+// needs.
 func (b *Bridge) do(ctx context.Context, limit time.Duration, build func(context.Context) (*http.Request, error)) (*http.Response, error) {
-	for attempt := 0; ; attempt++ {
-		rctx, cancel := context.WithCancel(ctx)
-		req, err := build(rctx)
-		if err != nil {
-			cancel()
-			return nil, err
-		}
-		var timedOut atomic.Bool
-		var timer *time.Timer
-		if limit > 0 {
-			timer = time.AfterFunc(limit, func() { timedOut.Store(true); cancel() })
-		}
-		resp, err := b.client.Do(req)
-		if timer != nil {
-			timer.Stop()
-		}
-		if err == nil {
-			// The context lives as long as the body is read.
-			resp.Body = &cancelOnClose{ReadCloser: resp.Body, cancel: cancel}
-			return resp, nil
-		}
+	rctx, cancel := context.WithCancel(ctx)
+	req, err := build(rctx)
+	if err != nil {
 		cancel()
-		switch {
-		case timedOut.Load() && ctx.Err() == nil:
+		return nil, err
+	}
+	var timedOut atomic.Bool
+	var timer *time.Timer
+	if limit > 0 {
+		timer = time.AfterFunc(limit, func() { timedOut.Store(true); cancel() })
+	}
+	resp, err := b.client.Do(req)
+	if timer != nil {
+		timer.Stop()
+	}
+	if err != nil {
+		cancel()
+		if timedOut.Load() && ctx.Err() == nil {
 			return nil, &headerTimeoutError{limit: limit}
-		case errors.Is(err, errTokenPolicy) && attempt == 0:
-			continue
 		}
 		return nil, err
 	}
+	// The context lives as long as the body is read.
+	resp.Body = &cancelOnClose{ReadCloser: resp.Body, cancel: cancel}
+	return resp, nil
 }
 
 type cancelOnClose struct {
@@ -626,7 +618,7 @@ func isNetworkError(err error) bool {
 }
 
 func (b *Bridge) setHeaders(req *http.Request, withSession bool) {
-	if b.opts.Token != "" && !b.noToken.Load() {
+	if b.opts.Token != "" {
 		req.Header.Set("Authorization", "Bearer "+b.opts.Token)
 	}
 	if !withSession {

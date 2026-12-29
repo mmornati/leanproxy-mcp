@@ -166,6 +166,7 @@ func handleHTTP(handler *mcp.Handler, opts streamhttp.Options, sig <-chan os.Sig
 			URL:            srv.URL(),
 			Loopback:       loopback,
 			Auth:           srv.Authenticated(),
+			Challenge:      challengeState(srv.ServesChallenge()),
 			AllowedHosts:   opts.AllowedHosts,
 			AllowedOrigins: opts.AllowedOrigins,
 			MaxSessions:    opts.MaxSessions,

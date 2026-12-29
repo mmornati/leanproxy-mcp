@@ -197,6 +197,15 @@ func TestChallengeIsOffWithAllowedHosts(t *testing.T) {
 	ts := startServer(t, func(o *Options) { o.AllowedHosts = []string{"mcp.example.com"} })
 	body := `{"nonce":"` + base64.RawURLEncoding.EncodeToString(make([]byte, ChallengeNonceBytes)) + `"}`
 	expectStatus(t, ts.challenge(t, http.MethodPost, body, nil), http.StatusNotFound)
+	if ts.srv.ServesChallenge() {
+		t.Fatal("ServesChallenge is true with allowed hosts")
+	}
+	if with := startServer(t, nil); !with.srv.ServesChallenge() {
+		t.Fatal("ServesChallenge is false for a loopback server with a token")
+	}
+	if open := startServer(t, func(o *Options) { o.Token = "" }); open.srv.ServesChallenge() {
+		t.Fatal("ServesChallenge is true without a token")
+	}
 }
 
 // A request sent without an id is not run as a notification.

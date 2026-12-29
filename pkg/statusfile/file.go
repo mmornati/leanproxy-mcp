@@ -61,6 +61,10 @@ type HTTPFrontendStatus struct {
 	AllowedHosts   []string `json:"allowed_hosts,omitempty"`
 	AllowedOrigins []string `json:"allowed_origins,omitempty"`
 	MaxSessions    int      `json:"max_sessions"`
+	// Challenge is "on" when the front end proves to local clients that it
+	// knows the token (streamhttp.ChallengePath), "off" when it does not,
+	// and empty in the file of a release that had no such proof.
+	Challenge string `json:"challenge,omitempty"`
 }
 
 // homeDir is the directory the status file lives under: $HOME when set

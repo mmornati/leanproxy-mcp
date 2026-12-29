@@ -298,6 +298,20 @@ func (s *Server) URL() string {
 // Authenticated reports whether the server requires a bearer token.
 func (s *Server) Authenticated() bool { return s.opts.Token != "" }
 
+// ServesChallenge reports whether a client on this machine can make this
+// server prove that it knows the token (ChallengePath): it has a token, it
+// listens on a loopback address and it is not set up to be reached
+// through a proxy. The gateway records it in its status file, so that a
+// listener that does not answer the challenge cannot pass for a gateway
+// that never had one.
+func (s *Server) ServesChallenge() bool {
+	if s.ln == nil {
+		return false
+	}
+	_, loopback, ok := CanonicalAddr(s.ln.Addr())
+	return s.opts.Token != "" && len(s.opts.AllowedHosts) == 0 && ok && loopback
+}
+
 // SessionCount returns the number of open sessions.
 func (s *Server) SessionCount() int {
 	s.mu.Lock()

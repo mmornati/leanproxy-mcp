@@ -7,8 +7,10 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -144,18 +146,17 @@ func TestBridgeRefusesARelayedProof(t *testing.T) {
 }
 
 // A gateway of an older release has no challenge: it is accepted only on
-// other evidence (Unproven), and a gateway without authentication never
-// gets the token.
+// other evidence (Unproven).
 func TestBridgeFallsBackForAGatewayWithoutChallenge(t *testing.T) {
 	t.Run("vouched", func(t *testing.T) {
 		var asked atomic.Int32
 		h := startWith(t, &fakeGateway{noChallenge: true}, Options{Token: "tok",
-			Unproven: func(_ context.Context, addr string) (bool, error) {
+			Unproven: func(_ context.Context, addr string) error {
 				asked.Add(1)
 				if !strings.HasPrefix(addr, "127.0.0.1:") {
 					t.Errorf("addr = %q", addr)
 				}
-				return true, nil
+				return nil
 			}}, nil)
 		h.handshake(t)
 		h.send(t, `{"jsonrpc":"2.0","id":2,"method":"tools/list"}`)
@@ -169,61 +170,106 @@ func TestBridgeFallsBackForAGatewayWithoutChallenge(t *testing.T) {
 		srv := httptest.NewServer(in)
 		defer srv.Close()
 		out := runOnce(t, Options{URL: srv.URL, Token: "secret-token",
-			Unproven: func(context.Context, string) (bool, error) {
-				return false, errors.New("no running gateway is recorded")
-			}})
+			Unproven: func(context.Context, string) error { return errors.New("no running gateway is recorded") }})
 		if !strings.Contains(out, "no running gateway is recorded") || !strings.Contains(out, "the token was not sent") {
 			t.Fatalf("out = %s", out)
 		}
 		in.check(t)
 	})
-	t.Run("gateway without authentication", func(t *testing.T) {
-		in := &intruder{}
-		in.respond = func(w http.ResponseWriter, r *http.Request) {
-			if r.URL.Path == streamhttp.ChallengePath {
-				http.NotFound(w, r)
-				return
+}
+
+// The proof is decided by the address the connection reached, whatever
+// the URL says: every way of writing "this machine" is challenged, and
+// none of them gets the token without the proof.
+func TestEveryNameOfThisMachineIsChallenged(t *testing.T) {
+	for _, host := range []string{"127.0.0.1", "localhost", "localhost.", "0.0.0.0", "127.1", "[::]", "[::1]", "[::ffff:127.0.0.1]"} {
+		t.Run(host, func(t *testing.T) {
+			in := &intruder{respond: func(w http.ResponseWriter, r *http.Request) { http.NotFound(w, r) }}
+			srv := httptest.NewServer(in)
+			defer srv.Close()
+			_, port, _ := net.SplitHostPort(srv.Listener.Addr().String())
+			out := runOnce(t, Options{URL: "http://" + host + ":" + port + "/mcp", Token: "secret-token"})
+			if !strings.Contains(out, `"error"`) {
+				t.Fatalf("out = %s", out)
 			}
-			w.Header().Set(headerSession, "open")
-			w.Header().Set("Content-Type", "application/json")
-			fmt.Fprint(w, `{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-06-18"}}`)
-		}
-		srv := httptest.NewServer(in)
-		defer srv.Close()
-		out := runOnce(t, Options{URL: srv.URL, Token: "secret-token",
-			Unproven: func(context.Context, string) (bool, error) { return false, nil }})
-		if !strings.Contains(out, `"protocolVersion":"2025-06-18"`) {
-			t.Fatalf("the gateway without authentication was not used: %s", out)
-		}
-		in.mu.Lock()
-		defer in.mu.Unlock()
-		if len(in.tokens) != 0 {
-			t.Fatalf("the token was sent to a gateway that asked for none: %v", in.tokens)
-		}
-	})
+			in.mu.Lock()
+			defer in.mu.Unlock()
+			if len(in.tokens) != 0 {
+				t.Fatalf("the token was sent: %v", in.tokens)
+			}
+			for n, p := range in.paths {
+				if p != "POST "+streamhttp.ChallengePath {
+					t.Fatalf("the listener received %s: %s", p, in.bodies[n])
+				}
+			}
+			// The names that must reach the IPv4 listener on every system.
+			if (host == "127.0.0.1" || host == "0.0.0.0" || host == "[::ffff:127.0.0.1]") && len(in.paths) == 0 {
+				t.Fatal("the listener was not challenged")
+			}
+		})
+	}
+}
+
+// The challenge names the address connected to, not the URL's host.
+func TestChallengeHostIsTheConnectedAddress(t *testing.T) {
+	var hosts []string
+	var mu sync.Mutex
+	in := &intruder{respond: func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		hosts = append(hosts, r.Host)
+		mu.Unlock()
+		http.NotFound(w, r)
+	}}
+	srv := httptest.NewServer(in)
+	defer srv.Close()
+	addr := srv.Listener.Addr().String()
+	_, port, _ := net.SplitHostPort(addr)
+	runOnce(t, Options{URL: "http://0.0.0.0:" + port + "/mcp", Token: "secret-token"})
+	mu.Lock()
+	defer mu.Unlock()
+	if len(hosts) == 0 || hosts[0] != addr {
+		t.Fatalf("challenge Host = %v, want %s", hosts, addr)
+	}
 }
 
 func TestNeedsProofAndCleartext(t *testing.T) {
+	t.Setenv("HTTP_PROXY", "")
+	t.Setenv("http_proxy", "")
 	for _, tc := range []struct {
 		url, token       string
-		proof, cleartext bool
+		prove, cleartext bool
 	}{
 		{"http://127.0.0.1:8765/mcp", "tok", true, false},
 		{"http://localhost:8765/mcp", "tok", true, false},
+		{"http://localhost.:8765/mcp", "tok", true, false},
 		{"http://[::1]:8765/mcp", "tok", true, false},
+		{"http://0.0.0.0:8765/mcp", "tok", true, false},
+		{"http://[::]:8765/mcp", "tok", true, false},
+		{"http://127.1:8765/mcp", "tok", true, true}, // a name: the connection decides
 		{"http://127.0.0.1:8765/mcp", "", false, false},
 		{"https://127.0.0.1:8765/mcp", "tok", false, false},
-		{"http://gateway.lan:8765/mcp", "tok", false, true},
-		{"http://192.168.1.4:8765/mcp", "tok", false, true},
+		{"http://gateway.lan/mcp", "tok", true, true},
+		{"http://192.168.1.4:8765/mcp", "tok", true, true},
 		{"http://192.168.1.4:8765/mcp", "", false, false},
 		{"https://gateway.example.com/mcp", "tok", false, false},
 	} {
-		if got := NeedsProof(tc.url, tc.token); got != tc.proof {
-			t.Errorf("NeedsProof(%q, %q) = %v", tc.url, tc.token, got)
+		if got := needsProof(tc.url, tc.token); got != tc.prove {
+			t.Errorf("needsProof(%q, %q) = %v", tc.url, tc.token, got)
 		}
 		if got := TokenInCleartext(tc.url, tc.token); got != tc.cleartext {
 			t.Errorf("TokenInCleartext(%q, %q) = %v", tc.url, tc.token, got)
 		}
+	}
+	for addr, want := range map[string]string{
+		"0.0.0.0:8765": "127.0.0.1:8765", "[::]:8765": "[::1]:8765", "[::ffff:0.0.0.0]:1": "127.0.0.1:1",
+		"127.0.0.1:8765": "127.0.0.1:8765", "localhost:8765": "localhost:8765", "10.0.0.1:1": "10.0.0.1:1",
+	} {
+		if got := loopbackFor(addr); got != want {
+			t.Errorf("loopbackFor(%q) = %q, want %q", addr, got, want)
+		}
+	}
+	if !onThisMachine(netip.MustParseAddr("127.0.0.1")) || !onThisMachine(netip.MustParseAddr("::1")) || onThisMachine(netip.MustParseAddr("192.0.2.1")) {
+		t.Error("onThisMachine misjudges loopback or a documentation address")
 	}
 }
 
