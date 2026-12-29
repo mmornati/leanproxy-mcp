@@ -21,6 +21,28 @@ What runs in `.github/workflows/`, and the rules these workflows follow.
 `.github/dependabot.yml` is not a workflow: it keeps the dependencies and the
 action pins up to date.
 
+## Cached test results
+
+The `test` job of `test.yml` saves Go's build cache on every commit
+(`actions/cache`, keyed on the commit, restored from the latest entry). The
+cache also holds `go test` results: a package whose code, test files and
+opened files have not changed since a saved run is reported `(cached)` and
+does not run again.
+
+- Go reuses a result only if every file the tests opened kept its size and
+  modification time. A checkout stamps every file with the time of the
+  checkout, so `.github/scripts/content_mtimes.py` first gives each tracked
+  file a time derived from its git blob hash.
+- A package whose tests import `os/exec` always runs (`-count=1`): the
+  programs it starts (`go build`, the proxy binary, `go list`) read files that
+  Go's test cache does not see. The job lists these packages from
+  `go list`, so a new test that starts a program is covered without editing
+  the workflow.
+- The two groups run in parallel and write `coverage.out` and
+  `coverage-fresh.out`; both are sent to Codecov.
+- To force a full run, delete the `gobuild-test-` caches on the repository's
+  Actions caches page (`gh cache delete --all` also works) and re-run the job.
+
 ## Making a release
 
 1. Create a GitHub release with a tag such as `v1.5.0`. `release.yml` builds
