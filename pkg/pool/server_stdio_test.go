@@ -117,7 +117,14 @@ func TestSpawnSetsPythonUnbuffered(t *testing.T) {
 	// We can't easily read it since readResponses consumes stdout,
 	// but we can verify the env was set by checking the command's env.
 	found := false
-	for _, e := range server.process.Env {
+	server.mu.Lock()
+	if server.process == nil {
+		server.mu.Unlock()
+		t.Fatal("no process right after spawn")
+	}
+	env := server.process.Env
+	server.mu.Unlock()
+	for _, e := range env {
 		if e == "PYTHONUNBUFFERED=1" {
 			found = true
 			break
@@ -221,7 +228,7 @@ func TestSpawnAliveCheck(t *testing.T) {
 	defer server.stop()
 
 	// Process should be alive
-	if server.process == nil || server.process.Process == nil {
+	if currentPID(server) == 0 {
 		t.Fatal("process should be non-nil after successful spawn")
 	}
 }

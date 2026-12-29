@@ -91,6 +91,14 @@ func (h *fakeFrontendHandler) HandleRequest(ctx context.Context, req *mcp.Reques
 		_ = json.Unmarshal(req.Params, &p)
 		time.Sleep(time.Duration(p.MS) * time.Millisecond)
 		return ok(map[string]interface{}{"id": req.ID, "pad": strings.Repeat("x", p.Pad)})
+	case "notifications/slow":
+		select {
+		case <-h.release:
+		case <-ctx.Done():
+		}
+		return nil, nil
+	case "boom":
+		panic("handler bug")
 	case mcp.MethodShutdown:
 		h.mu.Lock()
 		h.shutdownAfter = h.active
@@ -599,4 +607,56 @@ func TestRequestIDKey(t *testing.T) {
 	if _, ok := requestIDKey(nil); ok {
 		t.Fatal("nil id must not be keyed")
 	}
+}
+
+// A notification the handler is slow to process (it may be relayed to
+// upstream servers) does not delay the cancellation, nor the requests,
+// that follow it; notifications themselves stay in order.
+func TestStdioFrontend_SlowNotificationDoesNotDelayCancellation(t *testing.T) {
+	h := newFakeFrontendHandler()
+	fh := startFrontend(t, h, stdioFrontendOptions{})
+
+	fh.send(`{"jsonrpc":"2.0","id":7,"method":"block"}`)
+	waitCalled(t, h, "block")
+	fh.send(`{"jsonrpc":"2.0","method":"notifications/slow"}`)
+	waitCalled(t, h, "notifications/slow")
+	fh.send(`{"jsonrpc":"2.0","method":"notifications/after"}`)
+	fh.send(`{"jsonrpc":"2.0","method":"` + methodCancelled + `","params":{"requestId":7}}`)
+
+	select {
+	case <-h.canceled:
+	case <-time.After(frontendWait):
+		t.Fatal("the cancellation waited behind a slow notification")
+	}
+	fh.send(`{"jsonrpc":"2.0","id":8,"method":"ping"}`)
+	if r := fh.next(); string(r.ID) != "8" {
+		t.Fatalf("response id = %s, want 8", r.ID)
+	}
+	if h.called("notifications/after") {
+		t.Error("a later notification overtook the one still being handled")
+	}
+	close(h.release)
+	waitCalled(t, h, "notifications/after")
+	if rest := fh.finish(); len(rest) != 0 {
+		t.Fatalf("unexpected responses: %+v", rest)
+	}
+}
+
+// A panic while handling a request fails that request with an internal
+// error; the front end keeps serving.
+func TestStdioFrontend_HandlerPanicIsContained(t *testing.T) {
+	h := newFakeFrontendHandler()
+	fh := startFrontend(t, h, stdioFrontendOptions{})
+
+	fh.send(`{"jsonrpc":"2.0","id":1,"method":"boom"}`)
+	r := fh.next()
+	if string(r.ID) != "1" || r.Error == nil || r.Error.Code != mcp.ErrCodeInternalError {
+		t.Fatalf("response = %+v, want an internal error for id 1", r)
+	}
+	fh.send(`{"jsonrpc":"2.0","method":"boom"}`) // as a notification too
+	fh.send(`{"jsonrpc":"2.0","id":2,"method":"ping"}`)
+	if r := fh.next(); string(r.ID) != "2" || r.Error != nil {
+		t.Fatalf("response = %+v, want id 2 success", r)
+	}
+	fh.finish()
 }

@@ -1,11 +1,14 @@
 package injection
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"log/slog"
 	"os"
 	"path/filepath"
+	"time"
 
 	"github.com/google/uuid"
 )
@@ -58,6 +61,7 @@ func NewDispatcher(rules []Rule) *Dispatcher {
 		rules = DefaultRules()
 	}
 	qDir := defaultQuarantineDir()
+	startQuarantineRetention(qDir)
 	return &Dispatcher{
 		rules:         rules,
 		quarantineDir: qDir,
@@ -68,6 +72,7 @@ func NewDispatcherWithQuarantineDir(rules []Rule, quarantineDir string) *Dispatc
 	if rules == nil {
 		rules = DefaultRules()
 	}
+	startQuarantineRetention(quarantineDir)
 	return &Dispatcher{
 		rules:         rules,
 		quarantineDir: quarantineDir,
@@ -77,8 +82,11 @@ func NewDispatcherWithQuarantineDir(rules []Rule, quarantineDir string) *Dispatc
 func defaultQuarantineDir() string {
 	home, err := os.UserHomeDir()
 	if err != nil {
-		slog.Warn("injection: cannot determine home dir, using temp", "error", err)
-		return os.TempDir()
+		// No directory, and no fallback to the temporary directory: it is
+		// shared, and quarantine files are private and are removed by the
+		// retention. A payload to quarantine is then blocked and not
+		// stored (see quarantine).
+		return ""
 	}
 	return filepath.Join(home, ".leanproxy", "quarantine")
 }
@@ -135,22 +143,33 @@ func (d *Dispatcher) block(result Result) ActionResult {
 func (d *Dispatcher) quarantine(result Result) ActionResult {
 	id := uuid.New().String()
 	qDir := d.quarantineDir
+	if qDir == "" {
+		slog.Warn("injection: no quarantine directory (the home directory is unknown): the payload is blocked and not stored",
+			"risk_score", result.RiskScore, "matches", len(result.Matches))
+		return d.block(result)
+	}
 	if err := os.MkdirAll(qDir, 0700); err != nil {
 		slog.Error("injection: cannot create quarantine dir", "path", qDir, "error", err)
 		return d.block(result)
 	}
 
 	qPath := filepath.Join(qDir, id+".json")
-	qEntry := struct {
-		ID        string  `json:"id"`
-		RiskScore int     `json:"risk_score"`
-		Payload   string  `json:"payload"`
-		Matches   []Match `json:"matches"`
-	}{
+	// The payload is kept for whoever investigates the detection, not to
+	// be replayed: past QuarantineMaxPayloadBytes its head is enough, with
+	// the size and hash of the whole to tell two payloads apart.
+	payload, truncated := truncateQuarantinePayload(result.Payload)
+	qEntry := quarantineEntry{
 		ID:        id,
+		CreatedAt: time.Now().UTC().Format(time.RFC3339),
 		RiskScore: result.RiskScore,
-		Payload:   result.Payload,
+		Payload:   payload,
 		Matches:   result.Matches,
+	}
+	if truncated {
+		sum := sha256.Sum256([]byte(result.Payload))
+		qEntry.PayloadTruncated = true
+		qEntry.PayloadBytes = len(result.Payload)
+		qEntry.PayloadSHA256 = hex.EncodeToString(sum[:])
 	}
 
 	data, err := json.MarshalIndent(qEntry, "", "  ")
@@ -163,6 +182,7 @@ func (d *Dispatcher) quarantine(result Result) ActionResult {
 		slog.Error("injection: failed to write quarantine file", "path", qPath, "error", err)
 		return d.block(result)
 	}
+	noteQuarantineWrite(qDir, int64(len(data)))
 
 	slog.Warn("injection: payload quarantined",
 		"id", id,

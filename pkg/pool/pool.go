@@ -6,7 +6,6 @@ import (
 	stderrors "errors"
 	"fmt"
 	"log/slog"
-	"strings"
 	"sync"
 	"time"
 
@@ -129,7 +128,18 @@ type StdioPool struct {
 	events eventHub
 	// messages dispatches server-initiated requests and notifications.
 	messages messageHub
+	// registry, when enabled (EnableChildRegistry), records the process
+	// groups and containers this pool starts.
+	registry *childRegistry
+	// closing holds the servers Close is stopping, for Kill.
+	closing []*StdioServerV2
 }
+
+// ErrServerNotHealthy is wrapped by the error returned for a server that
+// exists but is not in a state to take requests (stopped, crashed,
+// restarting). A request to such a server revives it, see
+// GetOrStartServer.
+var ErrServerNotHealthy = stderrors.New("not healthy")
 
 // closeDeadlineMargin is added to the longest stop grace period to bound
 // how long Close waits for all servers.
@@ -218,6 +228,7 @@ func (p *StdioPool) StartServer(ctx context.Context, config *migrate.ServerConfi
 	server := newServerV2(config.Name, serverConfig, p.logger)
 	server.events = &p.events
 	server.messages = &p.messages
+	server.registry = p.registry
 	server.applyReconnect(p.reconnect)
 	if err := server.spawn(ctx); err != nil {
 		return fmt.Errorf("pool: start %s: %w", config.Name, err)
@@ -259,39 +270,47 @@ func (p *StdioPool) GetServer(name string) (*StdioServerV2, error) {
 	}
 
 	if !server.isHealthy() {
-		return nil, fmt.Errorf("pool: server %s not healthy", name)
+		return nil, fmt.Errorf("pool: server %s %w", name, ErrServerNotHealthy)
 	}
 
 	return server, nil
 }
 
+// GetOrStartServer returns the named server ready to take a request,
+// reviving it first when it is stopped (idle_timeout), crashed, or stuck
+// before its MCP handshake.
+//
+// A revival is not free: it forks the server's process. So it is rate
+// limited per server (see StdioServerV2.revive): a server that keeps
+// failing is started again at most once per backoff period however many
+// requests arrive, and the requests in between fail at once with
+// ErrServerNotHealthy and the time of the next attempt.
 func (p *StdioPool) GetOrStartServer(ctx context.Context, name string) (*StdioServerV2, error) {
-	server, err := p.GetServer(name)
-	if err == nil {
+	p.mu.RLock()
+	server, exists := p.servers[name]
+	p.mu.RUnlock()
+	if !exists {
+		return nil, fmt.Errorf("pool: server %s not found", name)
+	}
+	if server.isHealthy() && !server.handshakeBroken() {
 		return server, nil
 	}
 
-	if !strings.Contains(err.Error(), "not healthy") {
-		return nil, err
-	}
-
-	p.logger.Info("server not healthy, attempting to restart", "name", name)
-
-	if err := p.RestartServer(ctx, name); err != nil {
-		p.logger.Error("failed to restart server", "name", name, "error", err)
+	revived, err := server.revive(ctx)
+	if err != nil {
+		if !stderrors.Is(err, ErrServerNotHealthy) {
+			p.logger.Error("failed to restart server", "name", name, "error", err)
+		}
 		return nil, fmt.Errorf("pool: failed to restart server %s: %w", name, err)
-	}
-
-	if err := p.waitForServerReady(ctx, name, 10*time.Second); err != nil {
-		p.logger.Warn("server may not be fully initialized", "name", name, "error", err)
 	}
 
 	server, err = p.GetServer(name)
 	if err != nil {
 		return nil, fmt.Errorf("pool: server still not available after restart: %w", err)
 	}
-
-	p.logger.Info("server restarted and ready", "name", name)
+	if revived {
+		p.logger.Info("server restarted and ready", "name", name)
+	}
 	return server, nil
 }
 
@@ -444,6 +463,58 @@ func (p *StdioPool) do(ctx context.Context, name string, req Request) (*Response
 	return resp, nil
 }
 
+// killContainersTimeout bounds, in total, the removal of the sandbox
+// containers by Kill.
+const killContainersTimeout = 3 * time.Second
+
+// Kill force-kills (SIGKILL) the process group of every server at once,
+// without the grace period Close gives them, and removes their sandbox
+// containers (killing the container runtime's CLI does not stop the
+// container). It is for a shutdown that was told to hurry (a second
+// signal): nothing outlives the proxy, at the price of an unclean stop.
+// Servers already handed to Close are included. The containers are removed
+// side by side and Kill returns after killContainersTimeout at the latest;
+// one still there then is removed by the next proxy's orphan sweep.
+func (p *StdioPool) Kill() {
+	p.cancel()
+	p.mu.Lock()
+	servers := make([]*StdioServerV2, 0, len(p.servers)+len(p.closing))
+	for _, server := range p.servers {
+		servers = append(servers, server)
+	}
+	servers = append(servers, p.closing...)
+	p.mu.Unlock()
+	var containers sync.WaitGroup
+	for _, server := range servers {
+		server.closed.Store(true)
+		// process and pgid are cleared (under mu) when a generation has
+		// been reaped, so what gets a signal here is a child this proxy
+		// still holds, never a pid the system may have handed out again.
+		server.mu.Lock()
+		proc, pgid := server.process, server.pgid
+		runtimePath, container := server.sandboxRuntimePath, server.sandboxContainer
+		if proc != nil && proc.Process != nil {
+			killProcessTree(proc.Process, pgid)
+		}
+		server.mu.Unlock()
+		if container != "" {
+			containers.Add(1)
+			go func() {
+				defer containers.Done()
+				sandboxCleanup(runtimePath, container, server.logger)
+			}()
+		}
+	}
+	done := make(chan struct{})
+	go func() { containers.Wait(); close(done) }()
+	timer := time.NewTimer(killContainersTimeout)
+	defer timer.Stop()
+	select {
+	case <-done:
+	case <-timer.C:
+	}
+}
+
 // Close stops every server. The server list is taken (and the pool emptied)
 // under the lock; the servers are then stopped in parallel outside it, so
 // Close takes about one stop grace period however many servers ignore
@@ -454,6 +525,9 @@ func (p *StdioPool) Close() error {
 	p.mu.Lock()
 	servers := p.servers
 	p.servers = make(map[string]*StdioServerV2)
+	for _, server := range servers {
+		p.closing = append(p.closing, server)
+	}
 	// golang.org/x/time/rate.Limiter holds no background goroutine or
 	// resources to release, so the rate limiters just get a fresh map.
 	p.rateLimiters = newServerRateLimiters()

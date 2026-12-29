@@ -3,6 +3,7 @@ package mcp
 import (
 	"context"
 	"fmt"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -444,6 +445,53 @@ func RecordToolPinEvent(ctx context.Context, event, server string) {
 	instruments().toolPinEvents.Add(ctx, 1, metric.WithAttributes(attribute.String("event", event), attrMCPServerName.String(server)))
 }
 
+// unknownToolLabel is the mcp.tool.name of a call to a tool this proxy does
+// not know.
+const unknownToolLabel = "unknown"
+
+// telemetryToolName is the tool name recorded on spans and metrics for a
+// call to tool on server (empty for a plain tools/call name). The name in a
+// request is whatever the client sent: recorded as is, every misspelled or
+// made-up name would become a time series of its own, kept for the life of
+// the process by the metrics SDK and by whatever scrapes it. Only the name
+// of a tool that exists (a gateway tool, or a tool in a server's cached
+// list) is recorded; anything else is "unknown". Outside a Handler (the
+// middleware used on its own) there is no tool list to check against and
+// the name is kept.
+func telemetryToolName(ctx context.Context, server, tool string) string {
+	h, _ := ctx.Value(handlerKey{}).(*Handler)
+	if h == nil || h.knownToolName(server, tool) {
+		return tool
+	}
+	return unknownToolLabel
+}
+
+// handlerKey is the context key of the Handler serving a request.
+type handlerKey struct{}
+
+// knownToolName reports whether tool names an existing tool: on server, or
+// for an empty server a gateway tool or a "<server>_<tool>" name.
+func (h *Handler) knownToolName(server, tool string) bool {
+	if server == "" {
+		if GetToolDefinition(tool) != nil {
+			return true
+		}
+		s, t, err := h.parseToolName(tool)
+		if err != nil {
+			return false
+		}
+		server, tool = s, t
+	}
+	if _, ok := h.cachedTool(server, tool); ok {
+		return true
+	}
+	if rest, cut := strings.CutPrefix(tool, server+"_"); cut && rest != "" {
+		_, ok := h.cachedTool(server, rest)
+		return ok
+	}
+	return false
+}
+
 // TelemetryMiddleware is the outermost pipeline stage: it opens the SERVER
 // span for the whole request ("<method> <tool>", per the OTel MCP semantic
 // conventions), records the request-duration and response-size histograms
@@ -474,7 +522,10 @@ func TelemetryMiddleware() Middleware {
 			}
 
 			method := req.Method
-			_, tool, _, isToolCall := extractToolCall(req)
+			server, tool, _, isToolCall := extractToolCall(req)
+			if isToolCall && tool != "" {
+				tool = telemetryToolName(ctx, server, tool)
+			}
 			spanName := method
 			if isToolCall && tool != "" {
 				spanName = method + " " + tool

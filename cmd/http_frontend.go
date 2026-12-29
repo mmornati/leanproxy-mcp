@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net"
 	"os"
 	"time"
 
@@ -145,13 +146,24 @@ func checkHTTPOrigins(origins []string) error {
 // long. It then ends every session, stops the listener and runs cleanup (which stops
 // the health checker and closes the pools, so no child process is
 // orphaned).
-func handleHTTP(handler *mcp.Handler, opts streamhttp.Options, sig <-chan os.Signal, cleanup func(), statusStore *statusfile.FileStatusStore, idleExit time.Duration) error {
+//
+// ln, when not nil, is the listener already bound on opts.Addr: `server run`
+// binds it before it starts any upstream server. The front end owns it.
+func handleHTTP(handler *mcp.Handler, opts streamhttp.Options, ln net.Listener, sig <-chan os.Signal, cleanup func(), statusStore *statusfile.FileStatusStore, idleExit time.Duration) error {
 	defer cleanup()
 	srv, err := streamhttp.New(handler, opts)
 	if err != nil {
+		if ln != nil {
+			_ = ln.Close()
+		}
 		return err
 	}
-	if err := srv.Start(); err != nil {
+	if ln == nil {
+		err = srv.Start()
+	} else {
+		err = srv.Serve(ln)
+	}
+	if err != nil {
 		return fmt.Errorf("HTTP front end: %w", err)
 	}
 	loopback := httpsec.IsLoopbackBindAddr(opts.Addr)

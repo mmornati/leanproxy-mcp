@@ -13,6 +13,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/mmornati/leanproxy-mcp/internal/logx"
 	errs "github.com/mmornati/leanproxy-mcp/pkg/errors"
 )
 
@@ -335,7 +336,7 @@ func (c *stdioConn) handleLine(line []byte) {
 				}
 			}
 			if c.onNotification != nil {
-				c.onNotification(msg.Method, msg.Params)
+				c.notifySafely(msg.Method, msg.Params)
 			}
 			return
 		}
@@ -365,6 +366,14 @@ func (c *stdioConn) handleLine(line []byte) {
 		// the proxy never issued.
 		c.logger.Debug("discarding response with unknown id", "name", c.name, "id", wireID)
 	}
+}
+
+// notifySafely hands a server notification to onNotification. A panic in
+// the handler drops that notification (nothing waits for one) instead of
+// ending the reader.
+func (c *stdioConn) notifySafely(method string, params json.RawMessage) {
+	defer logx.Recover(c.logger, "notification "+method+" from "+c.name)
+	c.onNotification(method, params)
 }
 
 // serveInbound answers one server-to-client request on its own goroutine,
@@ -397,6 +406,11 @@ func (c *stdioConn) serveInbound(id json.RawMessage, method string, params json.
 	c.logger.Debug("relaying server-to-client request", "name", c.name, "method", method)
 	go func() {
 		defer done()
+		// A panic while relaying fails this one request: the server gets
+		// an internal error instead of waiting for an answer forever.
+		defer logx.Recover(c.logger, "server-to-client request "+method+" from "+c.name, func(any) {
+			c.writeReply(id, method, nil, &errs.JSONRPCError{Code: errs.ErrCodeInternalError, Message: "internal error"})
+		})
 		result, rpcErr := c.onRequest(ctx, method, params)
 		if ctx.Err() != nil {
 			// Canceled by the server (which expects no answer, per the

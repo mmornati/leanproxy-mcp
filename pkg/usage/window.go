@@ -231,7 +231,7 @@ func sub(a, b int64) int64 {
 
 // Live is an incrementally updated reader of a Store for Summary: it reads
 // only the lines appended since its previous call (every front end appends
-// a record every 5 seconds, so re-reading a week of files on each dashboard
+// records all day long, so re-reading a week of files on each dashboard
 // refresh would not scale) and decodes in full only the few records per
 // session a window needs. It reads the files from the day before the
 // week's start onwards, so a session running across the week boundary has
@@ -283,12 +283,6 @@ func (l *Live) Summary() (metrics.UsageSummary, error) {
 		}
 	}
 	return buildSummary(l.sessions, day, week), nil
-}
-
-// recordKey is the part of a Record decoded for every line.
-type recordKey struct {
-	Timestamp time.Time `json:"timestamp"`
-	SessionID string    `json:"session_id"`
 }
 
 // tail reads path's complete lines from the last offset on. A trailing

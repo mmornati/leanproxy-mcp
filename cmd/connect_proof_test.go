@@ -46,7 +46,7 @@ func TestConnectAgainstTheRealFrontEnd(t *testing.T) {
 			sp := pool.NewStdioPool(1, time.Minute, quiet)
 			handler := mcp.NewHandler(pool.NewUnifiedPool(sp, pool.NewHTTPClientPool(quiet), pool.NewSSEPool(quiet), quiet), quiet)
 			go func() {
-				done <- handleHTTP(handler, opts, sig, func() { _ = sp.Close() }, store, 0)
+				done <- handleHTTP(handler, opts, nil, sig, func() { _ = sp.Close() }, store, 0)
 			}()
 			defer func() {
 				sig <- syscall.SIGTERM

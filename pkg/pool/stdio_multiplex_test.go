@@ -283,7 +283,10 @@ func TestStdioMultiplex_ProcessDeathFailsAllPending(t *testing.T) {
 	}, 5*time.Second, 5*time.Millisecond, "all calls must be pending")
 
 	killedAt := time.Now()
-	require.NoError(t, server.process.Process.Kill())
+	server.mu.Lock()
+	child := server.process.Process
+	server.mu.Unlock()
+	require.NoError(t, child.Kill())
 
 	for i := 0; i < n; i++ {
 		select {

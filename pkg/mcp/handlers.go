@@ -219,6 +219,9 @@ func (h *Handler) timeoutFor(serverName string) time.Duration {
 // and, innermost, the handler's own method dispatch.
 func (h *Handler) HandleRequest(ctx context.Context, req *Request) (*Response, error) {
 	if chain := h.pipeline.Load(); chain != nil {
+		// For the stages that need the handler's view (telemetry checks
+		// tool names against the tool lists).
+		ctx = context.WithValue(ctx, handlerKey{}, h)
 		resp, err := (*chain)(ctx, req)
 		return guardResponse(resp), err
 	}
@@ -1151,7 +1154,9 @@ func (h *Handler) handleInvokeTool(ctx context.Context, req *Request, params Too
 		// message the upstream server sent, redacted downstream by the
 		// firewall middleware). This used to be dropped entirely, leaving
 		// the client with a response that had neither result nor error.
-		h.logger.Error("invoke_tool: upstream error", "server", serverName, "tool", toolName, "code", resp.Error.Code, "message", resp.Error.Message)
+		// The message is the upstream server's own text: it can quote the
+		// arguments (a token, a connection string) and be of any length.
+		h.logger.Error("invoke_tool: upstream error", "server", serverName, "tool", toolName, "code", resp.Error.Code, logx.Payload("message", []byte(resp.Error.Message)))
 		errResp := &Error{Code: resp.Error.Code, Message: resp.Error.Message, Data: resp.Error.Data}
 		if schema := h.lookupToolSchema(serverName, toolName); schema != nil {
 			dataBytes, marshalErr := json.Marshal(map[string]interface{}{

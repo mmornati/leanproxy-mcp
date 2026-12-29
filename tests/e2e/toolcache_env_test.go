@@ -3,7 +3,9 @@ package e2e
 import (
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -42,10 +44,57 @@ func TestMain(m *testing.M) {
 		fmt.Fprintln(os.Stderr, "set LEANPROXY_SERVE_TOKEN:", err)
 		os.Exit(1)
 	}
+	homeDir, err := isolateHome()
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "isolate HOME:", err)
+		os.Exit(1)
+	}
 	code := m.Run()
 	_ = os.RemoveAll(dir)
 	_ = os.RemoveAll(pinsDir)
+	if homeDir != "" {
+		_ = os.RemoveAll(homeDir)
+	}
 	os.Exit(code)
+}
+
+// isolateHome gives the whole e2e run a HOME of its own. Every proxy these
+// tests start inherits it (a test that passes its own HOME still wins), so
+// none of them writes to the developer's usage store (~/.leanproxy/usage),
+// status directory, quarantine or token files, and none reads the
+// developer's own server list: the tests that exercise the real
+// ~/.config/leanproxy_servers.yaml skip. Set LEANPROXY_E2E_KEEP_HOME=1 to
+// run those on purpose, with the real HOME.
+//
+// The Go tool (the tests build the binary) keeps its caches: their
+// locations, which default to somewhere under HOME, are pinned first.
+func isolateHome() (string, error) {
+	if os.Getenv("LEANPROXY_E2E_KEEP_HOME") != "" {
+		return "", nil
+	}
+	if goBin, err := exec.LookPath("go"); err == nil {
+		for _, key := range []string{"GOMODCACHE", "GOCACHE", "GOPATH"} {
+			out, err := exec.Command(goBin, "env", key).Output()
+			if value := strings.TrimSpace(string(out)); err == nil && value != "" {
+				if err := os.Setenv(key, value); err != nil {
+					return "", err
+				}
+			}
+		}
+	}
+	home, err := os.MkdirTemp("", "leanproxy-e2e-home-")
+	if err != nil {
+		return "", err
+	}
+	for _, key := range []string{"XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME"} {
+		_ = os.Unsetenv(key)
+	}
+	for _, key := range []string{"HOME", "USERPROFILE"} {
+		if err := os.Setenv(key, home); err != nil {
+			return "", err
+		}
+	}
+	return home, nil
 }
 
 // e2eServeToken is the `serve` auth token of every e2e run.

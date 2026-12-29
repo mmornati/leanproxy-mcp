@@ -94,7 +94,10 @@ func runReport(cmd *cobra.Command, args []string) error {
 	if err != nil {
 		return fmt.Errorf("opening usage store: %w", err)
 	}
-	records, err := store.Load(since)
+	// One streaming pass keeping each session's latest record: the report
+	// only uses those, and loading every retained record would hold the
+	// whole store in memory.
+	records, err := store.LatestPerSession(since)
 	if err != nil {
 		return fmt.Errorf("reading usage store: %w", err)
 	}

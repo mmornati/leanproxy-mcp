@@ -86,7 +86,18 @@ type dedupEntry struct {
 	ID     string
 	Tokens int
 	Turn   int
+	// At is when the result was stored: past the store's TTL the entry
+	// points at nothing.
+	At time.Time
 }
+
+const (
+	// dedupPruneEvery is how many results a session remembers between two
+	// prunings of its dedup index.
+	dedupPruneEvery = 64
+	// dedupMaxEntries caps one session's dedup index whatever the TTL.
+	dedupMaxEntries = 4096
+)
 
 // ReadResultToolName is the gateway tool that serves spilled results.
 const ReadResultToolName = "read_result"
@@ -852,14 +863,16 @@ func (g *Governor) dedupUnits(sess *ClientSession, server, tool string, units []
 				u.deduped = true
 				continue
 			}
-			// The first occurrence expired or was evicted: fall through
-			// and re-store this one so later calls can dedup against it.
+			// The first occurrence expired or was evicted: forget it, then
+			// fall through and re-store this one so later calls can dedup
+			// against it.
+			g.dedupForget(own, hash)
 		}
 		meta, err := g.store.Put(own, governor.Meta{Server: server, Tool: tool, Kind: u.kind}, u.data)
 		if err != nil {
 			continue // not fatal: this unit is just never deduped
 		}
-		g.dedupRemember(own, hash, dedupEntry{ID: meta.ID, Tokens: governor.Tokens(len(u.data)), Turn: turn})
+		g.dedupRemember(own, hash, dedupEntry{ID: meta.ID, Tokens: governor.Tokens(len(u.data)), Turn: turn, At: time.Now()})
 		u.id = meta.ID // reused below instead of a second Put, if it also needs truncating
 	}
 }
@@ -883,6 +896,46 @@ func (g *Governor) dedupRemember(own any, hash [32]byte, e dedupEntry) {
 		g.dedupIdx[own] = m
 	}
 	m[hash] = e
+	if len(m)%dedupPruneEvery == 0 {
+		g.dedupPruneLocked(m, e.At)
+	}
+}
+
+// dedupForget drops one entry whose stored result is gone.
+func (g *Governor) dedupForget(own any, hash [32]byte) {
+	g.dedupMu.Lock()
+	defer g.dedupMu.Unlock()
+	delete(g.dedupIdx[own], hash)
+}
+
+// dedupPruneLocked drops from one session's index the entries whose stored
+// result has expired, then the oldest ones beyond dedupMaxEntries. An entry
+// is only ever removed otherwise when the same content comes back or the
+// session ends, and a session can last as long as the gateway (so can the
+// anonymous owner): without this the index grows by one entry per distinct
+// large result, forever.
+func (g *Governor) dedupPruneLocked(m map[[32]byte]dedupEntry, now time.Time) {
+	ttl := g.store.TTL()
+	for hash, e := range m {
+		if ttl > 0 && now.Sub(e.At) > ttl {
+			delete(m, hash)
+		}
+	}
+	if len(m) <= dedupMaxEntries {
+		return
+	}
+	type aged struct {
+		hash [32]byte
+		at   time.Time
+	}
+	all := make([]aged, 0, len(m))
+	for hash, e := range m {
+		all = append(all, aged{hash, e.At})
+	}
+	sort.Slice(all, func(i, j int) bool { return all[i].at.Before(all[j].at) })
+	for _, a := range all[:len(all)-dedupMaxEntries] {
+		delete(m, a.hash)
+	}
 }
 
 func (g *Governor) dedupNextTurn(own any) int {

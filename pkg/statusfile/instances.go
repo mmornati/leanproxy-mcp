@@ -7,6 +7,9 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"time"
+
+	"github.com/mmornati/leanproxy-mcp/internal/procinfo"
 )
 
 // Each running proxy writes its own status file, proxy-<pid>.json. Before,
@@ -22,12 +25,18 @@ func instanceFileName(pid int) string {
 	return fmt.Sprintf("%s%d.json", instancePrefix, pid)
 }
 
-func statusDirPath() (string, error) {
-	home, err := homeDir()
-	if err != nil {
-		return "", err
+func statusDirPath() (string, error) { return Dir() }
+
+// writerAlive reports whether the process that wrote info still runs: its
+// pid exists and, when the file recorded the process's start time and this
+// platform can read one, it is still that same process (not another one
+// that was given the pid since).
+func writerAlive(info StatusInfo) bool {
+	if !processAlive(info.PID) {
+		return false
 	}
-	return filepath.Join(home, ".config", "leanproxy", "status"), nil
+	same, unknown := procinfo.Same(info.PID, info.ProcStart)
+	return same || unknown
 }
 
 // ReadAllStatus returns the status of every proxy process running for this
@@ -54,6 +63,7 @@ func readAllStatusIn(dir string) ([]StatusInfo, error) {
 	seen := make(map[int]bool)
 	for _, entry := range entries {
 		name := entry.Name()
+		removeStaleTemp(dir, entry)
 		isInstance := strings.HasPrefix(name, instancePrefix) && strings.HasSuffix(name, ".json")
 		if entry.IsDir() || (!isInstance && name != legacyFile) {
 			continue
@@ -67,7 +77,7 @@ func readAllStatusIn(dir string) ([]StatusInfo, error) {
 		if json.Unmarshal(data, &info) != nil || info.PID <= 0 {
 			continue
 		}
-		if !processAlive(info.PID) {
+		if !writerAlive(info) {
 			if isInstance {
 				_ = os.Remove(path)
 			}
@@ -91,4 +101,20 @@ func readAllStatusIn(dir string) ([]StatusInfo, error) {
 		return out[i].StartedAt.After(out[j].StartedAt)
 	})
 	return out, nil
+}
+
+// staleTempAge is how old a status file's temporary file must be to be
+// taken for a leftover: a live writer renames its own within milliseconds.
+const staleTempAge = time.Minute
+
+// removeStaleTemp removes the temporary file of a writer that died between
+// writing it and renaming it (see writeFileAtomic).
+func removeStaleTemp(dir string, entry os.DirEntry) {
+	name := entry.Name()
+	if entry.IsDir() || !strings.HasPrefix(name, instancePrefix) || !strings.HasSuffix(name, ".tmp") {
+		return
+	}
+	if info, err := entry.Info(); err == nil && time.Since(info.ModTime()) > staleTempAge {
+		_ = os.Remove(filepath.Join(dir, name))
+	}
 }

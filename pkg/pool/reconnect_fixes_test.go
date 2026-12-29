@@ -138,18 +138,16 @@ func TestCrashAutoRestartDisabledByMasterSwitch(t *testing.T) {
 
 	server.mu.Lock()
 	originalPid := server.process.Process.Pid
+	proc := server.process.Process
 	server.mu.Unlock()
-	require.NoError(t, server.process.Process.Kill())
+	require.NoError(t, proc.Kill())
 
 	// Give the (disabled) crash recovery ample time to misfire.
 	time.Sleep(2 * time.Second)
 
 	require.Equal(t, StateError, server.getState(),
 		"crashed server must stay in error state when auto-reconnect is disabled")
-	server.mu.Lock()
-	currentPid := server.process.Process.Pid
-	server.mu.Unlock()
-	require.Equal(t, originalPid, currentPid, "server must not be respawned when auto-reconnect is disabled")
+	require.Zero(t, currentPID(server), "server must not be respawned when auto-reconnect is disabled (was pid %d)", originalPid)
 
 	// A deliberate restart still works (idle-timeout revive path).
 	require.NoError(t, server.restart(ctx))

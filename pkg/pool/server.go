@@ -18,6 +18,8 @@ import (
 
 	"github.com/mark3labs/mcp-go/mcp"
 
+	"github.com/mmornati/leanproxy-mcp/internal/logx"
+	"github.com/mmornati/leanproxy-mcp/internal/procinfo"
 	"github.com/mmornati/leanproxy-mcp/pkg/bouncer"
 	errs "github.com/mmornati/leanproxy-mcp/pkg/errors"
 	"github.com/mmornati/leanproxy-mcp/pkg/migrate"
@@ -192,6 +194,20 @@ type StdioServerV2 struct {
 	// nextRequestID generates the internal wire IDs used toward the child
 	// process so responses can be matched to the exact in-flight request.
 	nextRequestID atomic.Int64
+	// handshakeStallOverride replaces handshakeStallAfter in tests.
+	handshakeStallOverride time.Duration
+	// registry records this server's process groups and containers for the
+	// orphan sweep of a later proxy (nil: not recorded).
+	registry *childRegistry
+	// reviveFailures counts the consecutive generations that failed
+	// without having run for a stable window; nextReviveAt is the earliest
+	// time a request may start another one (see revive). Guarded by mu.
+	reviveFailures int
+	nextReviveAt   time.Time
+	// restartArmed is true while a scheduleRestart loop runs for this
+	// server; restartAgain asks it for one more round. Guarded by mu.
+	restartArmed bool
+	restartAgain bool
 	// sandboxRuntimePath and sandboxContainer identify the current
 	// generation's container runtime binary and container name when
 	// config.Sandbox is enabled (#312); both are empty for an unsandboxed
@@ -424,26 +440,42 @@ func (s *StdioServerV2) spawnLocked(ctx context.Context) error {
 		_ = stdin.Close()
 	}
 
-	stdoutR, err := cmd.StdoutPipe()
+	// stdout and stderr are pipes we own too, not cmd.StdoutPipe and
+	// cmd.StderrPipe: cmd.Wait closes those the moment the process exits,
+	// under the readers, so the last line of stdout and the last lines of
+	// stderr (the reason of a crash) could be lost. With our own pipes the
+	// readers run to EOF, and waitForExit uses Wait's result after them.
+	stdoutR, stdoutW, err := os.Pipe()
 	if err != nil {
 		atomic.StoreInt32(&s.state, stateError)
 		s.mu.Unlock()
 		closeStdin()
 		return fmt.Errorf("pool: stdout pipe: %w", err)
 	}
-
-	stderrR, err := cmd.StderrPipe()
+	stderrR, stderrW, err := os.Pipe()
 	if err != nil {
 		atomic.StoreInt32(&s.state, stateError)
 		s.mu.Unlock()
 		closeStdin()
+		_ = stdoutR.Close()
+		_ = stdoutW.Close()
 		return fmt.Errorf("pool: stderr pipe: %w", err)
+	}
+	cmd.Stdout = stdoutW
+	cmd.Stderr = stderrW
+	closeOutputs := func() {
+		_ = stdoutR.Close()
+		_ = stdoutW.Close()
+		_ = stderrR.Close()
+		_ = stderrW.Close()
 	}
 
 	if err := cmd.Start(); err != nil {
 		atomic.StoreInt32(&s.state, stateError)
+		s.noteFailureLocked(time.Now())
 		s.mu.Unlock()
 		closeStdin()
+		closeOutputs()
 		s.logger.Error("failed to start server process",
 			"name", s.name,
 			"command", s.config.Command,
@@ -455,10 +487,25 @@ func (s *StdioServerV2) spawnLocked(ctx context.Context) error {
 	// The child holds its own copy of the read end; ours must be closed so
 	// writes fail (instead of blocking) once the child is gone.
 	_ = stdinR.Close()
+	// Likewise the write ends of its output: with ours closed, the readers
+	// reach EOF once the child (and anything it passed them to) is gone.
+	_ = stdoutW.Close()
+	_ = stderrW.Close()
 
 	s.process = cmd
 	pgid := processGroupID(cmd.Process)
 	s.pgid = pgid
+	// Recorded for the orphan sweep of a later proxy, with the child's
+	// start time taken now, while we certainly hold this very process.
+	registryKey := fmt.Sprintf("%s#%d", s.name, s.generation.Load()+1)
+	if s.registry != nil {
+		rec := childRecord{Server: s.name, PGID: pgid, SandboxContainer: sandboxContainer}
+		rec.Start, _ = procinfo.StartToken(cmd.Process.Pid)
+		if sandboxContainer != "" {
+			rec.SandboxRuntime = s.config.Sandbox.Runtime
+		}
+		s.registry.add(registryKey, rec)
+	}
 	s.sandboxRuntimePath = sandboxRuntimePath
 	s.sandboxContainer = sandboxContainer
 	atomic.StoreInt32(&s.state, stateIdle)
@@ -502,11 +549,16 @@ func (s *StdioServerV2) spawnLocked(ctx context.Context) error {
 	// stderr is drained for as long as the pipe is open, independent of
 	// the generation's stop channel: a child whose stderr is not drained
 	// blocks on its next write.
-	go drainStderr(stderrR, s.captureStderrLine)
+	out := &genOutput{stdout: stdoutR, stderr: stderrR, stdoutDone: make(chan struct{}), stderrDone: make(chan struct{})}
+	go func() {
+		defer close(out.stderrDone)
+		defer logx.Recover(s.logger, "stderr reader of "+s.name)
+		drainStderr(stderrR, s.captureStderrLine)
+	}()
 	s.wg.Add(1)
-	go s.waitForExit(genCtx, cmd, conn, stdin, genStopCh, genStopOnce, sandboxRuntimePath, sandboxContainer)
+	go s.waitForExit(genCtx, cmd, conn, stdin, out, pgid, registryKey, genStopCh, genStopOnce, sandboxRuntimePath, sandboxContainer)
 	s.wg.Add(1)
-	go s.readResponses(conn, stdoutR, cmd, pgid, genStopCh)
+	go s.readResponses(conn, out, cmd, pgid, genStopCh)
 	s.wg.Add(1)
 	go s.runIdleLoop(genCtx, genStopCh)
 
@@ -528,11 +580,63 @@ func (s *StdioServerV2) spawnLocked(ctx context.Context) error {
 	return nil
 }
 
-func (s *StdioServerV2) waitForExit(ctx context.Context, cmd *exec.Cmd, conn *stdioConn, stdin io.Closer, stopCh chan struct{}, stopOnce *sync.Once, sandboxRuntimePath, sandboxContainer string) {
+// genOutput is the read side of one process generation's stdout and
+// stderr, and when their readers finished.
+type genOutput struct {
+	stdout, stderr         *os.File
+	stdoutDone, stderrDone chan struct{}
+}
+
+// waitStderr waits (up to grace) for the stderr reader to have consumed
+// everything the process wrote before it died, so an error built afterwards
+// carries the reason of the crash.
+func (o *genOutput) waitStderr(grace time.Duration) {
+	t := time.NewTimer(grace)
+	defer t.Stop()
+	select {
+	case <-o.stderrDone:
+	case <-t.C:
+	}
+}
+
+// drain waits (up to grace) for both readers to reach EOF, then closes the
+// read ends: a reader still blocked (a descendant that outlived the server
+// kept the pipe open) ends there.
+func (o *genOutput) drain(grace time.Duration) {
+	t := time.NewTimer(grace)
+	defer t.Stop()
+	for _, done := range []chan struct{}{o.stdoutDone, o.stderrDone} {
+		select {
+		case <-done:
+		case <-t.C:
+		}
+	}
+	_ = o.stdout.Close()
+	_ = o.stderr.Close()
+	<-o.stdoutDone
+	<-o.stderrDone
+}
+
+func (s *StdioServerV2) waitForExit(ctx context.Context, cmd *exec.Cmd, conn *stdioConn, stdin io.Closer, out *genOutput, pgid int, registryKey string, stopCh chan struct{}, stopOnce *sync.Once, sandboxRuntimePath, sandboxContainer string) {
+	// cmd.Stdout and cmd.Stderr are files (see spawnLocked), so Wait only
+	// waits for the process and leaves the pipes to their readers.
 	err := cmd.Wait()
 	// We own the stdin write end (see spawnLocked). Closing it also
 	// releases any writer still blocked on the dead child's full pipe.
 	_ = stdin.Close()
+
+	s.mu.Lock()
+	stopping := atomic.LoadInt32(&s.state) == stateStopping
+	s.mu.Unlock()
+
+	// The server is gone but what it started may not be: a wrapper (npx,
+	// uvx, sh -c) that dies leaves the real server running in the group,
+	// where nothing would ever stop it once the respawn replaces s.pgid.
+	// A deliberate stop sweeps the group itself, with its own grace
+	// (stopLocked); a crash is swept here.
+	if !stopping {
+		s.sweepGroup(pgid)
+	}
 
 	// The pool's process-group kill (elsewhere) only ever reaches the
 	// container runtime CLI process, never the container itself, which the
@@ -542,6 +646,10 @@ func (s *StdioServerV2) waitForExit(ctx context.Context, cmd *exec.Cmd, conn *st
 	// this generation ended.
 	sandboxCleanup(sandboxRuntimePath, sandboxContainer, s.logger)
 
+	// Let the readers take what the process wrote before it died: its last
+	// answers, and on stderr the reason it died, which exitedError quotes.
+	out.drain(outputDrainGrace)
+
 	// Fail every request still waiting on this generation right away (the
 	// stdout reader normally does this first on EOF; this is the backstop).
 	conn.fail(s.exitedError())
@@ -550,7 +658,23 @@ func (s *StdioServerV2) waitForExit(ctx context.Context, cmd *exec.Cmd, conn *st
 	// and the idle loop exit and never serve a dead process.
 	stopOnce.Do(func() { close(stopCh) })
 
+	// The leader is reaped, so a later proxy could not verify this group and
+	// would never signal it (SweepOrphans): the record has no use any more,
+	// even if a killed descendant still shows in the group for a moment, as
+	// a zombie its new parent has not reaped yet.
+	s.registry.remove(registryKey)
+
 	s.mu.Lock()
+	// The child is reaped: its pid, and once its group is empty its group
+	// id, may be handed out again by the system. Nothing may signal them
+	// through the server from here on (StdioPool.Kill reads these). A
+	// deliberate stop finishes its own sweep of the group with the copy
+	// it took (stopLocked); the crash path swept it above.
+	if s.process == cmd {
+		s.process = nil
+		s.pgid = 0
+		s.sandboxRuntimePath, s.sandboxContainer = "", ""
+	}
 	currentState := atomic.LoadInt32(&s.state)
 	if currentState == stateStopping {
 		atomic.StoreInt32(&s.state, stateStopped)
@@ -565,6 +689,7 @@ func (s *StdioServerV2) waitForExit(ctx context.Context, cmd *exec.Cmd, conn *st
 	if !s.lastSpawnAt.IsZero() && time.Since(s.lastSpawnAt) > s.stableWindow {
 		s.restartCount = 0
 	}
+	s.noteFailureLocked(time.Now())
 
 	atomic.StoreInt32(&s.state, stateError)
 
@@ -577,8 +702,8 @@ func (s *StdioServerV2) waitForExit(ctx context.Context, cmd *exec.Cmd, conn *st
 	}
 	restartCount := s.restartCount
 	pid := 0
-	if s.process != nil && s.process.Process != nil {
-		pid = s.process.Process.Pid
+	if cmd.Process != nil {
+		pid = cmd.Process.Pid
 	}
 
 	s.mu.Unlock()
@@ -597,6 +722,53 @@ func (s *StdioServerV2) waitForExit(ctx context.Context, cmd *exec.Cmd, conn *st
 	s.wg.Done()
 }
 
+// sweepGroup stops what is left of a process group whose leader (the
+// server) exited by itself: SIGTERM, then SIGKILL after crashSweepGrace.
+// The group id is the dead leader's pid, which the kernel does not hand out
+// again while the group still has a member.
+func (s *StdioServerV2) sweepGroup(pgid int) {
+	if !processGroupAlive(pgid) {
+		return
+	}
+	s.logger.Warn("server exited but left processes behind, stopping them", "name", s.name, "pgid", pgid)
+	_ = terminateProcessTree(nil, pgid)
+	deadline := time.Now().Add(min(s.stopGrace, crashSweepGrace))
+	for processGroupAlive(pgid) && time.Now().Before(deadline) {
+		time.Sleep(20 * time.Millisecond)
+	}
+	if processGroupAlive(pgid) {
+		killProcessTree(nil, pgid)
+	}
+}
+
+// noteFailureLocked records that a generation failed at now (it crashed,
+// could not be spawned, or never completed its handshake) and pushes back
+// the next request-triggered restart accordingly. A generation that ran
+// for a stable window before failing starts the count over. mu must be
+// held.
+func (s *StdioServerV2) noteFailureLocked(now time.Time) {
+	if !s.lastSpawnAt.IsZero() && now.Sub(s.lastSpawnAt) > s.stableWindow {
+		s.reviveFailures = 0
+	}
+	s.reviveFailures++
+	s.nextReviveAt = now.Add(reviveDelay(s.initialBackoff, s.reviveFailures))
+}
+
+// reviveDelay is how long after its failures-th consecutive failure a
+// server may be started again by a request: at once after the first (one
+// crash is recovered transparently by the next call), then the restart
+// backoff doubled for every further failure, capped at maxRestartBackoff.
+func reviveDelay(base time.Duration, failures int) time.Duration {
+	if failures <= 1 {
+		return 0
+	}
+	d := max(base, minRestartBackoff)
+	for i := 2; i < failures && d < maxRestartBackoff; i++ {
+		d *= 2
+	}
+	return min(d, maxRestartBackoff)
+}
+
 const (
 	// DefaultMaxInFlight is the default per-server cap on requests
 	// multiplexed concurrently over one stdio pipe (max_in_flight).
@@ -612,20 +784,69 @@ const (
 	// readerDeathGrace is how long a dead stdout reader waits for the
 	// process to exit on its own before killing it.
 	readerDeathGrace = time.Second
+	// crashSweepGrace caps how long what a crashed server left in its
+	// process group gets to exit on SIGTERM before SIGKILL.
+	crashSweepGrace = 2 * time.Second
+	// outputDrainGrace is how long waitForExit lets the stdout and stderr
+	// readers reach EOF after the process exited before closing the pipes
+	// under them. EOF is immediate unless a descendant kept a pipe open.
+	outputDrainGrace = time.Second
+	// stderrSettleGrace is how long the stdout reader, at EOF, waits for
+	// the stderr reader before failing the pending requests, so their
+	// error quotes what the server said as it died.
+	stderrSettleGrace = 250 * time.Millisecond
+	// handshakeStallAfter is how long an unanswered initialize may stay
+	// pending, with requests already failing on it, before a request
+	// replaces the process. It matches what the health checker waits by
+	// default (3 failed checks, 30 s apart) and leaves a slow first start
+	// (npx or uvx downloading a package) alone until a caller has
+	// actually timed out on it.
+	handshakeStallAfter = 90 * time.Second
 )
 
+// scheduleRestart is the crash path's restart loop. At most one runs per
+// server: a call made while one is running (a respawn that died at once
+// reports its own crash while the loop is still handling the spawn error)
+// only asks it for another round, so a failing server never has two
+// restarts armed.
 func (s *StdioServerV2) scheduleRestart(ctx context.Context) {
-	currentState := atomic.LoadInt32(&s.state)
-	if currentState == stateStopping || currentState == stateStopped {
+	s.mu.Lock()
+	if s.restartArmed {
+		s.restartAgain = true
+		s.mu.Unlock()
 		return
+	}
+	s.restartArmed = true
+	s.restartAgain = false
+	s.mu.Unlock()
+
+	for {
+		retry := s.restartOnce(ctx)
+		s.mu.Lock()
+		if !retry && !s.restartAgain {
+			s.restartArmed = false
+			s.mu.Unlock()
+			return
+		}
+		s.restartAgain = false
+		s.mu.Unlock()
+	}
+}
+
+// restartOnce is one round of scheduleRestart: wait for the backoff, then
+// respawn if the server is still in the error state. It reports whether the
+// respawn failed and should be tried again.
+func (s *StdioServerV2) restartOnce(ctx context.Context) (retry bool) {
+	currentState := atomic.LoadInt32(&s.state)
+	if currentState != stateError || s.closed.Load() {
+		return false
 	}
 
 	s.mu.Lock()
 	if s.autoRestartDisabled {
 		s.mu.Unlock()
 		s.logger.Warn("auto-reconnect disabled, leaving crashed server in error state", "name", s.name)
-		atomic.StoreInt32(&s.state, stateError)
-		return
+		return false
 	}
 	s.restartCount++
 	if s.restartCount > s.maxRestarts {
@@ -633,8 +854,7 @@ func (s *StdioServerV2) scheduleRestart(ctx context.Context) {
 		restarts := s.restartCount
 		s.mu.Unlock()
 		s.logger.Error("max restarts exceeded, leaving server in error state until next use", "name", s.name, "restarts", restarts)
-		atomic.StoreInt32(&s.state, stateError)
-		return
+		return false
 	}
 
 	backoff := s.backoff
@@ -664,10 +884,12 @@ func (s *StdioServerV2) scheduleRestart(ctx context.Context) {
 	}
 	wait := backoff + time.Duration(rand.Int63n(quarter)+1) // #nosec G404 -- jitter only de-synchronizes restart timers; not security-sensitive
 
+	timer := time.NewTimer(wait)
+	defer timer.Stop()
 	select {
-	case <-time.After(wait):
+	case <-timer.C:
 	case <-ctx.Done():
-		return
+		return false
 	}
 
 	// Serialize the respawn against request-triggered restarts (server.restart
@@ -680,23 +902,17 @@ func (s *StdioServerV2) scheduleRestart(ctx context.Context) {
 	s.restartMu.Lock()
 	defer s.restartMu.Unlock()
 
-	if atomic.LoadInt32(&s.state) != stateError {
-		return
+	if atomic.LoadInt32(&s.state) != stateError || s.closed.Load() {
+		return false
 	}
 
 	if err := s.spawnLocked(ctx); err != nil {
 		s.logger.Error("restart failed", "name", s.name, "error", err)
-		// Re-arm the retry so a transient spawn failure (e.g. port/temp dir
+		// Go round again so a transient spawn failure (e.g. port/temp dir
 		// contention) does not strand the server in a dead state.
-		s.mu.Lock()
-		currentState = atomic.LoadInt32(&s.state)
-		if currentState != stateStopping && currentState != stateStopped {
-			s.mu.Unlock()
-			go s.scheduleRestart(ctx)
-			return
-		}
-		s.mu.Unlock()
+		return atomic.LoadInt32(&s.state) == stateError
 	}
+	return false
 }
 
 // restart tears down the current process generation and spawns a fresh one.
@@ -728,9 +944,17 @@ func (s *StdioServerV2) restart(ctx context.Context) error {
 	s.restartCount = 0
 	s.backoff = s.initialBackoff
 	s.stats.CurrentBackoff = s.backoff
+	s.reviveFailures = 0
+	s.nextReviveAt = time.Time{}
 	s.mu.Unlock()
 	s.autoRestartExhausted.Store(false)
 
+	return s.respawnLocked(ctx)
+}
+
+// respawnLocked stops the current generation, if any, and spawns the next.
+// restartMu must be held.
+func (s *StdioServerV2) respawnLocked(ctx context.Context) error {
 	if err := s.stopLocked(); err != nil {
 		return err
 	}
@@ -743,11 +967,116 @@ func (s *StdioServerV2) restart(ctx context.Context) error {
 		atomic.StoreInt32(&s.state, stateStopped)
 	}
 
-	if err := s.spawnLocked(ctx); err != nil {
-		return err
+	return s.spawnLocked(ctx)
+}
+
+// handshakeBroken reports whether the current generation can no longer
+// serve requests although its process is alive: its initialize has had no
+// answer for handshakeStallAfter while requests were already failing on it.
+//
+// An initialize the server answered with an error is not "broken": the
+// server is alive and said no, and starting it again would only make it say
+// no again, once per request.
+func (s *StdioServerV2) handshakeBroken() bool {
+	conn, _ := s.currentConn()
+	if conn == nil {
+		return false
+	}
+	pendingSince := conn.handshake.pendingSince()
+	return !pendingSince.IsZero() && time.Since(pendingSince) > s.handshakeStall() && s.failedSinceSpawn()
+}
+
+// handshakeStall is handshakeStallAfter, or the test override.
+func (s *StdioServerV2) handshakeStall() time.Duration {
+	if s.handshakeStallOverride > 0 {
+		return s.handshakeStallOverride
+	}
+	return handshakeStallAfter
+}
+
+// revive brings a server that cannot take requests back for the request
+// that needs it: one stopped by its idle timeout, one that crashed, or one
+// whose handshake never got an answer (handshakeBroken). It reports whether it
+// started a new process.
+//
+// Unlike restart (an operator's or the health checker's decision), revive
+// is triggered by ordinary traffic, so it must not turn every request to a
+// broken server into a fork:
+//
+//   - it never resets the crash-restart budget; only a generation that ran
+//     for a stable window (waitForExit) or a deliberate restart does;
+//   - after a failure, the next start has to wait for nextReviveAt: none
+//     after the first failure, then the restart backoff doubling up to
+//     maxRestartBackoff. A request arriving earlier fails at once with
+//     ErrServerNotHealthy and the time of the next attempt.
+//
+// A server whose automatic restarts are exhausted or disabled is thus
+// still brought back by use, at most once per backoff period.
+func (s *StdioServerV2) revive(ctx context.Context) (bool, error) {
+	s.restartMu.Lock()
+	defer s.restartMu.Unlock()
+
+	if s.closed.Load() {
+		return false, fmt.Errorf("pool: server %s is closed", s.name)
 	}
 
-	return nil
+	state := atomic.LoadInt32(&s.state)
+	alive := state == stateIdle || state == stateRunning || state == stateBusy
+	// Only a live process can have a broken handshake of its own: when it
+	// died, the crash path already recorded the failure.
+	broken := alive && s.handshakeBroken()
+	// Another caller already revived the server while we were waiting.
+	if alive && !broken {
+		return false, nil
+	}
+
+	now := time.Now()
+	s.mu.Lock()
+	if broken {
+		// The process is alive, so no crash was recorded for this
+		// generation: record its failure once.
+		if conn := s.conn; conn != nil && conn.handshake.claimFailure() {
+			s.noteFailureLocked(now)
+		}
+	}
+	wait := s.nextReviveAt.Sub(now)
+	// A server stopped on purpose (idle timeout) did not fail: it starts
+	// again at once.
+	if state == stateStopped {
+		wait = 0
+	}
+	lastErr := s.stats.LastError
+	s.mu.Unlock()
+
+	if wait > 0 {
+		return false, fmt.Errorf("server %s is %w: it keeps failing (last error: %s); next restart attempt in %s",
+			s.name, ErrServerNotHealthy, firstLineOf(lastErr), wait.Round(100*time.Millisecond))
+	}
+
+	if state == stateStarting {
+		return false, fmt.Errorf("server %s is %w: it is starting", s.name, ErrServerNotHealthy)
+	}
+
+	s.logger.Info("server not healthy, restarting it for a request", "name", s.name, "state", toServerState(state), "handshake_broken", broken)
+	if err := s.respawnLocked(ctx); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+// firstLineOf shortens a (possibly multi-line, stderr-quoting) error for a
+// one-line message.
+func firstLineOf(msg string) string {
+	if msg == "" {
+		return "none recorded"
+	}
+	if i := strings.IndexByte(msg, '\n'); i >= 0 {
+		msg = msg[:i]
+	}
+	if len(msg) > 200 {
+		msg = msg[:200] + "..."
+	}
+	return msg
 }
 
 // exitedError is the error delivered to every request pending on a process
@@ -763,15 +1092,22 @@ func (s *StdioServerV2) exitedError() error {
 // any reason other than the generation being stopped, every pending waiter
 // is failed immediately via conn.fail and the process is never left alive
 // with nobody reading its stdout (see handleReaderDeath).
-func (s *StdioServerV2) readResponses(conn *stdioConn, stdout io.Reader, cmd *exec.Cmd, pgid int, stopCh chan struct{}) {
+func (s *StdioServerV2) readResponses(conn *stdioConn, out *genOutput, cmd *exec.Cmd, pgid int, stopCh chan struct{}) {
 	defer s.wg.Done()
+	// stdoutDone says "nothing more will be read", which waitForExit waits
+	// for; it must not wait for what this goroutine does after EOF.
+	var doneOnce sync.Once
+	readDone := func() { doneOnce.Do(func() { close(out.stdoutDone) }) }
+	defer readDone()
 
-	lr := newLineReader(stdout, s.maxResponseSize)
+	lr := newLineReader(out.stdout, s.maxResponseSize)
 	for {
 		line, over, err := lr.next()
 		if err != nil {
-			// Evaluated now so the error carries the stderr lines captured
-			// up to the moment the reader died.
+			readDone()
+			// Built once the stderr reader has caught up, so the error
+			// carries what the server wrote as it died.
+			out.waitStderr(stderrSettleGrace)
 			conn.fail(s.exitedError())
 			s.logger.Debug("stdout reader ended", "name", s.name, "error", err)
 			s.handleReaderDeath(cmd, pgid, stopCh)
@@ -791,8 +1127,30 @@ func (s *StdioServerV2) readResponses(conn *stdioConn, stdout io.Reader, cmd *ex
 			continue
 		}
 		s.logger.Debug("read from server stdout", "name", s.name, "bytes", len(line))
-		conn.handleLine(line)
+		if !s.handleLineSafely(conn, line) {
+			// A message this proxy could not process without panicking:
+			// the reader cannot vouch for the stream any more. Fail what
+			// is pending and replace the process through the crash path,
+			// instead of taking the whole proxy down.
+			conn.fail(fmt.Errorf("pool: server %s: internal error while handling a message from the server", s.name))
+			s.markErrored()
+			killProcessTree(cmd.Process, pgid)
+			return
+		}
 	}
+}
+
+// handleLineSafely is conn.handleLine with a panic contained: it reports
+// false when handling the line panicked (logged with its stack).
+func (s *StdioServerV2) handleLineSafely(conn *stdioConn, line []byte) (ok bool) {
+	defer func() {
+		if r := recover(); r != nil {
+			logx.LogPanic(s.logger, "stdout reader of "+s.name, r)
+			ok = false
+		}
+	}()
+	conn.handleLine(line)
+	return true
 }
 
 // handleOversized fails the request a discarded oversized line answered:

@@ -539,7 +539,7 @@ func runServe(cmd *cobra.Command, args []string) {
 					continue
 				}
 				slog.Info("shutting down server")
-				flushUsageSnapshot()
+				flushUsageSnapshotNow()
 				signal.Stop(sigChan)
 				stopRefresh()
 				// Stop the health checker before closing the pools so no
