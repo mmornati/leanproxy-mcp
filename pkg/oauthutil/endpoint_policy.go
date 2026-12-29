@@ -72,10 +72,10 @@ func (p EndpointPolicy) scope() (resourceScope, string, error) {
 		return scopePublic, "", fmt.Errorf("invalid MCP resource URL %q", p.ResourceURL)
 	}
 	host := resource.Hostname()
-	switch {
-	case isLoopbackHost(host) || isLocalName(host):
+	switch classifyHost(host) {
+	case addrThisMachine:
 		return scopeLocal, host, nil
-	case isPrivateLiteral(host):
+	case addrPrivate:
 		return scopePrivate, host, nil
 	}
 	return scopePublic, host, nil
@@ -109,18 +109,18 @@ func (p EndpointPolicy) Validate(raw string) error {
 	if err != nil {
 		return err
 	}
-	host := u.Hostname()
+	class := classifyHost(u.Hostname())
 	switch {
 	case scope == scopeLocal:
 		// A local resource may use anything ValidateSecureURL accepts.
 		return nil
-	case isLoopbackHost(host) || isLocalName(host):
+	case class == addrThisMachine:
 		return fmt.Errorf("URL %q is on this machine, but the MCP resource %q is not: refusing a loopback OAuth endpoint", raw, Origin(p.ResourceURL))
 	case scope == scopePrivate:
 		// A resource on the local network may use an authorization server
 		// there too.
 		return nil
-	case isPrivateLiteral(host):
+	case class == addrPrivate:
 		return fmt.Errorf("URL %q is a private or link-local address, but the MCP resource %q is public: refusing the OAuth endpoint", raw, Origin(p.ResourceURL))
 	}
 	return nil
@@ -128,16 +128,22 @@ func (p EndpointPolicy) Validate(raw string) error {
 
 // guardsDial reports whether a connection made for u must have its
 // resolved address checked: not for a local resource, an origin the
-// operator configured, or the resource's own host.
+// operator configured, or the resource's own origin (scheme, host and
+// port: LeanProxy already talks to that one). Another port of the
+// resource's host is checked like any other host.
 func (p EndpointPolicy) guardsDial(u *url.URL) bool {
 	if p.ResourceURL == "" || u == nil || p.trusts(u) {
 		return false
 	}
-	scope, host, err := p.scope()
+	scope, _, err := p.scope()
 	if err != nil {
 		return true
 	}
-	return scope != scopeLocal && !strings.EqualFold(canonicalHost(host), canonicalHost(u.Hostname()))
+	if scope == scopeLocal {
+		return false
+	}
+	resource, err := url.Parse(p.ResourceURL)
+	return err != nil || !sameOrigin(resource, u)
 }
 
 // CheckDialAddress is the connect-time half of the policy: address is the
@@ -164,10 +170,11 @@ func (p EndpointPolicy) CheckDialAddress(address string) error {
 	if !ok {
 		return fmt.Errorf("refusing OAuth connection to %q: not an IP address", address)
 	}
+	class := classifyAddr(addr)
 	switch {
-	case addr.IsLoopback():
+	case class == addrThisMachine:
 		return fmt.Errorf("refusing OAuth connection to %s: the name resolves to this machine, but the MCP resource %q is not on it", addr, Origin(p.ResourceURL))
-	case scope == scopePublic && isPrivateAddr(addr):
+	case scope == scopePublic && class == addrPrivate:
 		return fmt.Errorf("refusing OAuth connection to %s: the name resolves to a private or link-local address, but the MCP resource %q is public", addr, Origin(p.ResourceURL))
 	}
 	return nil
@@ -284,38 +291,78 @@ func isLocalName(host string) bool {
 	return host == "localhost" || strings.HasSuffix(host, ".localhost")
 }
 
+// addrClass is where an address leads.
+type addrClass int
+
+const (
+	addrPublic      addrClass = iota // publicly routable, or a host name
+	addrPrivate                      // the local network
+	addrThisMachine                  // this machine
+)
+
 var (
 	// cgnat is the shared address space of RFC 6598, not routed publicly.
 	cgnat = netip.MustParsePrefix("100.64.0.0/10")
-	// thisNetwork is 0.0.0.0/8: "this host on this network".
+	// thisNetwork is 0.0.0.0/8: "this host on this network". Connecting
+	// to 0.0.0.0 reaches the machine itself on most systems.
 	thisNetwork = netip.MustParsePrefix("0.0.0.0/8")
 	// reserved is 240.0.0.0/4, which includes the broadcast address.
 	reserved = netip.MustParsePrefix("240.0.0.0/4")
-	// nat64 is the well-known prefix whose last 32 bits are an IPv4 address.
-	nat64 = netip.MustParsePrefix("64:ff9b::/96")
+	// IPv6 ranges that carry an IPv4 address: the two NAT64 prefixes
+	// (RFC 6052, RFC 8215), 6to4 (RFC 3056) and the deprecated
+	// IPv4-compatible form (::a.b.c.d).
+	nat64      = netip.MustParsePrefix("64:ff9b::/96")
+	nat64Local = netip.MustParsePrefix("64:ff9b:1::/48")
+	sixToFour  = netip.MustParsePrefix("2002::/16")
+	v4Compat   = netip.MustParsePrefix("::/96")
+	// siteLocal is the deprecated fec0::/10, still private where routed.
+	siteLocal = netip.MustParsePrefix("fec0::/10")
 )
 
-// isPrivateAddr reports whether addr (unmapped, see hostAddr) is not
-// publicly routable: private (RFC 1918, fc00::/7), link-local (which
-// includes the cloud metadata address 169.254.169.254), CGNAT, "this
-// network", reserved, unspecified or multicast, or the NAT64 form of one
-// of those or of loopback. Loopback itself is the caller's to handle.
-func isPrivateAddr(addr netip.Addr) bool {
-	if nat64.Contains(addr) {
-		b := addr.As16()
-		v4 := netip.AddrFrom4([4]byte{b[12], b[13], b[14], b[15]})
-		return v4.IsLoopback() || isPrivateAddr(v4)
+// classifyAddr is the one classifier of both halves of the policy (the
+// URL and the address connected to). The zone is dropped, an IPv4-mapped
+// address is unmapped, and an IPv6 address that embeds an IPv4 address
+// is classified as the address it leads to.
+func classifyAddr(addr netip.Addr) addrClass {
+	addr = addr.WithZone("").Unmap()
+	if addr.IsLoopback() || addr.IsUnspecified() || thisNetwork.Contains(addr) {
+		return addrThisMachine
 	}
-	return addr.IsPrivate() || addr.IsLinkLocalUnicast() || addr.IsLinkLocalMulticast() ||
-		addr.IsInterfaceLocalMulticast() || addr.IsMulticast() || addr.IsUnspecified() ||
-		cgnat.Contains(addr) || thisNetwork.Contains(addr) || reserved.Contains(addr)
+	if addr.Is6() {
+		b := addr.As16()
+		switch {
+		case nat64.Contains(addr), v4Compat.Contains(addr):
+			return classifyEmbedded(b[12], b[13], b[14], b[15])
+		case sixToFour.Contains(addr):
+			return classifyEmbedded(b[2], b[3], b[4], b[5])
+		case nat64Local.Contains(addr), siteLocal.Contains(addr):
+			// Local-use NAT64 has no fixed place for the IPv4 address.
+			return addrPrivate
+		}
+	}
+	if addr.IsPrivate() || addr.IsLinkLocalUnicast() || addr.IsLinkLocalMulticast() ||
+		addr.IsInterfaceLocalMulticast() || addr.IsMulticast() ||
+		cgnat.Contains(addr) || reserved.Contains(addr) {
+		return addrPrivate
+	}
+	return addrPublic
 }
 
-// isPrivateLiteral reports whether host is a literal IP address for which
-// isPrivateAddr is true.
-func isPrivateLiteral(host string) bool {
-	addr, ok := hostAddr(host)
-	return ok && isPrivateAddr(addr)
+func classifyEmbedded(a, b, c, d byte) addrClass {
+	return classifyAddr(netip.AddrFrom4([4]byte{a, b, c, d}))
+}
+
+// classifyHost classifies the host of a URL: a literal address by
+// classifyAddr, a name reserved for this machine as this machine, any
+// other name as public (see EndpointPolicy for the connect-time check).
+func classifyHost(host string) addrClass {
+	if isLocalName(host) {
+		return addrThisMachine
+	}
+	if addr, ok := hostAddr(host); ok {
+		return classifyAddr(addr)
+	}
+	return addrPublic
 }
 
 // ErrCrossOriginRedirect is returned by SameOriginRedirectPolicy.

@@ -317,6 +317,11 @@ func ValidateSecureURL(raw string) error {
 	if err != nil || u.Host == "" || u.Hostname() == "" || u.User != nil || u.Fragment != "" || u.RawFragment != "" {
 		return fmt.Errorf("invalid absolute URL %q", raw)
 	}
+	if !isASCII(u.Hostname()) {
+		// net/http maps a Unicode host with IDNA before it connects: what
+		// is validated here must be the host that is contacted.
+		return fmt.Errorf("URL %q has a non-ASCII host: write it in its ASCII (punycode, xn--) form", raw)
+	}
 	if ambiguousNumericHost(u.Hostname()) {
 		// "127.1", "0x7f.0.0.1", "2130706433": an address to some parsers
 		// and a name to others.
@@ -560,4 +565,13 @@ func metadataHTTPClientFor(policy EndpointPolicy) *http.Client {
 			return nil
 		},
 	}
+}
+
+func isASCII(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] >= 0x80 {
+			return false
+		}
+	}
+	return true
 }
