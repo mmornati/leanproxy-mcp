@@ -18,6 +18,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/mmornati/leanproxy-mcp/internal/paths"
 	"github.com/mmornati/leanproxy-mcp/pkg/cache/embedder"
 	"github.com/mmornati/leanproxy-mcp/pkg/dashboard"
 	"github.com/mmornati/leanproxy-mcp/pkg/mcp"
@@ -43,16 +44,7 @@ func init() {
 	RootCmd.AddCommand(serverCmd)
 }
 
-func userConfigPath() string {
-	if path := os.Getenv("LEANPROXY_CONFIG"); path != "" {
-		return path
-	}
-	home := os.Getenv("HOME")
-	if home == "" {
-		home = os.Getenv("USERPROFILE")
-	}
-	return filepath.Join(home, ".config", "leanproxy_servers.yaml")
-}
+func userConfigPath() string { return paths.ConfigFile() }
 
 var addCmd = &cobra.Command{
 	Use:   "add <name> [command] [args...]",

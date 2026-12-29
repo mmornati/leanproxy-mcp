@@ -14,6 +14,7 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/mmornati/leanproxy-mcp/internal/paths"
 	"github.com/mmornati/leanproxy-mcp/internal/procinfo"
 	"github.com/mmornati/leanproxy-mcp/pkg/statusfile"
 )
@@ -106,7 +107,7 @@ func gatewayStatusDir(home string) string {
 	if home == "" {
 		return ""
 	}
-	return filepath.Join(home, ".config", "leanproxy", "status")
+	return paths.ConfigDir(home, "status")
 }
 
 // gatewayAt returns the gateway among all whose URL is the "ip:port" a

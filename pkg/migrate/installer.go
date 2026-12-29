@@ -10,6 +10,8 @@ import (
 	"sort"
 	"strings"
 	"time"
+
+	"github.com/mmornati/leanproxy-mcp/internal/paths"
 )
 
 // SimilarityLimit bounds the number of "did you mean" suggestions returned by
@@ -258,7 +260,7 @@ func (i *Installer) Install(ctx context.Context, entry CacheEntry, opts InstallO
 
 	path := i.ConfigPath
 	if path == "" {
-		path = defaultUserConfigPath()
+		path = paths.ConfigFile()
 	}
 
 	cfg, err := LoadConfig(ctx, path)
@@ -386,19 +388,6 @@ func SaveConfig(path string, cfg *Config) error {
 		return fmt.Errorf("installer: rename temp file: %w", err)
 	}
 	return nil
-}
-
-// defaultUserConfigPath returns the standard user config path used when no
-// override is supplied via the Installer. It mirrors userConfigPath in cmd/.
-func defaultUserConfigPath() string {
-	if p := os.Getenv("LEANPROXY_CONFIG"); p != "" {
-		return p
-	}
-	home, err := os.UserHomeDir()
-	if err != nil || home == "" {
-		return filepath.Join(".config", "leanproxy_servers.yaml")
-	}
-	return filepath.Join(home, ".config", "leanproxy_servers.yaml")
 }
 
 // buildServerConfig converts a CacheEntry into a ServerConfig that the rest of

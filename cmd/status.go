@@ -8,11 +8,11 @@ import (
 	"log/slog"
 	"os"
 	"os/signal"
-	"path/filepath"
 	"syscall"
 	"text/tabwriter"
 	"time"
 
+	"github.com/mmornati/leanproxy-mcp/internal/paths"
 	"github.com/mmornati/leanproxy-mcp/pkg/migrate"
 	"github.com/mmornati/leanproxy-mcp/pkg/pool"
 	"github.com/mmornati/leanproxy-mcp/pkg/registry"
@@ -84,14 +84,7 @@ func statusConfigPath() string {
 	if path := statusFlags.config; path != "" {
 		return path
 	}
-	if path := os.Getenv("LEANPROXY_CONFIG"); path != "" {
-		return path
-	}
-	home := os.Getenv("HOME")
-	if home == "" {
-		home = os.Getenv("USERPROFILE")
-	}
-	return filepath.Join(home, ".config", "leanproxy_servers.yaml")
+	return paths.ConfigFile()
 }
 
 func getRunningStatusList() utils.ServerStatusList {

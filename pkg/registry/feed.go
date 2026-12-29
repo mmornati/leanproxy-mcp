@@ -12,6 +12,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/mmornati/leanproxy-mcp/internal/paths"
 	"github.com/mmornati/leanproxy-mcp/pkg/registry/mcpregistry"
 	"github.com/mmornati/leanproxy-mcp/pkg/utils"
 )
@@ -335,5 +336,5 @@ func LeanProxyDir() (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("home directory: %w", err)
 	}
-	return filepath.Join(home, ".leanproxy"), nil
+	return paths.StateDir(home), nil
 }

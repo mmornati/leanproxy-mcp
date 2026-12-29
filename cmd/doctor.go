@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/mmornati/leanproxy-mcp/internal/paths"
 	"github.com/mmornati/leanproxy-mcp/pkg/bouncer/injection"
 	"github.com/mmornati/leanproxy-mcp/pkg/migrate"
 	"github.com/mmornati/leanproxy-mcp/pkg/pool"
@@ -77,7 +78,7 @@ func configDir() string {
 		if err != nil {
 			return ""
 		}
-		configPath = filepath.Join(home, ".config", "leanproxy_servers.yaml")
+		configPath = paths.ConfigFileIn(home)
 	}
 	return configPath
 }
@@ -146,8 +147,7 @@ func runSecurityDiagnostic(w io.Writer, jsonOut, markdownOut bool) int {
 	}
 	fmt.Fprintln(w)
 
-	leanproxyDir := filepath.Join(home, ".leanproxy")
-	qDir := filepath.Join(leanproxyDir, "quarantine")
+	qDir := paths.StateDir(home, "quarantine")
 	fmt.Fprintln(w, "## Quarantine Status")
 	fmt.Fprintln(w)
 	qFiles, globErr := filepath.Glob(filepath.Join(qDir, "*.json"))

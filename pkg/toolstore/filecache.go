@@ -5,10 +5,11 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
-	"os/user"
 	"path/filepath"
 	"sync"
 	"time"
+
+	"github.com/mmornati/leanproxy-mcp/internal/paths"
 )
 
 const CacheValidDuration = 24 * time.Hour
@@ -70,15 +71,11 @@ func DefaultCacheDir() (string, error) {
 	if dir := os.Getenv(CacheDirEnv); dir != "" {
 		return dir, nil
 	}
-	home, err := os.UserHomeDir()
-	if err != nil || home == "" {
-		usr, uerr := user.Current()
-		if uerr != nil {
-			return "", fmt.Errorf("toolstore: get user home dir: %w", uerr)
-		}
-		home = usr.HomeDir
+	home, err := paths.Home()
+	if err != nil {
+		return "", fmt.Errorf("toolstore: get user home dir: %w", err)
 	}
-	return filepath.Join(home, ".config", "leanproxy", "toolcache"), nil
+	return paths.ConfigDir(home, "toolcache"), nil
 }
 
 func newFileCacheWithDir(logger *slog.Logger, cacheDir string) (*FileCache, error) {

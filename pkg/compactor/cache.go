@@ -12,6 +12,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/mmornati/leanproxy-mcp/internal/paths"
 )
 
 type Cache interface {
@@ -37,7 +39,7 @@ func NewFileCache(cacheDir string, logger *slog.Logger) (*FileCache, error) {
 		if err != nil {
 			return nil, fmt.Errorf("compactor: get user home dir: %w", err)
 		}
-		cacheDir = filepath.Join(usr.HomeDir, ".config", "leanproxy", "distilled")
+		cacheDir = paths.ConfigDir(usr.HomeDir, "distilled")
 	}
 
 	if err := os.MkdirAll(cacheDir, 0700); err != nil {
