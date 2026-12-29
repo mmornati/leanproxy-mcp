@@ -759,7 +759,15 @@ func validateBouncerPatterns(cfg *bouncer.Config) error {
 	return nil
 }
 
+// LoadConfig reads and validates the config file at path. Keys it does not
+// know, or no longer supports, are reported in the log and ignored.
 func LoadConfig(ctx context.Context, path string) (*Config, error) {
+	return loadConfig(ctx, path, true)
+}
+
+// loadConfig is LoadConfig; warn is false for the check of a file that is
+// about to be written, whose unknown keys were already reported.
+func loadConfig(_ context.Context, path string, warn bool) (*Config, error) {
 	baseDir := filepath.Dir(filepath.Clean(path))
 	if err := utils.ValidatePath(path, baseDir); err != nil {
 		return nil, fmt.Errorf("path validation: %w", err)
@@ -778,7 +786,10 @@ func LoadConfig(ctx context.Context, path string) (*Config, error) {
 		return nil, fmt.Errorf("parse yaml: %w", err)
 	}
 
-	warnDeprecatedConfigKeys(data)
+	if warn {
+		warnDeprecatedConfigKeys(data)
+		warnUnknownConfigKeys(path, data)
+	}
 
 	if err := cfg.ResponseCache.Normalize(); err != nil {
 		return nil, fmt.Errorf("response_cache: %w", err)

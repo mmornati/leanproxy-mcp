@@ -62,7 +62,7 @@ func AppendServers(ctx context.Context, path string, servers []*ServerConfig) (b
 	if err != nil {
 		return false, fmt.Errorf("write config: %w", err)
 	}
-	if _, err := LoadConfig(ctx, tmpName); err != nil {
+	if _, err := loadConfig(ctx, tmpName, false); err != nil {
 		_ = os.Remove(tmpName)
 		if existed {
 			if _, prevErr := LoadConfig(ctx, path); prevErr != nil {
