@@ -3,9 +3,10 @@ package pool
 import (
 	"fmt"
 	"log/slog"
-	"regexp"
 	"sort"
 	"strings"
+
+	"github.com/mmornati/leanproxy-mcp/pkg/migrate"
 )
 
 // childEnvAllowlistNames are the exact environment variable names passed
@@ -56,8 +57,10 @@ func isAllowedEnvName(name string) bool {
 }
 
 // envVarRefPattern matches a "${VAR}" reference inside an explicit env
-// value, for expansion from the parent (proxy) environment.
-var envVarRefPattern = regexp.MustCompile(`\$\{([A-Za-z_][A-Za-z0-9_]*)\}`)
+// value, for expansion from the parent (proxy) environment. It is the
+// pattern the install-time checks on feed entries use (pkg/migrate): what
+// is expanded here is exactly what was shown and approved there.
+var envVarRefPattern = migrate.EnvRefPattern
 
 // knownServerEnvHint documents, for a handful of well-known first- and
 // third-party MCP server packages, which environment variables they

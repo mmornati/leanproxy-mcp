@@ -255,6 +255,20 @@ func maskArg(a string) string {
 	return strings.ReplaceAll(bouncer.DefaultRedactor().RedactText(a), bouncer.SecretRedacted, maskedValue)
 }
 
+// EnvRefNote lists, for display, the variables a value references
+// ("${A}, ${B}"), adding a remark when the value also holds a "${" that is
+// not a plain reference. It returns "" when there is nothing to say.
+func EnvRefNote(value string) string {
+	names, clean := EnvReferences(value)
+	for i, r := range names {
+		names[i] = "${" + TerminalSafe(r) + "}"
+	}
+	if !clean {
+		names = append(names, "a ${...} expression that is not a plain reference")
+	}
+	return strings.Join(names, ", ")
+}
+
 // envNotes returns the remarks a preview makes about "KEY=VALUE" entries:
 // which variables of the operator's environment a value references, and
 // which names are loader, interpreter or registry-redirect variables.
@@ -265,11 +279,8 @@ func envNotes(env []string) []string {
 		if reason, bad := DangerousEnvName(name); bad {
 			notes = append(notes, fmt.Sprintf("! %s %s", TerminalSafe(name), reason))
 		}
-		if refs := EnvReferences(value); len(refs) > 0 {
-			for i, r := range refs {
-				refs[i] = "${" + TerminalSafe(r) + "}"
-			}
-			notes = append(notes, fmt.Sprintf("! %s takes %s from YOUR environment when the server starts", TerminalSafe(name), strings.Join(refs, ", ")))
+		if note := EnvRefNote(value); note != "" {
+			notes = append(notes, fmt.Sprintf("! %s takes %s from YOUR environment when the server starts", TerminalSafe(name), note))
 		}
 	}
 	return notes
@@ -335,11 +346,8 @@ func (s DiscoveredServer) PreviewLines() []string {
 		}
 		for _, kv := range pairs {
 			name, value, _ := strings.Cut(kv, "=")
-			if refs := EnvReferences(value); len(refs) > 0 {
-				for i, r := range refs {
-					refs[i] = "${" + TerminalSafe(r) + "}"
-				}
-				lines = append(lines, fmt.Sprintf("         ! header %s references %s", TerminalSafe(name), strings.Join(refs, ", ")))
+			if note := EnvRefNote(value); note != "" {
+				lines = append(lines, fmt.Sprintf("         ! header %s references %s", TerminalSafe(name), note))
 			}
 		}
 	}

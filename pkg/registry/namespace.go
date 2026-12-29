@@ -11,6 +11,14 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
+// Namespace groups servers for display (`leanproxy-mcp namespace ...`).
+//
+// NOT AN ACCESS CONTROL. AllowedClients is parsed and printed, and
+// NamespaceManager.CheckAccess evaluates it, but nothing on the request
+// path calls CheckAccess: every client can call every tool of every
+// namespace whatever allowed_clients says. Restrict tools with the
+// `policy:` config block instead (pkg/policy), which is enforced on every
+// call.
 type Namespace struct {
 	Name           string                `yaml:"name"`
 	Description    string                `yaml:"description,omitempty"`
@@ -27,6 +35,8 @@ type NamespaceManager interface {
 	Load(ctx context.Context, r io.Reader) error
 	GetNamespace(ctx context.Context, name string) (*Namespace, error)
 	GetToolsForNamespace(ctx context.Context, ns string) ([]string, error)
+	// CheckAccess evaluates Namespace.AllowedClients. It is NOT called on
+	// the request path (see Namespace): it does not restrict anything.
 	CheckAccess(ctx context.Context, ns, clientID string) error
 	GetAllNamespaces(ctx context.Context) []*Namespace
 	GetServerNamespace(ctx context.Context, serverID string) (string, error)

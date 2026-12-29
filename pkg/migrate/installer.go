@@ -102,9 +102,9 @@ func IsAlreadyInstalled(err error) bool {
 }
 
 // LifecycleStopper is the narrow surface the installer needs from a server
-// lifecycle manager. The concrete *registry.LifecycleManager satisfies it via
-// its Stop method, but the installer accepts the interface so callers can
-// pass a fake in tests.
+// lifecycle manager. No production implementation exists today (cmd/add
+// passes nil: installs are config-only); the interface lets tests pass a
+// fake.
 type LifecycleStopper interface {
 	Stop(ctx context.Context, id string) error
 }

@@ -38,6 +38,16 @@ type ServerStats struct {
 	Load         float64
 }
 
+// ServerConfig describes how a registered server is started.
+type ServerConfig struct {
+	ID      string
+	Name    string
+	Command []string
+	Env     []string
+	Dir     string
+	Port    int
+}
+
 type ServerEntry struct {
 	ID             string
 	Config         *ServerConfig
