@@ -21,7 +21,7 @@ process that every client reaches by URL.
 | Upstream servers | One copy per session | One copy, shared |
 | Remote connections, OAuth sessions | One per session | One |
 | Status | One status file per process | One place: `status` and the dashboard |
-| Adding a server | Restart every client | Picked up in seconds, no restart |
+| Adding a server | Every proxy picks it up and starts its own copy | One proxy picks it up |
 
 ## Install the service
 
@@ -49,7 +49,9 @@ leanproxy-mcp server run --http 127.0.0.1:8765 \
 The service runs with the `PATH` of the shell that installed it, so the
 commands of your stdio servers (`npx`, `uvx`, `docker`, ...) resolve the
 way they do for you. Run `daemon install` again after changing your `PATH`
-or upgrading LeanProxy to a different location.
+or upgrading LeanProxy to a different location. After an upgrade in place
+(`brew upgrade`), run `leanproxy-mcp daemon restart`: until then the old
+version keeps running.
 
 Each endpoint has its own bearer token, in a file created on first start
 with mode `0600`: `~/.config/leanproxy/serve.token` for the MCP endpoint
@@ -99,8 +101,8 @@ client shares the gateway's servers with every other client. It finds the
 gateway and its token by itself (`--url` and `--token-file` override
 them), and if the gateway restarts it initializes again on the next
 request. When no gateway runs and the service is not installed, it starts
-one: see [Without a service](#without-a-service-start-on-demand). All the checks (redaction, policy, pinning) still happen in the
-gateway.
+one: see [Without a service](#without-a-service-start-on-demand). All the
+checks (redaction, policy, pinning) still happen in the gateway.
 
 Remove the old `server run --stdio` entry from each client, or that client
 keeps starting its own proxy. `leanproxy-mcp daemon status` tells you when
@@ -173,6 +175,34 @@ service manager already restarts it), so the two modes do not mix: run
 `leanproxy-mcp daemon uninstall` to switch to on-demand start. The
 gateway's log is the same in both modes, `~/.leanproxy/logs/daemon.log`.
 
+## How `connect` checks the gateway
+
+The token gives access to every upstream server, so `connect` does not send
+it to whatever program happens to listen on the gateway's port. First it
+sends a random challenge; only a program that knows the token can answer it.
+A program that cannot gets neither the token nor any request. The check
+applies to a gateway on this machine reached over plain HTTP.
+
+When the check fails, `connect` looks at what the gateway recorded about
+itself in the status directory. What you see, and what to do:
+
+| Situation | What `connect` does | What to do |
+|---|---|---|
+| The gateway is from a release before v1.5 | Connects, and logs a warning | `leanproxy-mcp daemon restart`, or stop the gateway and let `connect` start it again |
+| No gateway of yours is recorded at that address | Refuses | See what uses the port. Stop it, or move the gateway. If it is a gateway, restart it |
+| Your gateway is recorded there, but something else answers | Refuses | Another program took the port: stop it |
+| The token of `connect` is not the gateway's | Refuses | Compare `$LEANPROXY_SERVE_TOKEN` and `~/.config/leanproxy/serve.token` with what the gateway uses |
+| The gateway now runs with `--no-auth`, and `connect` was started before | Refuses | Restart the MCP client |
+| The gateway has allowed hosts (`--http-allowed-hosts`), so it is meant to be behind a proxy | Refuses | `leanproxy-mcp connect --url https://...` through that proxy, or run the gateway without allowed hosts |
+| The gateway is reached on a network address of this machine | Refuses | Use `127.0.0.1`, or an https proxy |
+
+For a gateway on **another machine**, use `https`. With a plain `http` URL
+`connect` only logs a warning: the token then crosses the network in clear
+text. `connect` never follows a redirect.
+
+If you set `LEANPROXY_STATUS_DIR` for the gateway, set it for `connect` too:
+otherwise it finds no recorded gateway.
+
 ## Hot reload of the server list
 
 A running proxy watches its config file (every 2 seconds) and applies
@@ -195,9 +225,11 @@ proxy (`daemon restart`) after changing those.
 
 ## The admin dashboard
 
-`leanproxy-mcp daemon open` opens it. On a proxy you start yourself, pass
-`--dashboard-bind 127.0.0.1:9090` (see [Web Dashboard](dashboard.md) for
-the flags and the usage figures).
+`leanproxy-mcp daemon open` opens it, signed in. The sign-in belongs to that
+browser tab and lasts 12 hours, or until the proxy restarts; run the command
+again to sign in again. On a proxy you start yourself, pass
+`--dashboard-bind 127.0.0.1:9090` (see [Web Dashboard](dashboard.md) for the
+flags, [signing in](dashboard.md#signing-in) and the usage figures).
 
 ![The Servers section: five servers with a status dot, a one-line diagnosis, tool, call and error counts and average latency. The row of a server whose authentication was refused is open and shows its last error with Reconnect, Disable and Remove buttons.](assets/screenshots/admin-servers-light.png#only-light){ loading=lazy }
 ![The Servers section: five servers with a status dot, a one-line diagnosis, tool, call and error counts and average latency. The row of a server whose authentication was refused is open and shows its last error with Reconnect, Disable and Remove buttons.](assets/screenshots/admin-servers-dark.png#only-dark){ loading=lazy }
@@ -220,8 +252,8 @@ values and environment variables are never displayed.
 
 A dashboard **without a token** can be read by any process on the machine,
 so it shows less: states, counters and the fixed diagnoses ("Up",
-"Authentication refused", ...), but no raw error text, no stderr lines and
-no call error messages. Those need a token.
+"Authentication refused", ...), but no raw error text, no stderr lines, no
+call error messages and no detail of tool pinning events. Those need a token.
 
 ### Managing servers from the dashboard
 
@@ -268,16 +300,18 @@ leanproxy-mcp status --json
 
 `status` reads what the running proxies report about themselves and starts
 nothing. Each proxy writes its own status file
-(`~/.config/leanproxy/status/proxy-<pid>.json`), so several proxies no
-longer overwrite one another, and the file of a process that died is
-ignored and removed. With several proxies running, `status` says so and
+(`~/.config/leanproxy/status/proxy-<pid>.json`, or in
+`$LEANPROXY_STATUS_DIR`), and the file of a process that died is ignored and
+removed. With several proxies running, `status` says so and
 points at `daemon install`.
 
 ## Logs
 
 The gateway logs to `~/.leanproxy/logs/daemon.log`. Any `--log-file` is
-now rotated at 20 MiB with one backup (`<file>.1`), including when several
-proxies write to the same file. A server whose tool list cannot be
+rotated at 20 MiB with one backup (`<file>.1`), including when several
+proxies write to the same file. What the gateway prints before its log is
+open (a config error, for example) goes to `daemon.log.stderr` in the same
+directory, cut to 5 MiB when a gateway starts. A server whose tool list cannot be
 fetched is retried with a growing delay (30 s, 1 min, 2 min, ... up to
 10 min) and logged at `WARN` once, then at `DEBUG` while the same error
 repeats.
