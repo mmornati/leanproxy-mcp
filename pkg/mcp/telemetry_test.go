@@ -40,6 +40,8 @@ func TestTelemetryMiddleware_InvokeToolProducesServerAndClientSpans(t *testing.T
 	p.setTools("github", "get_file_contents")
 	h := NewHandler(p, nil)
 	h.Use(TelemetryMiddleware())
+	// The tool name is recorded once the server's tool list is known.
+	require.NoError(t, h.RefreshServerTools(context.Background(), "github"))
 
 	args, _ := json.Marshal(map[string]interface{}{
 		"server": "github",
