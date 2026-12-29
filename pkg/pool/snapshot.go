@@ -12,8 +12,6 @@ import (
 	"time"
 
 	"github.com/mark3labs/mcp-go/client"
-	"github.com/mmornati/leanproxy-mcp/pkg/migrate"
-	"github.com/mmornati/leanproxy-mcp/pkg/registry"
 )
 
 // ServerSnapshot is the runtime state of one upstream server, whatever its
@@ -201,124 +199,6 @@ func later(msgA string, atA time.Time, msgB string, atB time.Time) (string, time
 		return msgB, atB
 	}
 	return msgA, atA
-}
-
-// Snapshot returns the runtime state of the named server.
-func (p *UnifiedPool) Snapshot(name string) (ServerSnapshot, bool) {
-	snap := ServerSnapshot{Name: name}
-	switch p.resolveTransport(name) {
-	case transportStdio:
-		snap.Transport = "stdio"
-		snap.State, _ = p.stdioPool.GetServerState(name)
-		stats, _ := p.stdioPool.GetServerStats(name)
-		snap.Requests = stats.RequestCount
-		snap.Errors = stats.ErrorCount
-		snap.AvgLatencyMs = stats.AvgLatencyMs
-		snap.InFlight = stats.InFlight
-		snap.LastRequestAt = stats.LastRequestAt
-		snap.LastError = stats.LastError
-		snap.LastErrorAt = stats.LastErrorAt
-		snap.PID = stats.PID
-		snap.StartedAt = stats.StartedAt
-		snap.RestartCount = stats.RestartCount
-		snap.RecentStderr = p.stdioPool.ServerRecentStderr(name)
-		snap.applyInit(p.stdioPool.ServerInitializeResult(name))
-		// The stored initialize result outlives a crash; only a completed
-		// handshake of the current process counts.
-		snap.Initialized = p.stdioPool.IsServerMCPInitialized(name)
-	case transportHTTP:
-		snap.Transport = "http"
-		snap.State, _ = p.httpPool.GetServerState(name)
-		snap.applyInit(p.httpPool.ServerInitializeResult(name))
-		p.applyRemote(&snap, p.httpPool.connStatusOf(name))
-	case transportSSE:
-		snap.Transport = "sse"
-		snap.State, _ = p.ssePool.GetServerState(name)
-		snap.applyInit(p.ssePool.ServerInitializeResult(name))
-		p.applyRemote(&snap, p.ssePool.connStatusOf(name))
-	default:
-		return ServerSnapshot{}, false
-	}
-	return snap, true
-}
-
-func (p *UnifiedPool) applyRemote(snap *ServerSnapshot, conn *connStatus) {
-	calls := p.calls.get(snap.Name)
-	snap.Requests = calls.requests
-	snap.Errors = calls.errors
-	snap.InFlight = calls.inFlight
-	snap.LastRequestAt = calls.lastRequestAt
-	if calls.requests > 0 {
-		snap.AvgLatencyMs = float64(calls.totalLatency.Milliseconds()) / float64(calls.requests)
-	}
-	snap.LastError, snap.LastErrorAt = calls.lastErr, calls.lastErrAt
-	if conn != nil {
-		connErr, connErrAt, connectedAt := conn.snapshot()
-		snap.ConnectedAt = connectedAt
-		snap.LastError, snap.LastErrorAt = later(snap.LastError, snap.LastErrorAt, connErr, connErrAt)
-	}
-	// Only a live connection is "initialized": the stored result is that
-	// of the last successful one.
-	if snap.State != StateRunning {
-		snap.Initialized = false
-	}
-}
-
-// Snapshots returns the runtime state of every server, sorted by name.
-func (p *UnifiedPool) Snapshots() []ServerSnapshot {
-	names := p.ListServers()
-	sort.Strings(names)
-	out := make([]ServerSnapshot, 0, len(names))
-	for _, name := range names {
-		if snap, ok := p.Snapshot(name); ok {
-			out = append(out, snap)
-		}
-	}
-	return out
-}
-
-// StartServer adds a server to the pool that owns its transport. Starting
-// a name that is already in a pool is an error: remove it first.
-func (p *UnifiedPool) StartServer(ctx context.Context, config *migrate.ServerConfig) error {
-	if config == nil || config.Name == "" {
-		return fmt.Errorf("unified_pool: server name required")
-	}
-	if p.resolveTransport(config.Name) != transportNone {
-		return fmt.Errorf("unified_pool: server %s already exists", config.Name)
-	}
-	switch config.Transport {
-	case registry.TransportStdio:
-		if config.Stdio == nil {
-			return fmt.Errorf("unified_pool: server %s has no stdio block", config.Name)
-		}
-		return p.stdioPool.StartServer(ctx, config)
-	case registry.TransportHTTP:
-		return p.httpPool.StartServer(ctx, config)
-	case registry.TransportSSE:
-		if p.ssePool == nil {
-			return fmt.Errorf("unified_pool: no SSE pool for server %s", config.Name)
-		}
-		return p.ssePool.StartServer(ctx, config)
-	default:
-		return fmt.Errorf("unified_pool: server %s has unknown transport %q", config.Name, config.Transport)
-	}
-}
-
-// RemoveServer stops the named server and forgets it. In-flight calls to
-// it fail; later calls get "not found".
-func (p *UnifiedPool) RemoveServer(name string) error {
-	switch p.resolveTransport(name) {
-	case transportStdio:
-		return p.stdioPool.RemoveServer(name)
-	case transportHTTP:
-		p.calls.forget(name)
-		return p.httpPool.RemoveServer(name)
-	case transportSSE:
-		p.calls.forget(name)
-		return p.ssePool.RemoveServer(name)
-	default:
-		return fmt.Errorf("unified_pool: server %s not found", name)
-	}
 }
 
 // RemoveServer stops the named stdio server and removes it from the pool.
