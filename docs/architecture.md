@@ -43,12 +43,12 @@ graph LR
 | stdio | `server run --stdio` | `cmd/stdio_frontend.go` | One client per process. Newline-delimited JSON-RPC on stdin/stdout. Requests are handled concurrently (`server.max_concurrent_requests`). |
 | Streamable HTTP | `server run --http <addr>` | `pkg/streamhttp`, `cmd/http_frontend.go` | One shared local gateway at `/mcp` for many clients. Bearer token, Host/Origin checks, per-client sessions. |
 
-Both use the same `mcp.Handler` and the same middleware stages
-(`tracedMiddlewares` in `cmd/telemetry.go`), installed with `Handler.Use`.
+Both use the same `mcp.Handler` and the same middleware stages, assembled in
+one place (`Pipeline` in `pkg/mcp/pipeline.go`).
 
-`leanproxy-mcp connect` (`cmd/connect.go`, `pkg/bridge`) is not a third front
-end: it relays one client's stdin and stdout to a running HTTP gateway, and
-starts that gateway when none runs. It has no pipeline of its own.
+`leanproxy-mcp connect` (`cmd/connect.go`, `pkg/bridge`, `internal/gateway`) is
+not a third front end: it relays one client's stdin and stdout to a running
+HTTP gateway, and starts that gateway when none runs. It has no pipeline of its own.
 `leanproxy-mcp daemon` (`cmd/daemon.go`) installs the HTTP gateway as a user
 service. See [Shared Gateway](shared-gateway.md).
 
@@ -57,7 +57,7 @@ service. See [Shared Gateway](shared-gateway.md).
 Each middleware can change the request, answer it directly, or change the
 response. The first stage in the list is the outermost: it sees the request
 first and the response last. The order below is the one registered in
-`cmd/server.go` (`tracedMiddlewares`, then `installCodeMode`):
+`pkg/mcp/pipeline.go`; `cmd/server.go` then adds code mode:
 
 ```mermaid
 flowchart TB
@@ -223,7 +223,10 @@ leanproxy-mcp/
 ├── cmd/                 # Cobra commands: server run, connect, daemon, report, doctor,
 │                        # policy, tools pins, marketplace, migrate, bouncer, status, ...
 ├── internal/
+│   ├── atomicfile/      # Replaces a small private file in one step
+│   ├── gateway/         # Starts the shared gateway once, and checks that it is ours
 │   ├── logx/            # Payload logging helpers
+│   ├── paths/           # Where the config, state and token files live
 │   ├── procinfo/        # Tells a process from a later one with the same pid
 │   ├── stdioserver/     # JSON-RPC loop shared by the first-party servers
 │   └── version/         # Build version information
@@ -234,7 +237,7 @@ leanproxy-mcp/
 │   │   ├── governor/    # Response governor internals (truncation, spill store)
 │   │   └── responsecache/
 │   ├── streamhttp/      # Streamable HTTP front end
-│   ├── bridge/          # Relay behind `connect`, and its check of the gateway
+│   ├── bridge/          # Relay behind `connect`, and the challenge it sends
 │   ├── httpsec/         # Host/Origin checks, bearer tokens, security headers
 │   ├── pool/            # Upstream connections: stdio, HTTP, SSE, sandbox, reconnect
 │   ├── oauthstore/      # OAuth tokens (SQLite)
