@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"net"
 	"os"
+	"path/filepath"
 	"syscall"
 	"testing"
 	"time"
@@ -162,15 +163,19 @@ func TestStopEscalatesSIGKILLForSIGTERMIgnoringProcess(t *testing.T) {
 		t.Skip("skipping process-based test in short mode")
 	}
 	const grace = time.Second
-	cfg := echoServerConfig("test-stubborn", "GO_HELPER_IGNORE_SIGTERM=1")
+	ready := filepath.Join(t.TempDir(), "ready")
+	cfg := echoServerConfig("test-stubborn", "GO_HELPER_IGNORE_SIGTERM=1", "GO_HELPER_READY_FILE="+ready)
 	cfg.StopGracePeriod = grace
 	server := newServerV2("test-stubborn", cfg, slog.Default())
 	require.NoError(t, server.spawn(context.Background()))
 
-	// Give the child time to install its SIGTERM handler; a SIGTERM delivered
-	// during process boot would hit the default disposition and kill it,
-	// defeating the purpose of the test.
-	time.Sleep(500 * time.Millisecond)
+	// Wait until the child says it ignores SIGTERM; one delivered during
+	// process boot would hit the default disposition and kill it, defeating
+	// the purpose of the test.
+	require.Eventually(t, func() bool {
+		_, err := os.Stat(ready)
+		return err == nil
+	}, 30*time.Second, 10*time.Millisecond, "the child never got to ignore SIGTERM")
 
 	start := time.Now()
 	done := make(chan error, 1)
