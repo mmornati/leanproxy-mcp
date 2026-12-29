@@ -18,9 +18,17 @@ func useUsageStore(t *testing.T) *usage.Store {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// Under usageLiveMu: the summary goroutine an earlier test's endpoints
+	// started may still be reading usageStore.
+	usageLiveMu.Lock()
 	prev, prevID := usageStore, usageSessionID
 	usageStore, usageSessionID = store, "test-session"
-	t.Cleanup(func() { usageStore, usageSessionID = prev, prevID })
+	usageLiveMu.Unlock()
+	t.Cleanup(func() {
+		usageLiveMu.Lock()
+		usageStore, usageSessionID = prev, prevID
+		usageLiveMu.Unlock()
+	})
 	return store
 }
 

@@ -14,6 +14,7 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/mmornati/leanproxy-mcp/internal/procinfo"
 	"github.com/mmornati/leanproxy-mcp/pkg/statusfile"
 )
 
@@ -38,15 +39,17 @@ func challengeState(serves bool) string {
 //     else can write them;
 //   - the process is one this user can signal: a pid that exists but
 //     belongs to someone else (EPERM) is not our gateway, the pid of a
-//     gateway that died was reused.
+//     gateway that died was reused;
+//   - the process is the one that wrote the file (same start time), when
+//     the file says which.
 //
 // Another program on the machine cannot produce such a file, and a file
 // left by a dead gateway does not count.
 func ownGateways(home string) []statusfile.StatusInfo {
-	if home == "" {
+	dir := gatewayStatusDir(home)
+	if dir == "" {
 		return nil
 	}
-	dir := filepath.Join(home, ".config", "leanproxy", "status")
 	if info, err := os.Lstat(dir); err != nil || !info.IsDir() || !ownedOnlyByUs(info) {
 		return nil
 	}
@@ -72,9 +75,38 @@ func ownGateways(home string) []statusfile.StatusInfo {
 		if json.Unmarshal(data, &status) != nil || status.HTTP == nil || status.PID <= 0 || !ownLiveProcess(status.PID) {
 			continue
 		}
+		// A live process of ours with that pid is not enough: the pid of a
+		// gateway that died may now be any other program of this user,
+		// which could listen on the dead gateway's port. The file names
+		// the very process that wrote it (pid and start time); files of
+		// releases before that record carry no start time and are judged
+		// on the pid alone, as before.
+		if status.ProcStart != "" {
+			if same, unknown := procinfo.Same(status.PID, status.ProcStart); !same && !unknown {
+				continue
+			}
+		}
 		out = append(out, status)
 	}
 	return out
+}
+
+// gatewayStatusDir is the directory the gateways of this user write their
+// status files to: the one LEANPROXY_STATUS_DIR names when it is set (a
+// gateway started by this connect inherits it), else the default one under
+// home.
+func gatewayStatusDir(home string) string {
+	if os.Getenv(statusfile.DirEnv) != "" {
+		dir, err := statusfile.Dir()
+		if err != nil {
+			return ""
+		}
+		return dir
+	}
+	if home == "" {
+		return ""
+	}
+	return filepath.Join(home, ".config", "leanproxy", "status")
 }
 
 // gatewayAt returns the gateway among all whose URL is the "ip:port" a
