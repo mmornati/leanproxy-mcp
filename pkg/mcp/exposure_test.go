@@ -351,8 +351,10 @@ func TestExposure_ListChangedNotifiesListingSessionsOnly(t *testing.T) {
 
 	e := newExposureEnv(t, nil, "", nil)
 	ctx, cancel := context.WithCancel(context.Background())
-	t.Cleanup(cancel)
-	go e.h.watchExposure(ctx)
+	watchDone := make(chan struct{})
+	go func() { defer close(watchDone); e.h.watchExposure(ctx) }()
+	// The watcher reads the intervals restored above: let it end first.
+	t.Cleanup(func() { cancel(); <-watchDone })
 	e.h.refreshMu.Lock()
 	e.h.bgCtx = ctx
 	e.h.refreshMu.Unlock()
@@ -366,18 +368,25 @@ func TestExposure_ListChangedNotifiesListingSessionsOnly(t *testing.T) {
 	e.mp.tools["slack"] = append(append([]Tool(nil), e.mp.tools["slack"]...), Tool{Name: "slack_list_channels", InputSchema: json.RawMessage(`{"type":"object"}`)})
 	e.mu.Unlock()
 	require.NoError(t, e.h.RefreshServerTools(context.Background(), "slack"))
-	require.Eventually(t, func() bool { return len(e.notesOf(cc)) == 1 }, 5*time.Second, 5*time.Millisecond)
-	assert.Equal(t, []string{NotificationToolsListChanged}, e.notesOf(cc))
+	require.Eventually(t, func() bool { return len(e.notesOf(cc)) >= 1 }, 5*time.Second, 5*time.Millisecond)
+	// The periodic comparison may see the change just before the refresh
+	// reports it: the client is then told twice, which is harmless.
+	time.Sleep(100 * time.Millisecond)
+	told := len(e.notesOf(cc))
+	assert.LessOrEqual(t, told, 2)
+	for _, n := range e.notesOf(cc) {
+		assert.Equal(t, NotificationToolsListChanged, n)
+	}
 
 	// The same list again: no notification.
 	require.NoError(t, e.h.RefreshServerTools(context.Background(), "slack"))
 	time.Sleep(100 * time.Millisecond)
-	assert.Len(t, e.notesOf(cc), 1)
+	assert.Len(t, e.notesOf(cc), told)
 
 	// A visibility change no refresh reports (the policy view changes
 	// under the watcher): caught by the periodic comparison.
 	e.pol.Set(policy.MustCompile(&policy.Config{Rules: []policy.Rule{{Match: "slack.*", Action: policy.ActionDeny}}}))
-	require.Eventually(t, func() bool { return len(e.notesOf(cc)) == 2 }, 5*time.Second, 5*time.Millisecond)
+	require.Eventually(t, func() bool { return len(e.notesOf(cc)) > told }, 5*time.Second, 5*time.Millisecond)
 	assert.Empty(t, e.notesOf(other), "a router session never gets tools/list_changed")
 }
 
