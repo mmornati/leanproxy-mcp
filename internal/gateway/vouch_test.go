@@ -1,4 +1,4 @@
-package cmd
+package gateway
 
 import (
 	"context"
@@ -30,16 +30,16 @@ func TestGatewayVoucher(t *testing.T) {
 		{"older gateway, localhost", gw("http://localhost:8765/mcp", true, ""), "[::1]:8765", ""},
 		{"older gateway on every address", gw("http://0.0.0.0:8765/mcp", true, ""), "192.168.1.4:8765", ""},
 		// The downgrade: the gateway proves itself, what answers does not.
-		{"proof on", gw("http://127.0.0.1:8765/mcp", true, challengeOn), "127.0.0.1:8765", "another program is answering"},
-		{"proof off, behind a proxy", gw("http://127.0.0.1:8765/mcp", true, challengeOff, "mcp.example.com"), "127.0.0.1:8765", "--http-allowed-hosts"},
-		{"proof off, no authentication", gw("http://127.0.0.1:8765/mcp", false, challengeOff), "127.0.0.1:8765", "without authentication"},
-		{"proof off, not loopback", gw("http://192.168.1.4:8765/mcp", true, challengeOff), "192.168.1.4:8765", "not a loopback address"},
+		{"proof on", gw("http://127.0.0.1:8765/mcp", true, ChallengeOn), "127.0.0.1:8765", "another program is answering"},
+		{"proof off, behind a proxy", gw("http://127.0.0.1:8765/mcp", true, ChallengeOff, "mcp.example.com"), "127.0.0.1:8765", "--http-allowed-hosts"},
+		{"proof off, no authentication", gw("http://127.0.0.1:8765/mcp", false, ChallengeOff), "127.0.0.1:8765", "without authentication"},
+		{"proof off, not loopback", gw("http://192.168.1.4:8765/mcp", true, ChallengeOff), "192.168.1.4:8765", "not a loopback address"},
 		{"another port", gw("http://127.0.0.1:8766/mcp", true, ""), "127.0.0.1:8765", "no running LeanProxy gateway of yours is recorded at 127.0.0.1:8765"},
 		{"another address", gw("http://127.0.0.2:8765/mcp", true, ""), "127.0.0.1:8765", "no running LeanProxy gateway"},
 		{"no gateway", func() []statusfile.StatusInfo { return nil }, "127.0.0.1:8765", "no running LeanProxy gateway"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			err := gatewayVoucher(tc.own)(context.Background(), tc.addr)
+			err := Voucher(tc.own)(context.Background(), tc.addr)
 			if tc.wantErr == "" {
 				if err != nil {
 					t.Fatal(err)
@@ -67,8 +67,8 @@ func TestGatewayWithoutAuth(t *testing.T) {
 		"http://10.0.0.1:8765/mcp":   false, // another machine
 		"https://127.0.0.1:8765/mcp": false,
 	} {
-		if got := gatewayWithoutAuth(all, endpoint); got != want {
-			t.Errorf("gatewayWithoutAuth(%q) = %v", endpoint, got)
+		if got := WithoutAuth(all, endpoint); got != want {
+			t.Errorf("WithoutAuth(%q) = %v", endpoint, got)
 		}
 	}
 }
@@ -97,7 +97,7 @@ func TestOwnGateways(t *testing.T) {
 	}
 	pids := func() []int {
 		var out []int
-		for _, g := range ownGateways(home) {
+		for _, g := range Own(home) {
 			out = append(out, g.PID)
 		}
 		return out

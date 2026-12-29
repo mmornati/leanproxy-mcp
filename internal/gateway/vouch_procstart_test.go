@@ -1,4 +1,4 @@
-package cmd
+package gateway
 
 import (
 	"encoding/json"
@@ -32,7 +32,7 @@ func TestOwnGatewaysChecksTheProcessStartAndTheStatusDir(t *testing.T) {
 			t.Fatal(err)
 		}
 		data, _ := json.Marshal(statusfile.StatusInfo{PID: os.Getpid(), ProcStart: start,
-			HTTP: &statusfile.HTTPFrontendStatus{URL: "http://127.0.0.1:8765/mcp", Auth: true, Challenge: challengeOn}})
+			HTTP: &statusfile.HTTPFrontendStatus{URL: "http://127.0.0.1:8765/mcp", Auth: true, Challenge: ChallengeOn}})
 		if err := os.WriteFile(filepath.Join(dir, "proxy-1.json"), data, 0o600); err != nil {
 			t.Fatal(err)
 		}
@@ -42,31 +42,31 @@ func TestOwnGatewaysChecksTheProcessStartAndTheStatusDir(t *testing.T) {
 	home := t.TempDir()
 	dir := filepath.Join(home, ".config", "leanproxy", "status")
 	write(dir, token)
-	got := ownGateways(home)
-	if len(got) != 1 || got[0].HTTP.Challenge != challengeOn || got[0].ProcStart != token {
+	got := Own(home)
+	if len(got) != 1 || got[0].HTTP.Challenge != ChallengeOn || got[0].ProcStart != token {
 		t.Fatalf("the gateway that wrote the file is not listed with its proof and start time: %+v", got)
 	}
 	write(dir, "another-process-had-this-pid")
-	if got := ownGateways(home); len(got) != 0 {
+	if got := Own(home); len(got) != 0 {
 		t.Fatalf("a file written by another process with the same pid was accepted: %+v", got)
 	}
 	// A file of a release before the start time was recorded: pid only.
 	write(dir, "")
-	if got := ownGateways(home); len(got) != 1 {
+	if got := Own(home); len(got) != 1 {
 		t.Fatalf("a file without a start time was rejected: %+v", got)
 	}
 
 	// With LEANPROXY_STATUS_DIR the default directory is not looked at.
 	custom := filepath.Join(t.TempDir(), "status")
 	t.Setenv(statusfile.DirEnv, custom)
-	if got := ownGateways(home); len(got) != 0 {
+	if got := Own(home); len(got) != 0 {
 		t.Fatalf("the default directory was read although %s is set: %+v", statusfile.DirEnv, got)
 	}
 	write(custom, token)
-	if got := ownGateways(home); len(got) != 1 {
+	if got := Own(home); len(got) != 1 {
 		t.Fatalf("the gateway recorded under %s is not listed: %+v", statusfile.DirEnv, got)
 	}
-	if got := ownGateways(""); len(got) != 1 {
+	if got := Own(""); len(got) != 1 {
 		t.Fatalf("%s must be enough without a home directory: %+v", statusfile.DirEnv, got)
 	}
 }

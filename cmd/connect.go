@@ -14,6 +14,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/mmornati/leanproxy-mcp/internal/gateway"
 	"github.com/mmornati/leanproxy-mcp/pkg/bridge"
 	"github.com/mmornati/leanproxy-mcp/pkg/statusfile"
 	"github.com/mmornati/leanproxy-mcp/pkg/streamhttp"
@@ -117,7 +118,7 @@ func connectAutostart(noAutostart bool, endpoint string, serviceInstalled bool) 
 
 // newConnectStarter builds the starter of the gateway behind endpoint.
 // extraEnv is added to the gateway's environment.
-func newConnectStarter(endpoint, home string, idleExit time.Duration, dashboard string, extraEnv []string) (*gatewayStarter, error) {
+func newConnectStarter(endpoint, home string, idleExit time.Duration, dashboard string, extraEnv []string) (*gateway.Starter, error) {
 	if idleExit < 0 {
 		return nil, fmt.Errorf("--idle-exit must not be negative, got %s", idleExit)
 	}
@@ -150,14 +151,14 @@ func newConnectStarter(endpoint, home string, idleExit time.Duration, dashboard 
 		LogLevel:      "info",
 		Home:          home,
 	}
-	return &gatewayStarter{
-		addr:      u.Host,
-		lockPath:  filepath.Join(filepath.Dir(spec.TokenFile), gatewayLockName),
-		logFile:   spec.LogFile,
-		timeout:   gatewayStartTimeout,
-		poll:      gatewayStartPoll,
-		reachable: tcpReachable,
-		spawn:     func() (<-chan error, error) { return spawnGateway(spec, idleExit, extraEnv) },
+	return &gateway.Starter{
+		Addr:      u.Host,
+		LockPath:  filepath.Join(filepath.Dir(spec.TokenFile), gateway.LockName),
+		LogFile:   spec.LogFile,
+		Timeout:   gateway.StartTimeout,
+		Poll:      gateway.StartPoll,
+		Reachable: gateway.TCPReachable,
+		Spawn:     func() (<-chan error, error) { return spawnGateway(spec, idleExit, extraEnv) },
 	}, nil
 }
 
@@ -179,12 +180,12 @@ func runConnect(cmd *cobra.Command, args []string) error {
 	if err != nil {
 		return err
 	}
-	if token != "" && gatewayWithoutAuth(ownGateways(home), endpoint) {
+	if token != "" && gateway.WithoutAuth(gateway.Own(home), endpoint) {
 		// Nothing to authenticate to, so nothing to send or to protect.
 		slog.Info("the gateway runs without authentication: the token is not used", "url", endpoint)
 		token = ""
 	}
-	opts := bridge.Options{URL: endpoint, Token: token, Unproven: gatewayVoucher(func() []statusfile.StatusInfo { return ownGateways(home) })}
+	opts := bridge.Options{URL: endpoint, Token: token, Unproven: gateway.Voucher(func() []statusfile.StatusInfo { return gateway.Own(home) })}
 	if bridge.TokenInCleartext(endpoint, token) {
 		// Not refused: a tunnel or a trusted network may be in between,
 		// and it worked before. But it must be said.
@@ -201,7 +202,7 @@ func runConnect(cmd *cobra.Command, args []string) error {
 		if err != nil {
 			return err
 		}
-		opts.Wake = starter.ensure
+		opts.Wake = starter.Ensure
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
