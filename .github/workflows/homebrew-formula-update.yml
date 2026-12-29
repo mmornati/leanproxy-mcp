@@ -22,7 +22,7 @@ jobs:
       attestations: read     # gh attestation verify
     steps:
       - name: Checkout
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       # The version ends up in a shell script, in URLs and in the Ruby
       # formula: it comes in through the environment (never pasted into the
@@ -167,7 +167,7 @@ jobs:
           echo "Formula updated successfully"
 
       - name: Create Pull Request
-        uses: peter-evans/create-pull-request@c5a7806660adbe173f04e3e038b0ccdcd758773c # v6.1.0
+        uses: peter-evans/create-pull-request@e5b5aa8e18f676760a46ca8f5678522165749f77 # v8.1.5
         with:
           base: main
           commit-message: "chore(homebrew): update formula to v${{ steps.version.outputs.version }}"
