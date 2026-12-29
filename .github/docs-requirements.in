@@ -1,0 +1,6 @@
+# Direct dependencies of the documentation site (mkdocs.yml: the material
+# theme, its bundled search plugin and the pymdownx.* markdown extensions).
+# The pinned, hashed set that CI installs is docs-requirements.txt.
+mkdocs>=1.6,<2
+mkdocs-material
+pymdown-extensions

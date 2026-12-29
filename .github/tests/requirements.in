@@ -1,0 +1,5 @@
+# Direct dependencies of the bmad sync tests (the scripts' own, plus pytest).
+# The pinned, hashed set that CI installs is requirements.txt.
+-r ../scripts/requirements.in
+pytest>=7.0.0
+pytest-mock>=3.0.0

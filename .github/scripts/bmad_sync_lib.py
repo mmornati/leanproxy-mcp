@@ -245,6 +245,36 @@ def slugify(text: str) -> str:
     return text.strip("-")
 
 
+# Accounts whose issues the sync may adopt besides the repository's own
+# people: the token the workflows run with. More logins (comma-separated) can
+# be added with BMAD_TRUSTED_ISSUE_AUTHORS.
+TRUSTED_ISSUE_AUTHORS = {"github-actions[bot]"}
+TRUSTED_AUTHOR_ASSOCIATIONS = {"OWNER", "MEMBER", "COLLABORATOR"}
+
+
+def is_adoptable_issue(issue: dict) -> bool:
+    """Whether an existing issue may be adopted as a BMad epic or story.
+
+    Anyone can open an issue with the title of an upcoming epic or story on a
+    public repository. Adopting it would make the sync rewrite it, comment on
+    it and close it as if it were ours, and record it in the mapping. An issue
+    is adopted only when it was opened by the repository owner, a member or a
+    collaborator, by an allowlisted account, or when it carries the `bmad`
+    label (applying a label needs triage rights on the repository).
+    """
+    if "pull_request" in issue:
+        return False
+    labels = issue.get("labels") or []
+    label_names = {label.get("name") if isinstance(label, dict) else label for label in labels}
+    if LABEL_NAME in label_names:
+        return True
+    if issue.get("author_association") in TRUSTED_AUTHOR_ASSOCIATIONS:
+        return True
+    extra = os.environ.get("BMAD_TRUSTED_ISSUE_AUTHORS", "")
+    trusted = TRUSTED_ISSUE_AUTHORS | {name.strip() for name in extra.split(",") if name.strip()}
+    return ((issue.get("user") or {}).get("login") or "") in trusted
+
+
 def find_issue_by_title(repo: str, token: str, title: str) -> dict | None:
     url = f"https://api.github.com/repos/{repo}/issues?state=all&per_page=100"
     headers = {
@@ -256,8 +286,16 @@ def find_issue_by_title(repo: str, token: str, title: str) -> dict | None:
         with urllib.request.urlopen(request) as response:
             issues = json.loads(response.read())
             for issue in issues:
-                if issue.get("title") == title:
-                    return {"id": issue["id"], "number": issue["number"], "state": issue["state"]}
+                if issue.get("title") != title:
+                    continue
+                if not is_adoptable_issue(issue):
+                    print(
+                        f"  Ignoring issue #{issue.get('number')} with a matching title: "
+                        "not opened by a trusted account and not labelled "
+                        f"'{LABEL_NAME}'"
+                    )
+                    continue
+                return {"id": issue["id"], "number": issue["number"], "state": issue["state"]}
     except urllib.error.HTTPError:
         pass
     return None
