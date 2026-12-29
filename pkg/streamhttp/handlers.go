@@ -12,6 +12,7 @@ import (
 	"mime"
 	"net"
 	"net/http"
+	"net/netip"
 	"runtime/debug"
 	"strconv"
 	"strings"
@@ -99,11 +100,18 @@ func (s *Server) serveEndpoint(w http.ResponseWriter, r *http.Request) {
 }
 
 // handleChallenge answers a client's nonce with Proof, showing that this
-// listener knows the token without disclosing it. A server without a
-// token has nothing to prove and answers 404.
+// listener knows the token without disclosing it.
+//
+// It answers 404 unless both ends of the connection are loopback
+// addresses: only a local client (`connect`) needs it, and an answer is
+// material for guessing the token offline, which must not be handed to
+// the network. A server without a token has nothing to prove: 404 too.
 func (s *Server) handleChallenge(w http.ResponseWriter, r *http.Request) {
-	if s.opts.Token == "" {
-		writeError(w, http.StatusNotFound, mcp.ErrCodeInvalidRequest, "Not Found: this gateway has no token")
+	local, _ := r.Context().Value(http.LocalAddrContextKey).(net.Addr)
+	addr, localLoopback, ok := CanonicalAddr(local)
+	peer, err := netip.ParseAddrPort(r.RemoteAddr)
+	if s.opts.Token == "" || !ok || !localLoopback || err != nil || !peer.Addr().Unmap().IsLoopback() {
+		writeError(w, http.StatusNotFound, mcp.ErrCodeInvalidRequest, "Not Found")
 		return
 	}
 	if r.Method != http.MethodPost {
@@ -125,10 +133,9 @@ func (s *Server) handleChallenge(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, mcp.ErrCodeInvalidRequest, "Bad Request: the nonce must be 32 bytes, base64url without padding")
 		return
 	}
-	_, port, _ := net.SplitHostPort(s.Addr())
 	out, _ := json.Marshal(struct {
 		Proof string `json:"proof"`
-	}{hex.EncodeToString(Proof(s.opts.Token, port, nonce))})
+	}{hex.EncodeToString(Proof(s.opts.Token, addr, nonce))})
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
@@ -297,14 +304,25 @@ func (s *Server) handlePost(w http.ResponseWriter, r *http.Request) {
 	}
 	rc := http.NewResponseController(w)
 	_ = rc.SetReadDeadline(time.Now().Add(s.opts.ReadTimeout))
-	// A large body, or one of undeclared length, takes one of a few slots:
-	// parallel requests cannot each hold MaxBodyBytes of memory.
-	large := r.ContentLength < 0 || r.ContentLength > smallBodyBytes
-	if large {
+	// The first smallBodyBytes are read freely. A body that goes on takes
+	// one of a few slots for as long as it is read and decoded, so
+	// parallel uploads cannot each hold MaxBodyBytes of memory. The slot
+	// is given back before the call runs: answers and cancellations never
+	// wait behind running calls.
+	release := func() {}
+	defer func() { release() }()
+	src := http.MaxBytesReader(w, r.Body, limit)
+	var buf bytes.Buffer
+	_, err := io.CopyN(&buf, src, smallBodyBytes+1)
+	switch {
+	case errors.Is(err, io.EOF):
+		err = nil
+	case err == nil:
 		wait := time.NewTimer(s.opts.ReadTimeout)
 		select {
 		case s.bodySem <- struct{}{}:
 			wait.Stop()
+			release = func() { <-s.bodySem; release = func() {} }
 		case <-r.Context().Done():
 			wait.Stop()
 			return
@@ -313,13 +331,9 @@ func (s *Server) handlePost(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusServiceUnavailable, mcp.ErrCodeServerError, "Service Unavailable: too many large requests at once")
 			return
 		}
+		_, err = buf.ReadFrom(src)
 	}
-	if large {
-		// Held until the request is answered: the body stays in memory
-		// for as long as the call it carries.
-		defer func() { <-s.bodySem }()
-	}
-	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, limit))
+	body := buf.Bytes()
 	if err != nil {
 		var tooLarge *http.MaxBytesError
 		if errors.As(err, &tooLarge) {
@@ -334,6 +348,9 @@ func (s *Server) handlePost(w http.ResponseWriter, r *http.Request) {
 	_ = rc.SetReadDeadline(time.Time{})
 
 	msgs, batch, err := parseBody(body)
+	// Decoded (each message holds its own copy of what it needs).
+	body, buf = nil, bytes.Buffer{}
+	release()
 	if err != nil {
 		// Never log the body: it can carry secrets.
 		writeError(w, http.StatusBadRequest, mcp.ErrCodeParseError, "Parse error: invalid JSON-RPC message")

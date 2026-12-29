@@ -10,9 +10,11 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"io"
 	"log/slog"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"sync"
 	"testing"
@@ -60,12 +62,20 @@ func TestChallengeProvesKnowledgeOfTheToken(t *testing.T) {
 		t.Fatal(err)
 	}
 	got, _ := hex.DecodeString(answer.Proof)
-	_, port, _ := net.SplitHostPort(ts.srv.Addr())
-	if !hmac.Equal(got, Proof(testToken, port, nonce)) {
-		t.Fatalf("proof %q is not the HMAC of the nonce under the token", answer.Proof)
+	addr := ts.srv.Addr() // 127.0.0.1:<port>, already canonical
+	_, port, _ := net.SplitHostPort(addr)
+	if !hmac.Equal(got, Proof(testToken, addr, nonce)) {
+		t.Fatalf("proof %q is not the HMAC of the address and nonce under the token", answer.Proof)
 	}
-	if hmac.Equal(got, Proof(testToken, "1", nonce)) || hmac.Equal(got, Proof("another-token-0123456789", port, nonce)) {
-		t.Fatal("the proof does not depend on the port and the token")
+	// A relay on another address or port of this machine would need the
+	// proof for its own address.
+	for _, other := range []string{"[::1]:" + port, "127.0.0.1:1", "127.0.0.2:" + port} {
+		if hmac.Equal(got, Proof(testToken, other, nonce)) {
+			t.Fatalf("the proof for %s is also valid for %s", addr, other)
+		}
+	}
+	if hmac.Equal(got, Proof("another-token-0123456789", addr, nonce)) {
+		t.Fatal("the proof does not depend on the token")
 	}
 	if strings.Contains(out, testToken) {
 		t.Fatal("the answer discloses the token")
@@ -83,6 +93,67 @@ func TestChallengeProvesKnowledgeOfTheToken(t *testing.T) {
 	// A gateway without a token has nothing to prove.
 	open := startServer(t, func(o *Options) { o.Token = "" })
 	expectStatus(t, open.challenge(t, http.MethodPost, body, nil), http.StatusNotFound)
+}
+
+func TestCanonicalAddr(t *testing.T) {
+	for in, want := range map[string]string{
+		"127.0.0.1:8765":          "127.0.0.1:8765 true",
+		"[::1]:8765":              "[::1]:8765 true",
+		"[::ffff:127.0.0.1]:8765": "127.0.0.1:8765 true",
+		"[fe80::1%lo0]:80":        "[fe80::1]:80 false",
+		"192.168.1.5:80":          "192.168.1.5:80 false",
+	} {
+		ap, err := net.ResolveTCPAddr("tcp", in)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, loopback, ok := CanonicalAddr(ap)
+		if !ok || fmt.Sprintf("%s %v", got, loopback) != want {
+			t.Errorf("CanonicalAddr(%s) = %q %v %v, want %s", in, got, loopback, ok, want)
+		}
+	}
+	if _, _, ok := CanonicalAddr(nil); ok {
+		t.Error("nil address accepted")
+	}
+	if _, _, ok := CanonicalAddr(&net.UnixAddr{Name: "/tmp/x", Net: "unix"}); ok {
+		t.Error("a unix address accepted")
+	}
+}
+
+// The challenge is an answer derived from the token: it is given to a
+// local peer on a loopback listener only.
+func TestChallengeIsLoopbackOnly(t *testing.T) {
+	ts := startServer(t, nil)
+	body := `{"nonce":"` + base64.RawURLEncoding.EncodeToString(make([]byte, ChallengeNonceBytes)) + `"}`
+	call := func(remote string, local net.Addr) int {
+		req := httptest.NewRequest(http.MethodPost, ChallengePath, strings.NewReader(body))
+		req.RemoteAddr = remote
+		if local != nil {
+			req = req.WithContext(context.WithValue(req.Context(), http.LocalAddrContextKey, local))
+		}
+		rec := httptest.NewRecorder()
+		ts.srv.handleChallenge(rec, req)
+		return rec.Code
+	}
+	lo := &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 8765}
+	lan := &net.TCPAddr{IP: net.IPv4(192, 168, 1, 5), Port: 8765}
+	for _, tc := range []struct {
+		remote string
+		local  net.Addr
+		want   int
+	}{
+		{"127.0.0.1:50000", lo, http.StatusOK},
+		{"[::1]:50000", &net.TCPAddr{IP: net.IPv6loopback, Port: 8765}, http.StatusOK},
+		{"192.168.1.9:50000", lo, http.StatusNotFound},
+		{"127.0.0.1:50000", lan, http.StatusNotFound},
+		{"192.168.1.9:50000", lan, http.StatusNotFound},
+		{"127.0.0.1:50000", nil, http.StatusNotFound},
+		{"not-an-address", lo, http.StatusNotFound},
+	} {
+		if got := call(tc.remote, tc.local); got != tc.want {
+			t.Errorf("peer %s, local %v: status %d, want %d", tc.remote, tc.local, got, tc.want)
+		}
+	}
 }
 
 // CloseIfIdle and the admission of a session are one decision.
@@ -241,27 +312,77 @@ func TestBodyIsNotReadForAnUnknownSession(t *testing.T) {
 	}
 }
 
-// Large bodies are read a few at a time; small requests are not affected.
+// Large bodies are read a few at a time; anything up to 1 MiB, declared or
+// not, never waits; and a slot is free again once the body is decoded,
+// while the call it carried still runs.
 func TestLargeBodiesAreBounded(t *testing.T) {
 	ts := startServer(t, func(o *Options) { o.ReadTimeout = 300 * time.Millisecond })
 	sid := ts.initialize("2025-11-25", `{}`)
-	for i := 0; i < largeBodySlots; i++ {
-		ts.srv.bodySem <- struct{}{}
+	fill := func() {
+		for i := 0; i < largeBodySlots; i++ {
+			ts.srv.bodySem <- struct{}{}
+		}
 	}
-	big := `{"jsonrpc":"2.0","id":3,"method":"ping","params":{"pad":"` + strings.Repeat("x", smallBodyBytes) + `"}}`
+	drain := func() {
+		for i := 0; i < largeBodySlots; i++ {
+			<-ts.srv.bodySem
+		}
+	}
+	pad := strings.Repeat("x", smallBodyBytes)
+	big := `{"jsonrpc":"2.0","id":3,"method":"ping","params":{"pad":"` + pad + `"}}`
+	ping := `{"jsonrpc":"2.0","id":4,"method":"ping"}`
+	// chunked sends body without a Content-Length.
+	chunked := func(body string) *http.Response {
+		req, err := http.NewRequest(http.MethodPost, ts.url, io.NopCloser(strings.NewReader(body)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Authorization", "Bearer "+testToken)
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set(HeaderSessionID, sid)
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return resp
+	}
+
+	fill()
 	resp := ts.request(http.MethodPost, sid, big, nil)
 	expectStatus(t, resp, http.StatusServiceUnavailable)
 	if resp.Header.Get("Retry-After") == "" {
 		t.Fatal("503 without Retry-After")
 	}
-	expectStatus(t, ts.request(http.MethodPost, sid, `{"jsonrpc":"2.0","id":4,"method":"ping"}`, nil), http.StatusOK)
-	for i := 0; i < largeBodySlots; i++ {
-		<-ts.srv.bodySem
-	}
+	expectStatus(t, chunked(big), http.StatusServiceUnavailable)
+	// Small requests, an undeclared length included, need no slot: a
+	// cancellation or an answer is never held up.
+	expectStatus(t, ts.request(http.MethodPost, sid, ping, nil), http.StatusOK)
+	expectStatus(t, chunked(ping), http.StatusOK)
+	expectStatus(t, chunked(`{"jsonrpc":"2.0","method":"`+mcp.NotificationCancelled+`","params":{"requestId":"none"}}`), http.StatusAccepted)
+	drain()
+
 	expectStatus(t, ts.request(http.MethodPost, sid, big, nil), http.StatusOK)
-	if len(ts.srv.bodySem) != 0 {
-		t.Fatal("a large-body slot was not released")
+	expectStatus(t, chunked(big), http.StatusOK)
+
+	// A large call that runs holds no slot.
+	hang := `{"jsonrpc":"2.0","id":"big","method":"tools/call","params":{"name":"invoke_tool","arguments":{"server":"docs","tool":"hang","pad":"` + pad + `"}}}`
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_ = readBody(t, ts.request(http.MethodPost, sid, hang, nil))
+	}()
+	deadline := time.Now().Add(testWait)
+	for ts.up.calls.Load() == 0 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
 	}
+	if ts.up.calls.Load() == 0 {
+		t.Fatal("the large call never reached the upstream")
+	}
+	if n := len(ts.srv.bodySem); n != 0 {
+		t.Fatalf("%d large-body slot(s) held while the call runs", n)
+	}
+	expectStatus(t, ts.request(http.MethodPost, sid, `{"jsonrpc":"2.0","method":"`+mcp.NotificationCancelled+`","params":{"requestId":"big"}}`, nil), http.StatusAccepted)
+	<-done
 }
 
 // A cancellation in the same POST as a slow notification is applied first.

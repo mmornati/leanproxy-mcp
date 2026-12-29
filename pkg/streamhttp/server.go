@@ -43,6 +43,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/netip"
 	"sync"
 	"time"
 
@@ -69,9 +70,10 @@ const (
 	DefaultWriteTimeout       = 30 * time.Second
 	DefaultIdleTimeout        = 120 * time.Second
 	DefaultHeartbeat          = 25 * time.Second
-	// ChallengePath is where a client asks the listener to prove that it
-	// knows the bearer token, before sending the token to it (see
-	// Proof). It is outside the MCP endpoint and needs no token.
+	// ChallengePath is where a local client asks the listener to prove
+	// that it knows the bearer token, before sending the token to it (see
+	// Proof). It is outside the MCP endpoint, needs no token and exists
+	// only on a loopback connection.
 	ChallengePath = "/.well-known/leanproxy/challenge"
 	// ChallengeNonceBytes is the size of the client's nonce.
 	ChallengeNonceBytes = 32
@@ -79,8 +81,9 @@ const (
 	// without a slot of the large-body limiter: an initialize request and
 	// ordinary calls are far smaller.
 	smallBodyBytes = 1 << 20
-	// largeBodySlots is how many bodies above smallBodyBytes are read at
-	// once, so parallel uploads cannot each hold MaxBodyBytes of memory.
+	// largeBodySlots is how many bodies above smallBodyBytes are read and
+	// decoded at once, so parallel uploads cannot each hold MaxBodyBytes
+	// of memory while they come in.
 	largeBodySlots = 4
 	// maxHeaderBytes bounds the request headers (net/http's default is
 	// 1 MiB; MCP requests carry a handful of short headers).
@@ -497,19 +500,40 @@ func (s *Server) remove(sess *session) {
 }
 
 // Proof is what a listener that knows token answers to a challenge: an
-// HMAC-SHA256, keyed with the token, of a fixed context string, the TCP
-// port the gateway listens on and the client's nonce. It shows knowledge
-// of the token without disclosing it, and the nonce makes each answer
-// single-use. The port binds the proof to the address the client meant
-// to reach: another listener cannot obtain it by relaying the challenge
-// to a gateway of the same user on another port.
-func Proof(token, port string, nonce []byte) []byte {
+// HMAC-SHA256, keyed with the token, of a fixed context string, the
+// address of the listener and the client's nonce. It shows knowledge of
+// the token without disclosing it, and the nonce makes each answer
+// single-use.
+//
+// addr is the canonical "ip:port" of the connection as each side sees it
+// (CanonicalAddr): the local address of the accepted connection for the
+// gateway, the remote address of its connection for the client. It binds
+// the proof to the exact listener the client reached: another program,
+// say on [::1]:8765 while the gateway is on 127.0.0.1:8765 or on another
+// port, cannot obtain a valid answer by relaying the challenge to the
+// gateway, which would sign its own address.
+func Proof(token, addr string, nonce []byte) []byte {
 	mac := hmac.New(sha256.New, []byte(token))
 	mac.Write([]byte(proofContext))
-	mac.Write([]byte(port))
+	mac.Write([]byte(addr))
 	mac.Write([]byte{0})
 	mac.Write(nonce)
 	return mac.Sum(nil)
+}
+
+// CanonicalAddr returns the one spelling of a TCP address used in Proof:
+// "ip:port" with the zone dropped and an IPv4-mapped IPv6 address written
+// as IPv4. ok is false for anything that is not an IP address and port.
+func CanonicalAddr(addr net.Addr) (canonical string, loopback, ok bool) {
+	if addr == nil {
+		return "", false, false
+	}
+	ap, err := netip.ParseAddrPort(addr.String())
+	if err != nil {
+		return "", false, false
+	}
+	ip := ap.Addr().WithZone("").Unmap()
+	return netip.AddrPortFrom(ip, ap.Port()).String(), ip.IsLoopback(), true
 }
 
 // proofContext separates this use of the token from any other.
