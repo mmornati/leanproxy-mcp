@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -20,6 +21,8 @@ import (
 func TestHTTPClientServerCloseWaitsForListenerRefresh(t *testing.T) {
 	requested := make(chan struct{})
 	release := make(chan struct{})
+	releaseRefresh := sync.OnceFunc(func() { close(release) })
+	initialized := make(chan struct{})
 	var db *oauthstore.Store
 	var provider *httptest.Server
 	provider = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -37,6 +40,14 @@ func TestHTTPClientServerCloseWaitsForListenerRefresh(t *testing.T) {
 			})
 		case "/mcp":
 			if r.Method == http.MethodGet {
+				// The listener may connect before the client has sent its
+				// initialized notification. Expiring the token then would
+				// make Initialize wait for the refresh held below.
+				select {
+				case <-initialized:
+				case <-r.Context().Done():
+					return
+				}
 				if err := db.Tokens("remote", provider.URL+"/mcp", "client").SaveToken(context.Background(), &transport.Token{
 					Issuer: provider.URL, AccessToken: "old", RefreshToken: "refresh", ExpiresAt: time.Now().Add(-time.Minute),
 				}); err != nil {
@@ -50,6 +61,9 @@ func TestHTTPClientServerCloseWaitsForListenerRefresh(t *testing.T) {
 				ID     json.RawMessage `json:"id"`
 			}
 			_ = json.NewDecoder(r.Body).Decode(&request)
+			if request.Method == "notifications/initialized" {
+				close(initialized)
+			}
 			if request.Method != "initialize" {
 				w.WriteHeader(http.StatusAccepted)
 				return
@@ -61,6 +75,7 @@ func TestHTTPClientServerCloseWaitsForListenerRefresh(t *testing.T) {
 		}
 	}))
 	defer provider.Close()
+	defer releaseRefresh() // or a failed test would hang in provider.Close
 	path := filepath.Join(t.TempDir(), "oauth.db")
 	var err error
 	db, err = oauthstore.Open(path)
@@ -98,7 +113,7 @@ func TestHTTPClientServerCloseWaitsForListenerRefresh(t *testing.T) {
 		t.Fatalf("Close returned before listener refresh completed: %v", err)
 	case <-time.After(100 * time.Millisecond):
 	}
-	close(release)
+	releaseRefresh()
 	if err := <-done; err != nil {
 		t.Fatal(err)
 	}
