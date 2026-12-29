@@ -137,13 +137,19 @@ func (g *ToolPins) Middleware() Middleware {
 				approveTool = "" // approve the server (--all)
 			}
 			resp := errorResponse(req, ErrCodeInvalidRequest, p.Refusal(server, tool))
-			resp.Error.Data, _ = json.Marshal(map[string]string{
+			data := map[string]string{
 				"reason":  "tool_pinning",
 				"server":  server,
 				"tool":    tool,
 				"status":  string(status),
 				"approve": toolpin.ApproveCommand(server, approveTool),
-			})
+			}
+			if !toolpin.PrintableName(tool) {
+				// An unapproved name is not repeated to the model.
+				delete(data, "tool")
+				data["approve"] = "leanproxy-mcp tools pins approve " + server + " <tool>"
+			}
+			resp.Error.Data, _ = json.Marshal(data)
 			return resp, nil
 		}
 	}
@@ -322,8 +328,8 @@ func (h *Handler) pinView(server string, tools []Tool) ([]Tool, string) {
 		case p.Mode() == toolpin.ModeBlock:
 			reason = "new or changed since approval"
 		}
-		notices = append(notices, fmt.Sprintf("Tool pinning: %d tool(s) of %s hidden until approved (%s): %s. Review with `leanproxy-mcp tools pins diff %s`, approve with `leanproxy-mcp tools pins approve %s <tool>|--all`.",
-			len(hidden), server, reason, strings.Join(hidden, ", "), server, server))
+		notices = append(notices, fmt.Sprintf("Tool pinning: %d tool(s) of %s hidden until approved (%s)%s. Review with `leanproxy-mcp tools pins diff %s`, approve with `leanproxy-mcp tools pins approve %s <tool>|--all`.",
+			len(hidden), server, reason, printableList(hidden), server, server))
 	}
 	if p.Mode() != toolpin.ModeBlock {
 		// The tools that stay visible while awaiting approval.
@@ -344,6 +350,27 @@ func (h *Handler) pinView(server string, tools []Tool) ([]Tool, string) {
 	return visible, strings.Join(notices, "\n")
 }
 
+// printableList renders the names of withheld tools for a notice: ": a, b"
+// for the names that can be shown (toolpin.PrintableName), and a count for
+// the others. These names come from the upstream and are not approved, and
+// the notice is read by the model.
+func printableList(names []string) string {
+	shown := make([]string, 0, len(names))
+	for _, n := range names {
+		if toolpin.PrintableName(n) {
+			shown = append(shown, n)
+		}
+	}
+	rest := len(names) - len(shown)
+	switch {
+	case len(shown) == 0:
+		return " (names not shown)"
+	case rest > 0:
+		return fmt.Sprintf(": %s and %d other(s) whose names are not shown", strings.Join(shown, ", "), rest)
+	}
+	return ": " + strings.Join(shown, ", ")
+}
+
 // pinWarning is the one-line warning about a server's tools that await
 // approval and are still usable.
 func pinWarning(server string, pending []toolpin.Unapproved, identity bool) string {
@@ -351,12 +378,20 @@ func pinWarning(server string, pending []toolpin.Unapproved, identity bool) stri
 	if identity {
 		parts = append(parts, "server identity changed")
 	}
+	unnamed := 0
 	for _, u := range pending {
+		if !toolpin.PrintableName(u.Tool) {
+			unnamed++
+			continue
+		}
 		part := u.Tool + " (" + string(u.Status)
 		if u.Severity.AtLeast(toolpin.SeverityMedium) {
 			part += ", " + string(u.Severity) + "-severity scanner finding"
 		}
 		parts = append(parts, part+")")
+	}
+	if unnamed > 0 {
+		parts = append(parts, fmt.Sprintf("%d tool(s) whose names are not shown", unnamed))
 	}
 	return fmt.Sprintf("WARNING (tool pinning): %s changed since approval: %s. Review with `leanproxy-mcp tools pins diff %s`, approve with `leanproxy-mcp tools pins approve %s <tool>|--all`.",
 		server, strings.Join(parts, ", "), server, server)

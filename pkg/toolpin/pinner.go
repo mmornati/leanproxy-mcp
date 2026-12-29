@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"regexp"
 	"sort"
 	"strings"
 	"sync"
@@ -278,6 +279,7 @@ func (p *Pinner) pinFirstUse(f *File, server string, info *ServerInfo, order []s
 		sev := MaxSeverity(findings)
 		if sev == SeverityHigh {
 			tp.Pending = &Observed{Hash: o.hash, Definition: o.canon, Findings: findings, SeenAt: now}
+			tp.Baseline = o.hash
 			flagged++
 		} else {
 			approvedAt := now
@@ -346,7 +348,7 @@ func (p *Pinner) compare(sp *ServerPins, server string, info *ServerInfo, order 
 		tp := sp.Tools[name]
 		if tp == nil {
 			findings := p.scan(server, o.def)
-			tp = &ToolPin{FirstSeen: now, Pending: &Observed{Hash: o.hash, Definition: o.canon, Findings: findings, SeenAt: now}}
+			tp = &ToolPin{FirstSeen: now, Baseline: o.hash, Pending: &Observed{Hash: o.hash, Definition: o.canon, Findings: findings, SeenAt: now}}
 			sp.Tools[name] = tp
 			events = append(events, Event{Time: now, Kind: EventToolAdded, Server: server, Tool: name, Severity: MaxSeverity(findings),
 				Detail: findingsDetail(findings), Diff: tp.Diff(server, name)})
@@ -354,6 +356,12 @@ func (p *Pinner) compare(sp *ServerPins, server string, info *ServerInfo, order 
 		}
 		wasRemoved := tp.RemovedAt != nil
 		tp.RemovedAt = nil
+		if tp.Hash == "" && tp.Baseline == "" && tp.Pending != nil {
+			// A pin file from before baselines: what was pending is what
+			// was served.
+			tp.Baseline = tp.Pending.Hash
+			dirty = true
+		}
 		switch {
 		case tp.Hash == o.hash:
 			if tp.Pending != nil {
@@ -368,8 +376,8 @@ func (p *Pinner) compare(sp *ServerPins, server string, info *ServerInfo, order 
 			findings := p.scan(server, o.def)
 			tp.Pending = &Observed{Hash: o.hash, Definition: o.canon, Findings: findings, SeenAt: now}
 			kind := EventToolChanged
-			if tp.Hash == "" {
-				kind = EventToolAdded
+			if tp.Status() == StatusNew {
+				kind = EventToolAdded // back to the definition first seen
 			}
 			events = append(events, Event{Time: now, Kind: kind, Server: server, Tool: name, Severity: MaxSeverity(findings),
 				Detail: findingsDetail(findings), Diff: tp.Diff(server, name)})
@@ -539,7 +547,7 @@ func eventSummary(ev Event, mode Mode) string {
 	case EventToolAdded:
 		return "new tool" + held
 	case EventToolChanged:
-		return "tool definition changed since it was approved" + changedHeld
+		return "tool definition changed since it was approved or first seen" + changedHeld
 	case EventToolRemoved:
 		return "pinned tool no longer listed"
 	case EventToolReverted:
@@ -611,6 +619,9 @@ type Unapproved struct {
 	Tool     string
 	Status   Status
 	Severity Severity
+	// NeverApproved: no definition of the tool was ever approved (a
+	// changed tool that is not: it changed since it was first seen).
+	NeverApproved bool
 }
 
 func (p *Pinner) index() *pinIndex {
@@ -625,7 +636,7 @@ func (p *Pinner) index() *pinIndex {
 			tools:           make(map[string]Unapproved, len(sp.Tools)),
 		}
 		for tname, tp := range sp.Tools {
-			u := Unapproved{Tool: tname, Status: tp.Status()}
+			u := Unapproved{Tool: tname, Status: tp.Status(), NeverApproved: tp.Hash == ""}
 			if tp.Pending != nil {
 				u.Severity = MaxSeverity(tp.Pending.Findings)
 			}
@@ -689,11 +700,11 @@ func (p *Pinner) Check(server, tool string) (Status, bool) {
 func (p *Pinner) Refusal(server, tool string) string {
 	status, _ := p.Check(server, tool)
 	identity := p.mode == ModeBlock && p.IdentityPending(server)
-	high := false
+	var u Unapproved
 	if si := p.index().servers[server]; si != nil {
-		high = si.tools[tool].Severity == SeverityHigh
+		u = si.tools[tool]
 	}
-	return blockedMessage(server, tool, status, identity, high)
+	return blockedMessage(server, tool, status, identity, u.Severity == SeverityHigh, u.NeverApproved)
 }
 
 // IdentityPending reports whether server's serverInfo name changed and
@@ -751,11 +762,20 @@ func (p *Pinner) Servers() []string {
 
 // BlockedMessage is the error a refused tool call gets.
 func BlockedMessage(server, tool string, status Status, identity bool) string {
-	return blockedMessage(server, tool, status, identity, false)
+	return blockedMessage(server, tool, status, identity, false, false)
 }
 
-func blockedMessage(server, tool string, status Status, identity, high bool) string {
-	reason := "its definition changed since it was approved"
+// printableName is what a tool name may look like to be repeated in text a
+// model reads. The name comes from the upstream server and is not approved:
+// anything else is described, not quoted.
+var printableName = regexp.MustCompile(`^[A-Za-z0-9_.-]{1,64}$`)
+
+// PrintableName reports whether an unapproved tool's name can be shown in
+// a notice, a warning or a refusal.
+func PrintableName(name string) bool { return printableName.MatchString(name) }
+
+func blockedMessage(server, tool string, status Status, identity, high, neverApproved bool) string {
+	reason := "its definition changed since it was approved (this is expected after upgrading the server: review the change, then approve it)"
 	switch {
 	case identity:
 		reason = "its server's identity (serverInfo name) changed since it was approved"
@@ -763,8 +783,17 @@ func blockedMessage(server, tool string, status Status, identity, high bool) str
 		reason = "it is new and the scanner found a high-severity issue in its description or schema"
 	case status == StatusNew:
 		reason = "it is new and has not been approved"
+	case neverApproved && high:
+		reason = "its definition changed since it was first seen, before anyone approved it, and the scanner found a high-severity issue in the new one"
+	case neverApproved:
+		reason = "its definition changed since it was first seen, before anyone approved it"
 	case high:
 		reason = "its definition changed since it was approved, and the scanner found a high-severity issue in the new one"
+	}
+	if !PrintableName(tool) {
+		// The name itself is unapproved text: describe, do not repeat.
+		return fmt.Sprintf("this tool of server %s is blocked by tool pinning: %s. Its name is not shown here. Review it with `leanproxy-mcp tools pins diff %s`, then approve it with `leanproxy-mcp tools pins approve %s <tool>` (or `--all`).",
+			server, reason, server, server)
 	}
 	return fmt.Sprintf("tool %s/%s is blocked by tool pinning: %s. Review it with `leanproxy-mcp tools pins diff %s`, then approve it with `%s`.",
 		server, tool, reason, server, approveHint(server, tool, identity))
@@ -804,6 +833,7 @@ func Approve(f *File, server string, tools []string, all bool, now time.Time) ([
 			at := now
 			tp.Hash, tp.Definition, tp.Findings = tp.Pending.Hash, tp.Pending.Definition, tp.Pending.Findings
 			tp.Pending, tp.Approval, tp.ApprovedAt = nil, ApprovalManual, &at
+			tp.Baseline = ""
 			done = append(done, name)
 		default:
 			return false

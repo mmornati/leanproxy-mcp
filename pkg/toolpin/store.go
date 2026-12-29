@@ -67,6 +67,13 @@ type ToolPin struct {
 	FirstSeen  time.Time  `json:"first_seen"`
 	Approval   string     `json:"approval,omitempty"`
 	ApprovedAt *time.Time `json:"approved_at,omitempty"`
+	// Baseline is, for a tool that was never approved, the hash of the
+	// definition first seen for it. In warn mode such a tool is served
+	// with a warning, so a later change is a change to something already
+	// in use: the tool then counts as changed, not new. Pin files written
+	// before this field existed have none; it is taken from the pending
+	// definition the next time the server is compared.
+	Baseline string `json:"baseline,omitempty"`
 	// Pending is the definition the upstream serves now when it differs
 	// from the approved one (or the tool was never approved).
 	Pending *Observed `json:"pending,omitempty"`
@@ -90,7 +97,8 @@ const (
 	StatusUnknown Status = ""
 	// StatusApproved: the upstream serves the approved definition.
 	StatusApproved Status = "approved"
-	// StatusChanged: the definition changed since it was approved.
+	// StatusChanged: the definition changed since it was approved or, for
+	// a tool never approved, since it was first seen.
 	StatusChanged Status = "changed"
 	// StatusNew: the tool was never approved (added after the server was
 	// first pinned, or flagged by the scanner on first use).
@@ -107,6 +115,9 @@ func (t *ToolPin) Status() Status {
 	case t.RemovedAt != nil:
 		return StatusRemoved
 	case t.Pending != nil && t.Hash == "":
+		if t.Baseline != "" && t.Pending.Hash != t.Baseline {
+			return StatusChanged
+		}
 		return StatusNew
 	case t.Pending != nil:
 		return StatusChanged
