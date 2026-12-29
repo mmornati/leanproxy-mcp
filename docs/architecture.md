@@ -42,47 +42,52 @@ graph LR
 |-----------|---------|------|-------|
 | stdio | `server run --stdio` | `cmd/stdio_frontend.go` | One client per process. Newline-delimited JSON-RPC on stdin/stdout. Requests are handled concurrently (`server.max_concurrent_requests`). |
 | Streamable HTTP | `server run --http <addr>` | `pkg/streamhttp`, `cmd/http_frontend.go` | One shared local gateway at `/mcp` for many clients. Bearer token, Host/Origin checks, per-client sessions. |
-| Line-TCP (deprecated) | `serve` | `cmd/serve.go`, `cmd/serve_listener.go` | Not an MCP transport; no MCP client speaks it. Scheduled for removal in v1.0. It is the only front end with the semantic cache and the sidecar redactor (the web dashboard and `/metrics` are on `server run` too). |
 
-All three build the same `mcp.Handler` and the same middleware stages
-(`tracedMiddlewares` in `cmd/telemetry.go`). `server run` installs them with
-`Handler.Use`. `serve` wraps its own dispatch with the same list through
-`mcp.Chain`. Code mode is installed only by `server run`.
+Both use the same `mcp.Handler` and the same middleware stages, assembled in
+one place (`Pipeline` in `pkg/mcp/pipeline.go`).
+
+`leanproxy-mcp connect` (`cmd/connect.go`, `pkg/bridge`, `internal/gateway`) is
+not a third front end: it relays one client's stdin and stdout to a running
+HTTP gateway, and starts that gateway when none runs. It has no pipeline of its own.
+`leanproxy-mcp daemon` (`cmd/daemon.go`) installs the HTTP gateway as a user
+service. See [Shared Gateway](shared-gateway.md).
 
 ## Request pipeline
 
 Each middleware can change the request, answer it directly, or change the
 response. The first stage in the list is the outermost: it sees the request
 first and the response last. The order below is the one registered in
-`cmd/server.go` (`tracedMiddlewares`, then `installCodeMode`):
+`pkg/mcp/pipeline.go`; `cmd/server.go` then adds code mode:
 
 ```mermaid
 flowchart TB
     C[Client request] --> E
-    E[1. Exposure<br/>maps server__tool names<br/>to server.tool] --> T
-    T[2. Telemetry<br/>counters, spans] --> G
-    G[3. Response governor<br/>opt-in: projection, dedup,<br/>truncation, summaries] --> P
-    P[4. Tool pinning<br/>tool definition changes] --> PO
-    PO[5. Policy<br/>allow / deny / confirm] --> RC
-    RC[6. Response cache<br/>opt-in] --> RR
-    RR[7. Redact response] --> RQ
-    RQ[8. Redact request] --> IJ
-    IJ[9. Injection guard<br/>opt-in, request and response] --> CM
-    CM[10. Code mode<br/>experimental, build tag] --> D
+    E[1. Exposure<br/>maps server__tool names<br/>to server.tool] --> L
+    L[2. Call log<br/>recent calls for the dashboard] --> T
+    T[3. Telemetry<br/>counters, spans] --> G
+    G[4. Response governor<br/>opt-in: projection, dedup,<br/>truncation, summaries] --> P
+    P[5. Tool pinning<br/>tool definition changes] --> PO
+    PO[6. Policy<br/>allow / deny / confirm] --> RC
+    RC[7. Response cache<br/>opt-in] --> RR
+    RR[8. Redact response] --> RQ
+    RQ[9. Redact request] --> IJ
+    IJ[10. Injection guard<br/>opt-in, request and response] --> CM
+    CM[11. Code mode<br/>experimental, build tag] --> D
     D[Dispatch<br/>pkg/mcp handlers] --> U[Upstream server<br/>via pkg/pool]
 ```
 
 | # | Stage | Code | Default |
 |---|-------|------|---------|
 | 1 | Exposure | `pkg/mcp/exposure.go`, `pkg/mcp/exposure` | On. Rewrites a passthrough name (`<server>__<tool>`) to `<server>.<tool>` so later stages see the real server and tool. |
-| 2 | Telemetry | `pkg/mcp/telemetry.go` | Counters always on; OTLP export only when `telemetry.enabled`. |
-| 3 | Response governor | `pkg/mcp/middleware_governor.go`, `pkg/mcp/governor` | Off (`response.enabled`). |
-| 4 | Tool pinning | `pkg/mcp/toolpins.go`, `pkg/toolpin` | `warn`. |
-| 5 | Policy | `pkg/mcp/middleware_policy.go`, `pkg/policy` | Allow known tools, deny unknown ones. |
-| 6 | Response cache | `pkg/mcp/middleware_cache.go`, `pkg/mcp/responsecache` | Off (`response_cache.enabled`). |
-| 7–8 | Redaction | `pkg/mcp/middleware_redact.go`, `pkg/bouncer` | On, 29 built-in patterns. |
-| 9 | Injection guard | `pkg/mcp/middleware_injection.go`, `pkg/bouncer/injection` | Off (`injection.enabled`). |
-| 10 | Code mode | `pkg/mcp/middleware_codemode.go`, `pkg/codemode` | Only in binaries built with `-tags codemode`, and only when `code_mode.enabled`. Innermost, so every tool call its program makes passes all stages above. |
+| 2 | Call log | `pkg/mcp/calllog.go` | On. Keeps the last 500 tool calls in memory, without arguments or results. |
+| 3 | Telemetry | `pkg/mcp/telemetry.go` | Counters always on; OTLP export only when `telemetry.enabled`. |
+| 4 | Response governor | `pkg/mcp/middleware_governor.go`, `pkg/mcp/governor` | Off (`response.enabled`). |
+| 5 | Tool pinning | `pkg/mcp/toolpins.go`, `pkg/toolpin` | `warn`. |
+| 6 | Policy | `pkg/mcp/middleware_policy.go`, `pkg/policy` | Allow known tools, deny unknown ones. |
+| 7 | Response cache | `pkg/mcp/middleware_cache.go`, `pkg/mcp/responsecache` | Off (`response_cache.enabled`). |
+| 8–9 | Redaction | `pkg/mcp/middleware_redact.go`, `pkg/bouncer` | On, 36 built-in patterns. |
+| 10 | Injection guard | `pkg/mcp/middleware_injection.go`, `pkg/bouncer/injection` | Off (`injection.enabled`). |
+| 11 | Code mode | `pkg/mcp/middleware_codemode.go`, `pkg/codemode` | Only in binaries built with `-tags codemode`, and only when `code_mode.enabled`. Innermost, so every tool call its program makes passes all stages above. |
 
 On a request, redaction runs before the injection check. On a response, the
 injection check runs first, then redaction, then the response cache, policy,
@@ -154,7 +159,7 @@ The firewall is the redaction and injection stages of the pipeline
 (`pkg/mcp` `Firewall`, `Redaction`, `InjectionGuard`, with the detectors in
 `pkg/bouncer`).
 
-- Redaction is on by default. It replaces secrets that match one of the 29
+- Redaction is on by default. It replaces secrets that match one of the 36
   built-in patterns (cloud keys, tokens, private keys, connection strings and
   similar) or your own `bouncer.patterns` in requests and responses. An
   optional entropy detector catches unknown high-entropy strings. There is no
@@ -201,16 +206,29 @@ with `read_result` or `resources/read leanproxy://results/<id>`.
 - **Reliability**: health checks and automatic restart with backoff
   (`health.go`, `reconnect.go`, `reconnect:` block), and a per-server rate
   limit (`ratelimit.go`, `rate_limit:`).
+- **No orphans**: the proxy records the processes it starts
+  (`proc_registry.go`), so the next start can stop those a killed proxy left.
+  See [If the proxy is killed](./shutdown.md#if-the-proxy-is-killed).
+
+A remote server with `auth.type: oauth2` uses tokens from the OAuth database
+(`pkg/oauthstore`). `pkg/oauthutil` finds the authorization server and
+refuses endpoints that a public server has no reason to name, such as a
+private address.
 
 ## Package layout
 
 ```
 leanproxy-mcp/
 ├── main.go
-├── cmd/                 # Cobra commands: server run, serve, report, doctor, policy,
-│                        # tools pins, marketplace, migrate, bouncer, status, ...
+├── cmd/                 # Cobra commands: server run, connect, daemon, report, doctor,
+│                        # policy, tools pins, marketplace, migrate, bouncer, status, ...
 ├── internal/
+│   ├── atomicfile/      # Replaces a small private file in one step
+│   ├── gateway/         # Starts the shared gateway once, and checks that it is ours
 │   ├── logx/            # Payload logging helpers
+│   ├── paths/           # Where the config, state and token files live
+│   ├── procinfo/        # Tells a process from a later one with the same pid
+│   ├── stdioserver/     # JSON-RPC loop shared by the first-party servers
 │   └── version/         # Build version information
 ├── pkg/
 │   ├── mcp/             # Handler, middleware pipeline, router tools, exposure,
@@ -219,8 +237,11 @@ leanproxy-mcp/
 │   │   ├── governor/    # Response governor internals (truncation, spill store)
 │   │   └── responsecache/
 │   ├── streamhttp/      # Streamable HTTP front end
+│   ├── bridge/          # Relay behind `connect`, and the challenge it sends
 │   ├── httpsec/         # Host/Origin checks, bearer tokens, security headers
 │   ├── pool/            # Upstream connections: stdio, HTTP, SSE, sandbox, reconnect
+│   ├── oauthstore/      # OAuth tokens (SQLite)
+│   ├── oauthutil/       # OAuth discovery and endpoint checks
 │   ├── bouncer/         # Redaction patterns and engine
 │   │   └── injection/   # Injection detection, judge, quarantine
 │   ├── policy/          # Per-tool allow / deny / confirm rules
@@ -230,18 +251,14 @@ leanproxy-mcp/
 │   ├── codemode/        # execute_code sandbox (build tag codemode)
 │   ├── telemetry/       # OpenTelemetry OTLP/HTTP exporters
 │   ├── usage/           # Usage store behind `report` (~/.leanproxy/usage)
-│   ├── metrics/         # JSON /metrics endpoint (server run and serve)
-│   ├── dashboard/       # Web dashboard (server run and serve)
+│   ├── metrics/         # JSON /metrics endpoint
+│   ├── dashboard/       # Web dashboard and admin API
 │   ├── reporter/        # Token estimator and cost tracker
-│   ├── cache/           # Semantic cache, embedders, vector stores (serve only;
-│   │                    # the embedders are also used by hybrid tool search)
-│   ├── sidecar/         # Local LLM client (serve's sidecar redactor, governor summaries)
-│   ├── gateway/         # Router tools of the serve front end
-│   ├── router/          # Tool-to-server routing of the serve front end
-│   ├── proxy/           # JSON-RPC types and streaming used by serve and the pools
+│   ├── cache/embedder/  # Embeddings for hybrid tool search
+│   ├── sidecar/         # Client of a local Ollama model (governor summaries)
 │   ├── registry/        # Marketplace registry, sync, trust; server metadata
 │   ├── migrate/         # Config types, loading and validation; import from IDE configs
-│   ├── statusfile/      # Status file for `status --running`
+│   ├── statusfile/      # Status files read by `status`, `daemon` and `connect`
 │   ├── compactor/       # `compactor rebuild` (not used by the proxy at runtime)
 │   ├── ratelimit/       # Token bucket (GitHub server)
 │   ├── postgresql/      # Tools of servers/postgres
@@ -268,14 +285,22 @@ or usage data are `0600`.
 |------|----------|
 | `~/.config/leanproxy_servers.yaml` | Configuration (default location) |
 | `~/.config/leanproxy/toolcache/` | Persistent tool cache (`LEANPROXY_TOOLCACHE_DIR` overrides) |
-| `~/.config/leanproxy/status/proxy-<pid>.json` | Status of running instances |
+| `~/.config/leanproxy/status/proxy-<pid>.json` | Status of running instances (`LEANPROXY_STATUS_DIR` overrides the directory) |
+| `~/.config/leanproxy/status/children-<pid>.json` | The upstream processes an instance started |
 | `~/.config/leanproxy/pins.json` | Tool pins (`LEANPROXY_PINS_FILE` overrides) |
-| `~/.config/leanproxy/serve.token` | Bearer token for `server run --http` and `serve` |
+| `~/.config/leanproxy/serve.token` | Bearer token of the `server run --http` gateway |
+| `~/.config/leanproxy/dashboard.token` | Bearer token of the dashboard of `daemon` and `connect` gateways |
+| `~/.config/leanproxy/gateway.start.lock` | Lets one `connect` at a time start the gateway |
+| `~/.leanproxy/logs/daemon.log` | Log of the shared gateway, with `daemon.log.1` and `daemon.log.stderr` |
+| `<user config dir>/leanproxy/oauth.db` | OAuth tokens of `server login` (`~/Library/Application Support` on macOS, `~/.config` on Linux) |
 | `~/.leanproxy/registry/index.json` | Marketplace registry cache |
-| `~/.leanproxy/usage/` | Daily usage records for `report` |
+| `~/.leanproxy/usage/` | Daily usage records for `report` (`LEANPROXY_USAGE_DIR` overrides) |
 | `~/.leanproxy/quarantine/` | Quarantined injection findings |
 | `~/.leanproxy/results/` | Governor spill files, when `response.spill.disk` is on |
-| `~/.leanproxy/cache/` | Semantic cache (`serve` only) |
+
+`~/.leanproxy/cache/` was the semantic cache of a removed command. Nothing
+uses it any more; you can delete it. How much disk each path may take is in
+[Files on disk](./configuration.md#files-on-disk).
 
 ## Logging
 

@@ -263,8 +263,7 @@ code_mode:
   max_output_bytes: 65536
 ```
 
-Only `server run` (stdio and Streamable HTTP) has code mode. The deprecated `serve` front end does
-not. See [configuration](../configuration.md#code-mode-code_mode-experimental).
+Both front ends of `server run` (stdio and Streamable HTTP) have code mode. See [configuration](../configuration.md#code-mode-code_mode-experimental).
 
 **Dependency.** `github.com/dop251/goja` is pinned to `v0.0.0-20260917113740-793a2a65c13b`. goja has
 no tagged releases, so the pseudo-version pins an exact commit, which `go.sum` hashes.

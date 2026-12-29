@@ -1,114 +1,77 @@
-# BMad GitHub Sync Workflow
+# GitHub Workflows
 
-Automatically syncs BMad planning artifacts to GitHub Issues and Epics.
+What runs in `.github/workflows/`, and the rules these workflows follow.
 
-## Structure
+## Overview
+
+| Workflow | Trigger | Purpose |
+|----------|---------|---------|
+| `test.yml` | Push to `main`, pull requests | Go tests with the race detector, code mode tests, benchmark harness |
+| `lint.yml` | Push to `main`, pull requests | `golangci-lint`, `gosec`, `govulncheck`; an unreachable-code report that does not block |
+| `docs.yml` | Push to `main` that changes the documentation, manual | Builds the site with `mkdocs build --strict` and deploys it to GitHub Pages |
+| `release.yml` | A GitHub release is created | Builds the archives with GoReleaser, then attests their build provenance |
+| `homebrew-formula-update.yml` | A GitHub release is published, manual | Checks the archives and opens a pull request that updates the formula |
+| `publish-vscode.yml` | Tag `vscode-v*`, manual | Packages the VS Code extension; publishes it for a tag |
+| `bmad-epics-sync.yml` | Push to `main` that changes `_bmad-output/planning-artifacts/epics.md`, manual | Creates the epic issues |
+| `bmad-stories-sync.yml` | Push to `main` that changes `_bmad-output/implementation-artifacts/*.md`, after the epics sync, manual | Creates or comments the story issues |
+| `bmad-story-delivery.yml` | Pull request or push that changes a story file, manual | Links an implemented story to its pull request, or closes its issue |
+| `bmad-rebuild-mapping.yml` | Manual | Rebuilds `_bmad-output/.issue-mapping.json` from the existing issues |
+| `bmad-sync-tests.yml` | Changes to `.github/tests/`, `.github/scripts/` or `.github/workflows/` | Tests the BMad scripts |
+
+`.github/dependabot.yml` is not a workflow: it keeps the dependencies and the
+action pins up to date.
+
+## Making a release
+
+1. Create a GitHub release with a tag such as `v1.5.0`. `release.yml` builds
+   the macOS and Linux archives, uploads them with `checksums.txt`, and
+   attests them.
+2. `homebrew-formula-update.yml` starts at the same time. It waits up to ten
+   minutes for the archives and for their attestation, and checks both. If
+   the provenance cannot be verified, it fails and the formula stays as it
+   is. To run it again, start it by hand with the version.
+3. Merge the pull request it opens. `brew upgrade` offers the new version
+   after that.
+
+Anybody can check an archive:
+
+```bash
+gh attestation verify <archive> --repo mmornati/leanproxy-mcp
+```
+
+## BMad sync
+
+These workflows copy the BMad planning files to GitHub issues.
 
 ```
 .github/
 ├── scripts/
-│   ├── bmad_sync.py          # Main sync script
-│   └── requirements.txt      # Runtime dependencies (pyyaml)
-├── tests/
-│   ├── requirements.txt      # Test dependencies (includes scripts/requirements.txt)
-│   ├── test_bmad_sync.py     # Unit tests (23 tests)
-│   └── fixtures/
-│       ├── epics-test.md     # Mock epics for testing
-│       └── implementation-artifacts/
-│           └── *.md          # Mock stories for testing
-└── workflows/
-    ├── bmad-sync.yml         # Sync workflow (triggered by _bmad-output/**)
-    └── bmad-sync-tests.yml   # Test workflow (triggered by .github/** changes)
+│   ├── bmad_epics_sync.py       # Epics to issues
+│   ├── bmad_stories_sync.py     # Stories to issues
+│   ├── bmad_story_delivery.py   # Links or closes the issue of an implemented story
+│   ├── bmad_rebuild_mapping.py  # Rebuilds the mapping file
+│   ├── bmad_sync_lib.py         # Shared functions and GitHub API calls
+│   ├── validate_story.py
+│   └── requirements.txt
+└── tests/                       # Unit tests and fixtures
 ```
 
-## How It Works
-
-### Workflows
-
-| Workflow | Trigger | Purpose |
-|----------|---------|---------|
-| `bmad-sync.yml` | Push to `_bmad-output/**/*.md` | Creates/updates GitHub issues |
-| `bmad-sync-tests.yml` | Changes to `.github/` files | Runs tests + actionlint |
-
-### File Actions
-
-| File Changed | Action |
+| File changed | Action |
 |--------------|--------|
-| `planning-artifacts/epics.md` (new) | Creates Epic issue + Story issues as sub-issues |
-| `planning-artifacts/epics.md` (modified) | Comments on existing Epic issue |
-| `implementation-artifacts/{story}.md` (new) | Creates Story issue, links to Epic as sub-issue |
-| `implementation-artifacts/{story}.md` (modified) | Comments on existing Story issue |
+| `planning-artifacts/epics.md` | Creates an issue for each epic that has none, once the file is validated (step 4) |
+| `implementation-artifacts/{story}.md`, new | Creates the story issue and links it to its epic as a sub-issue |
+| `implementation-artifacts/{story}.md`, modified | Adds or updates one "BMad Source Changed" comment on the issue |
 
-### Issue Tracking
+New issues get the label `bmad`. The mapping from files to issues is kept in
+`_bmad-output/.issue-mapping.json`, which the workflows commit.
 
-Mappings are stored in `_bmad-output/.issue-mapping.json`:
-
-```json
-{
-  "last_sync": "2026-05-01T12:00:00Z",
-  "epics": {
-    "1": { "issue_id": 123, "issue_number": 123, "title": "Epic 1" }
-  },
-  "stories": {
-    "1-1-user-auth": { "issue_id": 124, "issue_number": 124, "parent_epic": "1" }
-  }
-}
-```
-
-### Labels
-
-New issues are automatically labeled with `bmad` (created if not exists).
-
-## Quickstart
-
-### 1. Run Locally
+Run the tests locally:
 
 ```bash
-# Create virtual environment (if not exists)
 python3 -m venv .venv
-
-# Activate virtual environment
-source .venv/bin/activate  # Linux/macOS
-# or: .\.venv\Scripts\Activate.ps1  # Windows
-
-# Install dependencies (includes test deps)
-pip install -r .github/tests/requirements.txt
-
-# Run tests
-pytest .github/tests/test_bmad_sync.py -v
-
-# Run sync script (requires GITHUB_REPOSITORY and GITHUB_TOKEN env vars)
-GITHUB_REPOSITORY=owner/repo GITHUB_TOKEN=your_token python .github/scripts/bmad_sync.py
-```
-
-### 2. Test the Workflow
-
-Push a markdown file to `_bmad-output/` to trigger the sync workflow:
-
-```bash
-git add _bmad-output/planning-artifacts/epics.md
-git commit -m "test: trigger bmad sync workflow"
-git push
-```
-
-## BMad File Conventions
-
-### Epics File (`planning-artifacts/epics.md`)
-
-```markdown
-# Epic 1: User Authentication
-
-## Stories
-
-### 1.1 User Login
-Story description...
-```
-
-### Story Files (`implementation-artifacts/{epic}-{story}-{name}.md`)
-
-```markdown
-# Story 1-1: User Login
-...
+source .venv/bin/activate
+pip install --require-hashes -r .github/tests/requirements.txt
+pytest .github/tests/ -v
 ```
 
 ## Dependencies
@@ -136,11 +99,3 @@ dependencies are pinned the same way in `.github/docs-requirements.in` and
   written inside a `run:` script: it goes through `env:` and is validated.
 - `release.yml` builds in one job and attests in another. Only the attest job
   gets an OIDC token and it runs no third-party code.
-
-## Extending
-
-To add new file types or behaviors, modify `.github/scripts/bmad_sync.py`:
-
-- `process_epics_new()` / `process_epics_modified()` - Handle epics.md
-- `process_story_new()` / `process_story_modified()` - Handle story files
-- `create_issue()` / `add_comment()` / `link_sub_issue()` - GitHub API calls

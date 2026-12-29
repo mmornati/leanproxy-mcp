@@ -20,12 +20,14 @@ Linux, on amd64 (x86_64) and arm64.
 | Linux | amd64 (x86_64) | `leanproxy-mcp_<version>_linux_amd64.tar.gz` |
 | Linux | arm64 (aarch64) | `leanproxy-mcp_<version>_linux_arm64.tar.gz` |
 
-`<version>` is the release tag without the leading `v` (tag `v0.11` gives
-`leanproxy-mcp_0.11_linux_amd64.tar.gz`). Each release also has a
+`<version>` is the release tag without the leading `v` (tag `v1.5.0` gives
+`leanproxy-mcp_1.5.0_linux_amd64.tar.gz`). Each release also has a
 `checksums.txt` file and an SBOM (`.sbom.json`) per archive.
 
 !!! note "Windows"
-    No Windows binary is released. Windows is not tested.
+    No Windows binary is released and Windows is not tested. `make build`
+    does not build it either; `make build-windows` cross-compiles one if you
+    want to try.
 
 ## Download the binary
 
@@ -40,36 +42,50 @@ curl -fsSL https://raw.githubusercontent.com/mmornati/leanproxy-mcp/main/install
 ```
 
 It installs only the binary. It writes no config file and installs no shell
-completions (see [Shell completions](#shell-completions)). It reads two
+completions (see [Shell completions](#shell-completions)). It reads three
 environment variables:
 
 | Variable | Default | What it does |
 |---|---|---|
-| `VERSION` | `latest` | Release to install, for example `v0.11` or `0.11` |
+| `VERSION` | `latest` | Release to install, for example `v1.5.0` or `1.5.0` |
 | `INSTALL_DIR` | `/usr/local/bin` | Where to put the binary. The script uses `sudo` only if this directory is not writable |
+| `VERIFY_ATTESTATION` | `auto` | Whether to check the [build provenance](#check-the-build-provenance) of the archive. `auto`: check it when the GitHub CLI (`gh`) is installed and logged in, else say how to do it by hand. `require`: stop when it cannot be checked. `skip`: do not check |
 
-For example, to install v0.11 into `~/.local/bin` without `sudo`:
+For example, to install v1.5.0 into `~/.local/bin` without `sudo`:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/mmornati/leanproxy-mcp/main/install/install.sh | VERSION=v0.11 INSTALL_DIR="$HOME/.local/bin" sh
+curl -fsSL https://raw.githubusercontent.com/mmornati/leanproxy-mcp/main/install/install.sh | VERSION=v1.5.0 INSTALL_DIR="$HOME/.local/bin" sh
 ```
+
+When the provenance check runs and fails, nothing is installed.
 
 ### Manual download
 
 Download the archive for your platform and `checksums.txt` from the
 [GitHub Releases page](https://github.com/mmornati/leanproxy-mcp/releases),
 check the archive, extract it, and put `leanproxy-mcp` somewhere on your
-`PATH`. For example, v0.11 on Apple Silicon:
+`PATH`. For example, v1.5.0 on Apple Silicon:
 
 ```bash
-curl -fsSLO https://github.com/mmornati/leanproxy-mcp/releases/download/v0.11/leanproxy-mcp_0.11_darwin_arm64.tar.gz
-curl -fsSLO https://github.com/mmornati/leanproxy-mcp/releases/download/v0.11/checksums.txt
+curl -fsSLO https://github.com/mmornati/leanproxy-mcp/releases/download/v1.5.0/leanproxy-mcp_1.5.0_darwin_arm64.tar.gz
+curl -fsSLO https://github.com/mmornati/leanproxy-mcp/releases/download/v1.5.0/checksums.txt
 
 # Must print "OK". On Linux use: sha256sum --check --ignore-missing checksums.txt
 shasum -a 256 --check --ignore-missing checksums.txt
 
-tar -xzf leanproxy-mcp_0.11_darwin_arm64.tar.gz leanproxy-mcp
+tar -xzf leanproxy-mcp_1.5.0_darwin_arm64.tar.gz leanproxy-mcp
 sudo install -m 0755 leanproxy-mcp /usr/local/bin/leanproxy-mcp
+```
+
+### Check the build provenance
+
+`checksums.txt` comes from the same release as the archive, so it only
+catches a damaged download. The provenance attestation says more: that the
+archive was built by this repository's release workflow. Checking it needs
+the [GitHub CLI](https://cli.github.com/), logged in:
+
+```bash
+gh attestation verify leanproxy-mcp_1.5.0_darwin_arm64.tar.gz --repo mmornati/leanproxy-mcp
 ```
 
 ## Install with Homebrew (macOS and Linux)
@@ -85,8 +101,7 @@ brew install leanproxy-mcp
     you got, and use the install script above if you need the newest
     version.
 
-Releases after v0.11 also install bash, zsh and fish completions through
-the formula.
+The formula also installs bash, zsh and fish completions.
 
 ## Build from source
 
@@ -97,10 +112,11 @@ go build -o leanproxy-mcp .
 sudo mv leanproxy-mcp /usr/local/bin/
 ```
 
-The Makefile has two related targets:
+The Makefile has related targets:
 
 | Target | What it does |
 |---|---|
+| `make build` | Builds the released platforms (macOS and Linux, amd64 and arm64) into `dist/` |
 | `make build-local` | Builds for your platform into `dist/leanproxy-mcp` |
 | `make install` | Runs `go install`, which puts the binary in `$(go env GOPATH)/bin`. Make sure that directory is on your `PATH`. It does not install to `/usr/local/bin` and does not need `sudo` |
 
@@ -113,26 +129,20 @@ leanproxy-mcp version
 Example output:
 
 ```
-leanproxy-mcp version 0.11
-build date: 2026-09-24T04:56:34Z
+leanproxy-mcp version 1.5.0
+build date: 2026-12-29T10:00:00Z
 platform: darwin/arm64
-go: go1.25.14
+go: go1.27.5
 ```
 
 A binary built with plain `go build` reports `version dev` and
 `build date: unknown`.
 
-!!! note
-    The v0.11 release binary prints a few
-    `completion: failed to register completion for --...` lines on stderr
-    for every command. They are harmless and are fixed on `main`.
-
 ## Connect your IDE
 
 LeanProxy reads its upstream MCP servers from one file,
 `~/.config/leanproxy_servers.yaml`. Your IDE then starts a single MCP
-server, `leanproxy-mcp server run --stdio`, instead of each server
-separately.
+server, LeanProxy, instead of each server separately.
 
 ### Step 1: import your existing MCP servers
 
@@ -171,6 +181,13 @@ How entries are converted:
   proxy does not start itself as an upstream server.
 - A file or entry that cannot be read is printed as a warning; the other
   files are still imported.
+- If `leanproxy_servers.yaml` exists, it keeps its other sections, comments
+  and unknown keys. Servers are added to it, and the previous content is
+  saved as `leanproxy_servers.yaml.bak`.
+- Servers found in the current directory (`.vscode/mcp.json`) are written
+  with `enabled: false`, because whoever wrote that repository chose their
+  commands. With `--yes` they are skipped unless you add
+  `--include-workspace`.
 
 Example output:
 
@@ -185,12 +202,15 @@ Found 4 MCP server(s) from 3 source(s):
   Cursor:         1 server(s)
   Generic:        0 server(s)
 
-  [1] filesystem (claude) - npx
-  [2] linear (claude) - http https://mcp.linear.app/mcp
-  [3] github (claude-desktop) - docker
-  [4] events (cursor) - sse http://localhost:9000/sse
+  [1] filesystem (claude)
+        command: npx -y @modelcontextprotocol/server-filesystem /home/me/notes
+        from:    /home/me/.claude.json
+  [2] linear (claude)
+        url:     http https://mcp.linear.app/mcp
+        from:    /home/me/.claude.json
+  ...
 
-Import to ~/.config/leanproxy_servers.yaml? [y/N]:
+Import to /home/me/.config/leanproxy_servers.yaml? [y/N]:
 ```
 
 !!! warning "What `migrate` does not find"
@@ -206,7 +226,9 @@ Import to ~/.config/leanproxy_servers.yaml? [y/N]:
 
 ### Step 2: point your IDE at LeanProxy
 
-Every client starts the same command: `leanproxy-mcp server run --stdio`.
+Every client starts one command: `leanproxy-mcp server run --stdio` (one
+LeanProxy per client), or `leanproxy-mcp connect` (one
+[shared gateway](shared-gateway.md) for all of them, started on demand).
 The [Quick Start](quickstart.md#connect-your-client) has the snippet for
 Claude Code, Claude Desktop, Cursor, VS Code and OpenCode.
 
@@ -232,12 +254,6 @@ upstream servers from `leanproxy_servers.yaml`.
     configuration. Otherwise the IDE starts them twice (once directly, once
     through LeanProxy) and sees every tool twice.
 
-!!! warning "Do not use `serve` for an IDE"
-    `leanproxy-mcp serve` speaks a line-based TCP protocol that no MCP client
-    understands, and it is deprecated. Use `server run --stdio`, or
-    `server run --http` for one shared gateway
-    ([Quick Start](quickstart.md#2b-or-run-one-shared-gateway-over-http)).
-
 ## Shell completions
 
 ```bash
@@ -253,11 +269,6 @@ leanproxy-mcp completion fish > ~/.config/fish/completions/leanproxy-mcp.fish
 ```
 
 Add `--no-desc` to leave command descriptions out of the suggestions.
-
-!!! note
-    Scripts generated by the v0.11 binary complete a command called
-    `completion` instead of `leanproxy-mcp`, so they do nothing. This is
-    fixed on `main`; generate completions with a newer binary.
 
 ## Next steps
 

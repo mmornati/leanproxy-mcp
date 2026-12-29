@@ -1,5 +1,132 @@
 # Changelog
 
+## v1.5.0 (2026-12-29)
+
+### Breaking changes and what to do
+
+- **Restart the shared gateway after the upgrade.** The old version keeps running until you do, and
+  `connect` warns that it cannot check it:
+  `leanproxy-mcp daemon restart`. Without the service, stop the old gateway; `connect` starts the
+  new one.
+- **Tool pinning now withholds a changed tool by default.** In `warn` mode, a tool whose definition
+  changed after you approved it, or that the scanner flags as high severity, is hidden and refused
+  until you approve it; before, it was only reported. After you upgrade a server, run
+  `leanproxy-mcp tools pins diff <server>`, then `leanproxy-mcp tools pins approve <server> --all`.
+  To only be warned, as before, set `security.tool_pinning.mode: audit`.
+- **`leanproxy-mcp serve` is removed.** No MCP client speaks its protocol. Run a gateway with
+  `leanproxy-mcp server run --http 127.0.0.1:8765` or `leanproxy-mcp daemon install`, or have the
+  client run `leanproxy-mcp connect`. The token file is the same. See
+  [Migrating from `serve`](docs/quickstart.md#migrating-from-serve).
+- **Removed with `serve`:** the semantic cache and its vector stores (`cache stats`,
+  `cache --semantic`), redaction by a local LLM, the model router and the Anthropic cache
+  breakpoints. The config keys `cache`, `server.max_connections` and `bouncer.sidecar_always_call`
+  are ignored with a warning: delete them. You can also delete `~/.leanproxy/cache/`.
+- **The dashboard no longer uses a cookie or `/login?token=...`.** Open it with
+  `leanproxy-mcp daemon open`. A sign-in belongs to one browser tab, and ends after 12 hours or when
+  the proxy restarts. Dashboard and metrics tokens must have at least 16 characters and no
+  whitespace.
+- **Some OAuth servers need a new sign-in:** `leanproxy-mcp server login <name>`, then restart the
+  proxy. A public server can no longer name an OAuth endpoint on a private or loopback address. If
+  yours does so on purpose, set `http.auth.auth_server_metadata_url`.
+- **`connect` refuses a gateway started with `--http-allowed-hosts`** when it reaches it directly.
+  Use `leanproxy-mcp connect --url https://...` through your proxy, or remove the allowed hosts.
+- **The policy also decides resources and prompts**, as `<server>.resources/read`,
+  `<server>.resources/subscribe` and `<server>.prompts/get`. With `policy.default: deny`, add
+  `allow` rules for the ones you use.
+- **A policy rule must match the whole server name.** `github.*` no longer reaches a server named
+  `github.internal`. Annotations count for an `allow` rule only once the tool is approved. Check a
+  tool with `leanproxy-mcp policy check <server>.<tool>`.
+- **The built-in Redis and filesystem servers are read-only by default.** To write, set
+  `LEANPROXY_REDIS_READ_ONLY=false` or `LEANPROXY_FILESYSTEM_READ_ONLY=false`.
+- **Tools of the built-in Postgres, Redis and filesystem servers may need your approval again**,
+  because some of their descriptions changed: `postgresql_query`, `postgresql_execute`,
+  `redis_keys`, `read_file`, `read_multiple_files`, `write_file` and `search_files`. Approve them
+  with the two commands above.
+- **`add` asks before it passes one of your environment variables to a server** because a registry
+  entry asked for it. In a script, name each one: `--allow-env-ref NAME`.
+- **`migrate --yes` skips the servers of the current directory** (`.vscode/mcp.json`). Add
+  `--include-workspace` to import them; they are written disabled.
+- **The marketplace index is no longer refreshed in the background.** Run
+  `leanproxy-mcp marketplace sync`.
+- **`make build` no longer builds for Windows.** Use `make build-windows`, which stays untested.
+
+### Security
+
+- **`connect` checks who it talks to.** The gateway on this machine must prove that it knows the
+  token before `connect` sends it. See
+  [How `connect` checks the gateway](docs/shared-gateway.md#how-connect-checks-the-gateway).
+- **Redaction covers more:** 36 built-in patterns (was 29). New: values assigned to names such as
+  `password` or `api_key`, session cookies, bearer tokens that are not JWTs, signatures of
+  pre-signed URLs, private keys cut before their end, and tokens whose prefix changed case. Debug
+  logs use your own patterns too.
+- **The injection guard scans more**, when you enable it: upstream errors, every string of a result,
+  the lists of prompts and resources, and the whole of a large result. `max_scan_bytes` is now the
+  size of a scan window, not a limit.
+- **Custom redaction patterns are limited by size** (10,000 bytes, 5,000 compiled instructions).
+  Patterns such as `(a+)+`, refused before, are accepted.
+- `add` shows and checks everything a registry entry sets. `add` and `migrate` refuse variables that
+  change how a program is loaded.
+- A dashboard without a token no longer shows the detail of tool pinning events.
+- The built-in Postgres server limits results to 1,000 rows and 4 MiB, accepts one statement per
+  call whatever the connection string says, and never sends a write twice. The GitHub server checks
+  owner and repository names. The filesystem server never writes in `.git` or through a symbolic
+  link.
+- Release archives are attested in a job of their own, and the Homebrew formula is updated only when
+  the attestation is valid. `install.sh` checks it too when `gh` is logged in
+  (`VERIFY_ATTESTATION=auto|require|skip`). By hand:
+  `gh attestation verify <archive> --repo mmornati/leanproxy-mcp`.
+
+### Stability
+
+- The MCP port is bound before any server is started, so a port in use fails at once and leaves
+  nothing behind.
+- Shutdown is ordered and bounded: a remote server that does not answer delays it by 5 seconds at
+  most. A second signal kills the servers and exits at once.
+- Servers left by a proxy that was killed are stopped at the next start.
+- A server that crashes is restarted once at once, then with a growing delay up to 60 seconds. The
+  error quotes the last lines the server wrote on stderr.
+- A full HTTP gateway answers `503` instead of queueing without limit, and drops the sessions that
+  were never used first.
+- An error inside LeanProxy while it handles one request no longer ends the process.
+
+### Disk
+
+- **Usage data takes far less space.** A snapshot is written when a counter changed, not every 5
+  seconds, and past days are compacted. One real store went from 413 MB to 128 KB in 3.3 seconds,
+  with an identical report. This happens by itself at the first start.
+- The quarantine is limited to 30 days, 100 MB and 10,000 files, and a payload to 256 KiB. Without a
+  home directory, the request is blocked and nothing is stored.
+- `daemon.log.stderr` is cut when it passes 5 MiB. Log rotation is safe with several processes.
+- `LEANPROXY_USAGE_DIR` and `LEANPROXY_STATUS_DIR` move the usage store and the status files.
+
+### Tools
+
+- **A misspelled config key is reported.** The log names the key, its line and the likely right one.
+  The config still loads. See [Unknown keys](docs/configuration.md#unknown-keys).
+- Commands and the dashboard that edit the config keep your comments, key order and unknown keys, and
+  write nothing when the result would not load.
+- `bouncer validate-patterns` checks the proxy's own config file by default, not `./leanproxy.yaml`.
+  `connect --config` sets the config of the gateway it starts.
+- `doctor security` rates tool pinning by what the mode withholds: `warn` is OK, `audit` is a warning,
+  `off` fails.
+- The tool scanner no longer rates a parameter documented as "(optional, will use X from .env if not
+  provided)" as high severity, and no longer reports links to `json-schema.org`.
+- `migrate` adds to your existing config instead of replacing it, and saves the previous file with
+  the suffix `.bak`. The preview shows the full command and its source.
+- `tools pins list` shows a tool that the server no longer lists as `removed`.
+- `policy check` says which rule decides, and applies the same logic as the proxy.
+- The built-in servers limit a tool call to 60 seconds (`LEANPROXY_TOOL_TIMEOUT`) and a request to 8
+  MiB (`LEANPROXY_MAX_REQUEST_BYTES`). `redis_keys` uses `SCAN` instead of `KEYS`.
+- Code mode (experimental, not in the release) says at start which limits the system cannot enforce.
+  On macOS there is no kernel limit on memory; a watchdog ends the program.
+
+### Documentation
+
+- The documentation was checked against the code and describes this version. New: a
+  [list of every file on disk](docs/configuration.md#files-on-disk) with its limit,
+  [what redaction does not catch](docs/security.md#what-redaction-does-not-catch), and the `connect`
+  and `daemon` commands in the [commands reference](docs/commands.md).
+
 ## Changed in v1.4.1
 
 - **The router shows a tool's name and its server apart.** In `router` mode, `search_tools` prints

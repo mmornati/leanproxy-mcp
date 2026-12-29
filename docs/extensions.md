@@ -16,12 +16,11 @@ it on one proxy process at the address the extensions expect by default,
 `127.0.0.1:9091`:
 
 ```bash
-# A shared Streamable HTTP gateway (recommended)
 leanproxy-mcp server run --http 127.0.0.1:8765 --metrics-bind 127.0.0.1:9091
-
-# Or the deprecated serve front end
-leanproxy-mcp serve --metrics-bind 127.0.0.1:9091
 ```
+
+A gateway started by `daemon install` or `connect` has the dashboard, but not
+this endpoint.
 
 Don't point the extensions at `9090`: that is the dashboard's port, and it
 has no `/metrics` route, so you would get `404`.
@@ -66,7 +65,7 @@ code --install-extension leanproxy-cost-0.1.0.vsix
 | Setting | Default | Description |
 |---------|---------|-------------|
 | `leanproxy.metricsEndpoint` | `http://127.0.0.1:9091/metrics` | The `--metrics-bind` address plus `/metrics` |
-| `leanproxy.pollInterval` | `5000` | Polling interval in ms (minimum `1000`), used by both the status bar and the panel. The proxy records a new snapshot every 5 seconds, so polling faster only repeats it |
+| `leanproxy.pollInterval` | `5000` | Polling interval in ms (minimum `1000`), used by both the status bar and the panel. A proxy records a new snapshot at most every 5 seconds, so polling faster only repeats it |
 | `leanproxy.currencySymbol` | `$` | Currency symbol for the estimated cost saved |
 | `leanproxy.tokenCostPer1000` | `0` | Your price per 1,000 tokens. `0` shows tokens only, because LeanProxy has no built-in price table |
 

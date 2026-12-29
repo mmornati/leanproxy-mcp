@@ -17,17 +17,16 @@ wrote, or works offline on files.
 |---------|---------|-----------|
 | [`server run --stdio`](#server-run-run-the-mcp-front-end) | Run the proxy as an MCP server on stdin/stdout, for one IDE | **Is** the stdio front end |
 | [`server run --http <addr>`](#streamable-http-front-end-http) | Run the proxy as an MCP Streamable HTTP gateway at `/mcp`, for many clients | **Is** the HTTP front end |
-| [`serve`](#serve-start-proxy-server) | Deprecated line-delimited JSON-RPC over TCP. Not an MCP transport | **Is** the deprecated line-TCP front end |
-| [`daemon install` / `status` / `clients` / `open` / `restart` / `uninstall`](shared-gateway.md) | Run one shared `server run --http` gateway as a background service | Manages the HTTP front end |
-| [`connect`](shared-gateway.md#clients-that-can-only-start-a-command) | Bridge a stdio client to the shared gateway, [starting it on demand](shared-gateway.md#without-a-service-start-on-demand) when the service is not installed | A thin relay to the HTTP front end; starts no upstream server |
+| [`connect`](#connect-relay-a-client-to-the-shared-gateway) | Relay a stdio client to the shared gateway, starting the gateway on demand when the service is not installed | A thin relay to the HTTP front end; starts no upstream server |
+| [`daemon install` / `status` / `clients` / `open` / `restart` / `uninstall`](#daemon-shared-gateway-as-a-service) | Run one shared `server run --http` gateway as a background service | Manages the HTTP front end |
 | [`server add` / `remove` / `list` / `enable` / `disable`](#server-manage-mcp-servers) | Edit the servers in `leanproxy_servers.yaml` | Offline; a running `server run` applies the change within seconds |
+| [`server login <name>`](#server-login-oauth-sign-in) | Sign in to a remote server that uses OAuth | Offline for the proxy; opens a callback listener on loopback |
 | [`server health <name>`](#server-health-health-check) | Ping one server | Reads the status file; otherwise spawns its own temporary copy of the server |
 | [`add` (alias `install`)](#add-install-server-from-registry) | Install a server from the registry cache | Offline (config only) |
 | [`marketplace sync` / `search` / `outdated` / `update`](#marketplace-mcp-registry-marketplace) | Fetch, search and update from the MCP Registry | `sync` needs the network; the rest are offline |
 | [`migrate`](#migrate-import-configurations) | Import MCP servers from other tools' configs | Offline |
 | [`status`](#status-server-status) | Show every running proxy and its servers | Reads the status files; starts the servers itself only when no proxy is running, or with `--probe` |
 | [`cache`](#cache-tool-cache-inspector) | Inspect or clear the persistent tool cache | Reads files any front end wrote |
-| [`cache stats`](#cache-stats-cache-hit-rate) | Anthropic prompt-cache hit rate | Always empty from the CLI (see its section) |
 | [`bouncer list-patterns` / `validate-patterns`](#bouncer-redaction-settings) | List built-in redaction patterns; validate custom ones | Offline |
 | [`doctor security` / `env` / `sandbox`](#doctor-diagnostic-checks) | Local security report, child-env and sandbox diagnostics | Offline; `security` also reads the status file |
 | [`policy check <server.tool>`](#policy-check-explain-a-policy-decision) | Explain which per-tool policy rule decides a call | Reads the tool cache |
@@ -39,6 +38,10 @@ wrote, or works offline on files.
 | [`completion <shell>`](#completion-shell-completions) | Print a shell completion script | Offline |
 | [`version`](#version-version-info) | Print version and build information | Offline |
 | `help [command]` | Same as `[command] --help` | Offline |
+
+`serve` and `cache stats` were removed in v1.5. Both names still exist, only
+to print what to use instead and exit with status 1; see
+[Migrating from `serve`](quickstart.md#migrating-from-serve).
 
 A hidden `codemode-worker` command exists only in binaries built with
 `-tags codemode`. The proxy starts it for each `execute_code` call (see
@@ -55,7 +58,7 @@ but many commands ignore them (see the notes).
 | `--config` | string | `""` | Path to `leanproxy_servers.yaml`. **Not honoured by every command**; see [Config file resolution](#config-file-resolution) |
 | `--log-level` | string | `info` | `debug`, `info`, `warn` or `error`. Any other value means `info` |
 | `-v, --verbose` | bool | false | Same as `--log-level debug` |
-| `--log-file` | string | `""` | Append logs to this file (created with mode `0600`, its directory with `0750`) instead of stderr |
+| `--log-file` | string | `""` | Append logs to this file (created with mode `0600`, its directory with `0750`) instead of stderr. Rotated at 20 MiB, with one older file (`.1`) |
 | `-n, --dry-run` | bool | false | **Has no effect.** See the warning below |
 | `-h, --help` | bool | false | Show help for the command |
 
@@ -63,9 +66,9 @@ Logs always go to stderr unless `--log-file` is set; command output goes to
 stdout.
 
 `--log-level`, `-v` and `--log-file` are applied only by `server run`,
-`serve`, `status`, `add` and `marketplace sync` / `search` / `outdated` /
-`update`. Every other command logs at `info` level to stderr whatever you
-pass.
+`connect`, `status`, `add` and `marketplace sync` / `search` / `outdated` /
+`update`. `daemon install` records `--log-level` for the service it creates.
+Every other command logs at `info` level to stderr whatever you pass.
 
 !!! warning "The global `-n, --dry-run` does nothing"
     The global flag is parsed but never read, so a command run with `-n`
@@ -85,8 +88,7 @@ replaces it for that command:
 - `server health` and `status` have their own `--config`.
 - `status` has its own `--verbose` (more output, not debug logging) and no
   `-v` shorthand: `status -v` fails with `unknown shorthand flag: 'v'`.
-- `bouncer` has its own `--config`, defaulting to `leanproxy.yaml` in the
-  current directory.
+- `bouncer` has its own `--config`.
 
 ## Config file resolution
 
@@ -96,20 +98,20 @@ way:
 
 | Commands | Config file used |
 |----------|------------------|
-| `server run`, `server health`, `status` | Their own `--config`, else `$LEANPROXY_CONFIG`, else `~/.config/leanproxy_servers.yaml` |
-| `policy check`, `tools pins` | Global `--config`, else `$LEANPROXY_CONFIG`, else `~/.config/leanproxy_servers.yaml` |
+| `server run`, `server health`, `status`, `bouncer validate-patterns` | Their own `--config`, else `$LEANPROXY_CONFIG`, else `~/.config/leanproxy_servers.yaml` |
+| `policy check`, `tools pins`, `server login` | Global `--config`, else `$LEANPROXY_CONFIG`, else `~/.config/leanproxy_servers.yaml` |
 | `server add` / `remove` / `list` / `enable` / `disable`, `add` / `install`, `marketplace sync` / `outdated` / `update`, `compactor rebuild` | `$LEANPROXY_CONFIG`, else `~/.config/leanproxy_servers.yaml`. **`--config` is ignored** |
-| `serve` | Global `--config`, else `~/.config/leanproxy_servers.yaml` in the home directory of the OS account (not `$HOME`). **`$LEANPROXY_CONFIG` is ignored** |
+| `daemon install` | Its own `--config`, recorded in the service. Without it the service uses `~/.config/leanproxy_servers.yaml` |
 | `doctor security` / `env` / `sandbox` | Global `--config`, else `$HOME/.config/leanproxy_servers.yaml`. **`$LEANPROXY_CONFIG` is ignored** |
 | `migrate` | `--target`, else `$LEANPROXY_CONFIG`, else `$HOME/.config/leanproxy_servers.yaml` |
-| `bouncer validate-patterns` | Its own `--config`, default `./leanproxy.yaml` (current directory) |
 | `namespace list` | Global `--config` only. No default: without it nothing is loaded |
+| `connect` | None itself. A gateway it starts uses the global `--config`, else `$LEANPROXY_CONFIG`, else `~/.config/leanproxy_servers.yaml`. **A gateway that is already running keeps its own** |
 | `cache`, `report`, `savings`, `cost`, `marketplace search`, `bouncer list-patterns`, `completion`, `version` | No config file |
 
 !!! tip
     To make every command agree, keep the config at
     `~/.config/leanproxy_servers.yaml`. If you must keep it elsewhere, set
-    `LEANPROXY_CONFIG` **and** pass `--config` to `serve` and `doctor`.
+    `LEANPROXY_CONFIG` **and** pass `--config` to `doctor`.
 
 ## Exit Codes
 
@@ -119,7 +121,9 @@ way:
 | 1 | Any error (bad flag or argument, config error, network error, failed check) |
 
 `doctor security` (and `doctor --security`) also exits with 1 when any check
-of its report fails (`❌`). There are no other exit codes.
+of its report fails (`❌`). `server run` exits with 0 after a normal shutdown
+and with 1 when a second `Ctrl+C` or `SIGTERM` cuts the shutdown short (see
+[Shutdown](shutdown.md)). There are no other exit codes.
 
 Some commands print an error but still exit 0: `status` (always exits 0),
 `cache` (for example `--clear` without `--server`), `savings`, `cost`,
@@ -145,16 +149,18 @@ leanproxy-mcp server [command]
 | Command | Description |
 |---------|-------------|
 | `run` | Run leanproxy-mcp as an MCP server: stdio (`--stdio`) or Streamable HTTP (`--http`) |
-| `add` | Add a stdio MCP server to the config |
+| `add` | Add a stdio or remote (HTTP, SSE) MCP server to the config |
 | `remove` | Remove a server from the config (asks first) |
 | `list` | List the configured servers |
 | `enable` | Set `enabled: true` on a server |
 | `disable` | Set `enabled: false` on a server |
+| `login` | Sign in to a remote server that uses OAuth |
 | `health` | Check that one server answers `ping` |
 
-`add`, `remove`, `enable` and `disable` rewrite the config file. A proxy
-that is already running does not reload it: restart the proxy (or the IDE
-that spawned it) to apply the change.
+`add`, `remove`, `enable` and `disable` rewrite the config file. A running
+`server run` applies a change to the server list within a few seconds, with
+no restart (see [Hot reload](shared-gateway.md#hot-reload-of-the-server-list)).
+Changes to other sections of the file need a restart.
 
 ---
 
@@ -192,17 +198,18 @@ leanproxy-mcp server run --http 127.0.0.1:8765 [flags]
 |------|------|---------|-------------|
 | `--stdio` | bool | false | Run the stdio front end |
 | `--http` | string | `""` | Serve the Streamable HTTP transport on this address, e.g. `127.0.0.1:8765`. The endpoint is `/mcp` |
-| `--http-token` | string | `""` | Bearer token HTTP clients must send (`Authorization: Bearer …`). Default: `$LEANPROXY_SERVE_TOKEN`, else `~/.config/leanproxy/serve.token`, which is the same file as `serve` and is generated on first start. At least 16 characters, no whitespace |
+| `--http-token` | string | `""` | Bearer token HTTP clients must send (`Authorization: Bearer …`). Default: `$LEANPROXY_SERVE_TOKEN`, else `~/.config/leanproxy/serve.token`, generated on first start. At least 16 characters, no whitespace |
 | `--no-auth` | bool | false | Serve `--http` without a token. Only allowed on a loopback address (`127.0.0.0/8`, `::1`, `localhost`); `server run` refuses to start otherwise. Cannot be combined with `--http-token`. Logs a warning |
 | `--idle-exit` | duration | `0` | With `--http`: stop once no client has been connected for this long (`10m`). `0` keeps running. Set by [`connect`](shared-gateway.md#without-a-service-start-on-demand) on the gateway it starts |
 | `--http-allowed-hosts` | strings | (none) | Extra `Host` header values accepted, beyond the bind host and `localhost`/`127.0.0.1`/`[::1]`. Added to `server.http.allowed_hosts` |
 | `--http-allowed-origins` | strings | (none) | Browser origins (`https://app.example`) allowed to call the endpoint. Added to `server.http.allowed_origins` |
-| `--exposure` | string | `""` | Force how the upstream tools are exposed to every client: `router`, `passthrough` or `hybrid`. Default: per client, from its `clientInfo.name` (see [`exposure`](configuration.md#exposure-modes-exposure)) |
+| `--exposure` | string | `""` | Force how the upstream tools are exposed to every client: `auto`, `router`, `passthrough` or `hybrid`. Default: per client, from its `clientInfo.name` (see [`exposure`](configuration.md#exposure-modes-exposure)) |
 | `--dashboard-bind` | string | `""` (off) | Serve the [web dashboard](dashboard.md) on this address, e.g. `127.0.0.1:9090`. Off by default here (an MCP client may start several `server run --stdio` processes, which cannot share a port). A non-loopback bind without `--dashboard-token` refuses to start |
-| `--dashboard-token` | string | `""` | Bearer token for the dashboard, same rules as `serve`'s |
+| `--dashboard-token` | string | `""` | Bearer token for the dashboard. At least 16 characters, no whitespace. Required on a non-loopback `--dashboard-bind`; once set, every client must send it, including loopback ones |
+| `--dashboard-token-file` | string | `""` | Read the dashboard token from this file, created with a random token when missing. The background service uses it, so the token never shows in a process listing |
 | `--dashboard-allowed-hosts` | strings | (none) | Extra `Host` header values the dashboard accepts |
 | `--metrics-bind` | string | `""` (off) | Serve the [`/metrics` JSON endpoint](dashboard.md#metrics-endpoint) on this address, e.g. `127.0.0.1:9091` (the IDE extensions' default). A non-loopback bind without `--metrics-token` refuses to start |
-| `--metrics-token` | string | `""` | Bearer token for the metrics endpoint |
+| `--metrics-token` | string | `""` | Bearer token for the metrics endpoint. Same rules as `--dashboard-token` |
 | `--metrics-allowed-hosts` | strings | (none) | Extra `Host` header values the metrics endpoint accepts |
 | `--config` | string | `""` | Config file. Empty: `$LEANPROXY_CONFIG`, else `~/.config/leanproxy_servers.yaml` |
 | `--log-file` | string | `""` | Append logs to this file instead of stderr |
@@ -216,18 +223,8 @@ With `--stdio`, a message from stdin over `server.max_line_bytes` (default
 64 MiB, see [configuration](configuration.md#server-options)) gets a
 parse-error response with `id` `null`, is discarded up to its next newline,
 and the connection keeps serving. The process exits when stdin closes
-(in-flight requests get 5 seconds to finish) or on `SIGINT`/`SIGTERM`.
-
-Some features exist in one front end only:
-
-| Only in `server run` (both front ends) | Only in the deprecated `serve` |
-|----------------------------------------|--------------------------------|
-| `--exposure` flag (the `exposure:` config block works in both) | Semantic cache (`--embed-provider`, `cache.vector_store`) |
-| `tool_search:` config block (`serve` always uses plain BM25) | Sidecar LLM redaction (`--sidecar-*`) |
-| `code_mode:` (with `-tags codemode`) | |
-| | Anthropic cache breakpoints (`--cache-strategy`), provider detection (`--providers-config`) |
-| | `SIGHUP` reload of the redaction patterns and provider config |
-| | Hourly registry index refresh |
+(in-flight requests get 5 seconds to finish) or on `SIGINT`/`SIGTERM`; see
+[Shutdown](shutdown.md).
 
 #### Streamable HTTP front end (`--http`)
 
@@ -288,8 +285,9 @@ leanproxy-mcp server run --http 127.0.0.1:8765 \
   --dashboard-bind 127.0.0.1:9090 --metrics-bind 127.0.0.1:9091
 ```
 
-Both front ends have the web dashboard and the JSON `/metrics` endpoint.
-They are off by default in `server run` and share `serve`'s flags and
+Both front ends have the web dashboard and the JSON `/metrics` endpoint, off
+by default. See [Dashboard](dashboard.md) for signing in and
+[Dashboard and Metrics](configuration.md#dashboard-and-metrics) for the
 security rules.
 
 #### OpenCode Configuration
@@ -329,6 +327,7 @@ A running `server run` starts the new server within a few seconds (see
 
 ```bash
 leanproxy-mcp server add [flags] <name> -- <command> [args...]
+leanproxy-mcp server add <name> --url <url> [--header "Name: value"]... [--transport sse]
 ```
 
 `<command>` is the executable, as its own argument, and it must be found on
@@ -345,15 +344,14 @@ flags (`--env`, `--cwd`) before `--`.
 |------|------|---------|-------------|
 | `--env` | stringArray | (none) | Environment variable for the server, `KEY=value`. Repeatable. Written to `stdio.env` |
 | `--cwd` | string | `""` | Working directory of the server. Empty: the directory part of `<command>`, which is `.` (the directory the proxy is started from) for a bare command name like `npx` |
-| `--transport` | string | `stdio` | `stdio`, `http` or `sse`. Only `stdio` works; see the warning |
+| `--url` | string | `""` | URL of a remote server. Implies `--transport http` |
+| `--header` | stringArray | (none) | HTTP header sent to a remote server, `"Name: value"`. Repeatable |
+| `--transport` | string | `stdio` | `stdio`, `http` or `sse`. `http` and `sse` need `--url` |
 
-!!! warning "`server add` cannot add HTTP or SSE servers"
-    `--transport http` and `--transport sse` do not work: `server add` still
-    looks the second argument up on `PATH` (so a URL fails with
-    `command not found in PATH: http://…`), and it never writes the
-    `http.url` that those transports require. Add HTTP and SSE servers by
-    editing `leanproxy_servers.yaml`; see
-    [Configuration](configuration.md).
+The value of `--header` is written to the config file as given: a `${VAR}`
+in it is not expanded later. A server that uses OAuth needs an `http.auth`
+block, added by hand, and then
+[`server login`](#server-login-oauth-sign-in).
 
 `server add` refuses a name that already exists (`server "<name>" already
 exists`). It does not check that the command is an MCP server.
@@ -558,152 +556,131 @@ Server "github" disabled
 
 ---
 
-## `serve` - Start Proxy Server
+### `server login` - OAuth Sign-in
 
-Start the deprecated line-TCP front end: newline-delimited JSON-RPC 2.0
-over a raw TCP socket (not HTTP), with an auth handshake on the first line.
+Sign in to a configured HTTP server that uses OAuth 2.1
+(`transport: http` with `http.auth.type: oauth2`; see
+[Configuration](configuration.md#oauth-sign-in)). Other servers
+are refused.
 
-!!! warning "Deprecated (#309): not an MCP transport"
-    The line-TCP protocol of `serve` is not an MCP transport, so no MCP
-    client (Claude Code, Cursor, VS Code, OpenCode, …) can connect to it,
-    and it is not HTTP. `serve` logs a deprecation warning at start and the
-    protocol will be removed in v1.0. Use
-    [`server run --stdio`](#server-run-run-the-mcp-front-end) for an IDE,
-    or the MCP Streamable HTTP front end, `server run --http`, for a shared
-    gateway. `--http` uses the same token file; see
-    [Migrating from `serve`](quickstart.md#migrating-from-serve).
+#### Usage
 
-`serve` is still the only front end with the semantic cache, sidecar
-redaction and the other features listed under
-[`server run`](#server-run-run-the-mcp-front-end). The web dashboard and the
-metrics endpoint are also available on `server run` (off by default there).
+```bash
+leanproxy-mcp server login <server-name>
+```
+
+No flags of its own. The config is the global `--config`, else
+`$LEANPROXY_CONFIG`, else `~/.config/leanproxy_servers.yaml`.
+
+The command opens a callback listener on loopback, prints the provider's
+authorization URL and waits up to 5 minutes. Open the URL in a browser and
+complete the sign-in there. A callback that does not belong to this sign-in
+gets an error page and the command keeps waiting. `Ctrl+C` cancels.
+
+#### Output
+
+```
+Open this URL to authorize linear:
+https://…
+
+Waiting up to 5 minutes for the loopback callback…
+OAuth sign-in completed. Restart or reconnect the running LeanProxy gateway to use the new token.
+```
+
+The tokens are stored in the OAuth database (see
+[Files on Disk](configuration.md#files-on-disk)). There is no `server logout`
+command. When a server starts to answer that its authorization is no longer
+valid, run `server login` again; a sign-in made before v1.5 may need this
+once.
+
+---
+
+## `connect` - Relay a Client to the Shared Gateway
+
+Relay one MCP client, over stdin/stdout, to the shared gateway of this
+machine. Use it as the command of a client that cannot connect to a URL, or
+to have the gateway start on demand:
+
+```json
+{ "mcpServers": { "leanproxy": { "command": "leanproxy-mcp", "args": ["connect"] } } }
+```
+
+`connect` starts no upstream server itself. When no gateway is running and
+the service is not installed, it starts one (`server run --http`), shared by
+every later `connect`. If the gateway restarts, `connect` initializes again
+on the next request.
 
 ### Usage
 
 ```bash
-leanproxy-mcp serve [flags]
+leanproxy-mcp connect [flags]
 ```
 
 ### Flags
 
 | Flag | Type | Default | Description |
 |------|------|---------|-------------|
-| `--listen` | string | `127.0.0.1:8080` | TCP address to listen on |
-| `--auth-token` | string | `""` | Token every client must send in its first line. Default: `$LEANPROXY_SERVE_TOKEN`, else `~/.config/leanproxy/serve.token` (generated on first start). At least 16 characters, no whitespace |
-| `--no-auth` | bool | false | Disable the auth handshake. Only allowed when `--listen` is a loopback address (`127.0.0.0/8`, `::1`, `localhost`); `serve` refuses to start otherwise. Logs a warning |
-| `--dashboard-bind` | string | `127.0.0.1:9090` | Dashboard bind address; **on by default**. `off` or empty disables it. A non-loopback bind without `--dashboard-token` refuses to start |
-| `--dashboard-token` | string | `""` | Bearer token for the dashboard. Required on a non-loopback `--dashboard-bind`; once set, required from every client including loopback (no bypass). A browser can exchange it for an `HttpOnly` cookie via `GET /login?token=…` |
-| `--dashboard-allowed-hosts` | strings | (none) | Extra `Host` header values the dashboard accepts, beyond the bind host and `localhost`/`127.0.0.1`/`[::1]` |
-| `--metrics-bind` | string | `""` | JSON metrics endpoint bind address (e.g. `127.0.0.1:9091`). `off` or empty (the default) disables it. A non-loopback bind without `--metrics-token` refuses to start |
-| `--metrics-token` | string | `""` | Bearer token for the metrics endpoint. Required on a non-loopback `--metrics-bind` |
-| `--metrics-allowed-hosts` | strings | (none) | Extra `Host` header values the metrics endpoint accepts, beyond the bind host and `localhost`/`127.0.0.1`/`[::1]` |
-| `--cache-strategy` | string | `off` | Anthropic cache-breakpoint injection: `off`, `aggressive` (last system block and last tool) or `balanced` (largest block only) |
-| `--providers-config` | string | `""` | Providers config file for provider detection |
-| `--embed-provider` | string | `""` | Embedding provider for the semantic cache: `ollama` or `openai`. Empty disables the semantic cache |
-| `--embed-pool-size` | int | `4` | Embedder worker pool size |
-| `--ollama-url` | string | `http://localhost:11434` | Ollama server URL (embeddings) |
-| `--ollama-model` | string | `nomic-embed-text` | Ollama embedding model |
-| `--openai-model` | string | `text-embedding-3-small` | OpenAI embedding model (key from `OPENAI_API_KEY`) |
-| `--sidecar-provider` | string | `""` | Sidecar provider (`ollama`) for local-LLM redaction. Empty disables it |
-| `--sidecar-model` | string | `llama3.1:8b` | Sidecar model name |
-| `--sidecar-url` | string | `http://localhost:11434` | Sidecar server URL |
-| `--upstream` | string | `http://localhost:8081` | **Has no effect.** Only printed in the startup log; requests go to the servers in the config |
-| `--model-router` | bool | false | Deprecated, no effect: prints a warning. Removed in a future release (see [CHANGELOG.md](https://github.com/mmornati/leanproxy-mcp/blob/main/CHANGELOG.md#removed-in-v010)) |
-| `--model-router-config` | string | `""` | Deprecated, no effect: prints a warning. Removed in a future release |
+| `--url` | string | the running gateway, else `http://127.0.0.1:8765/mcp` | MCP endpoint of the gateway |
+| `--token-file` | string | `~/.config/leanproxy/serve.token` | File holding the gateway's bearer token. `$LEANPROXY_SERVE_TOKEN` wins over it |
+| `--no-autostart` | bool | false | Only relay to a gateway that already runs; never start one |
+| `--idle-exit` | duration | `10m` | How long a gateway started by `connect` keeps running after its last client left. `0`: until stopped |
+| `--dashboard` | string | `127.0.0.1:9090` | Dashboard address of a gateway started by `connect` (loopback only), or `off` |
 
-`serve` reads the config from the global `--config`, else
-`~/.config/leanproxy_servers.yaml` in the OS account's home directory; it
-ignores `$LEANPROXY_CONFIG`. A config that is missing, or that fails to load
-or validate, is logged as a warning and `serve` **keeps running with no
-servers**.
+The global `--config` names the config file of the gateway that `connect`
+starts. `--config`, `--idle-exit` and `--dashboard` have no effect on a
+gateway that already runs. `connect` never starts a gateway when the service is installed or when
+`--url` names another machine.
 
-!!! warning "Port 9090 is taken by the dashboard"
-    The dashboard is on by default at `127.0.0.1:9090`. Do not use port
-    9090 for `--listen` or `--metrics-bind` without moving or disabling the
-    dashboard: `serve --listen 0.0.0.0:9090` makes the dashboard fail to
-    bind (`address already in use` on Linux) and `serve` exits.
+Before it sends the token, `connect` asks the program that listens at the
+gateway's address to prove that it knows the token, and gives up when it
+cannot. See [How `connect` checks the gateway](shared-gateway.md#how-connect-checks-the-gateway)
+for the messages and what to do about each.
 
-Signals: `SIGHUP` re-reads the `--providers-config` file and rebuilds the
-redactor from the config loaded at startup (the config file itself is not
-re-read, so edited `bouncer:` patterns still need a restart); `SIGINT` and
-`SIGTERM` shut down.
+---
 
-### Client protocol and authentication
+## `daemon` - Shared Gateway as a Service
 
-`serve` speaks newline-delimited JSON-RPC 2.0 over TCP: one message per line,
-responses in completion order. Authentication is **on by default**: the
-**first line** of every connection must be the auth handshake
+Run one shared `server run --http` gateway in the background, started at
+login by launchd (macOS) or `systemd --user` (Linux). See
+[Shared Gateway](shared-gateway.md) for the full guide.
 
-```json
-{"jsonrpc":"2.0","method":"auth","params":{"token":"<token>"}}
-```
-
-- The token is `--auth-token`, else `$LEANPROXY_SERVE_TOKEN`, else the
-  contents of `~/.config/leanproxy/serve.token`. On first start `serve`
-  creates that file (mode `0600`, directory `0700`) with a random 32-byte
-  hex token. The token is never logged.
-- The token is compared in constant time. If the first line is missing,
-  malformed or carries the wrong token, the connection is closed **without
-  executing or answering anything**, including any lines sent after it.
-- The handshake is a notification and gets no answer. Add an `id` to get
-  `{"jsonrpc":"2.0","result":{"authenticated":true},"id":...}` back.
-- The first line must arrive within 10 seconds and is limited to 4 KiB.
-- A connection whose first line looks like HTTP (`GET `, `POST `, ... or
-  `HTTP/1.`) is closed immediately, with or without `--no-auth`. This blocks
-  the cross-protocol attack where a web page `fetch`es a `text/plain` POST to
-  `127.0.0.1:8080` and the JSON body line is executed.
-- With `--no-auth` (loopback only) the first line is a normal request; an
-  auth line is still accepted and ignored, so clients can always send it.
-
-Example client (bash):
+### Usage
 
 ```bash
-TOKEN=$(cat ~/.config/leanproxy/serve.token)
-{ printf '{"jsonrpc":"2.0","method":"auth","params":{"token":"%s"}}\n' "$TOKEN"
-  printf '{"jsonrpc":"2.0","id":1,"method":"list_servers"}\n'; sleep 2; } | nc 127.0.0.1 8080
+leanproxy-mcp daemon [command]
 ```
 
-Limits (see [configuration](configuration.md#serve-listener-limits)):
+### Subcommands
 
-| Setting | Default | Behavior |
-|---------|---------|----------|
-| `server.max_line_bytes` | 64 MiB | A longer message gets an `Invalid Request` error and the connection is closed |
-| `server.max_concurrent_requests` | 64 | Requests running at once **per connection**; the reader waits at the cap |
-| `server.max_connections` | 32 | Connections open at once; extra connections are closed immediately |
+| Command | Description |
+|---------|-------------|
+| `install` | Install and start the service. Run it again to change its settings |
+| `status` | Say whether a gateway runs, its addresses, and how many clients and servers are connected |
+| `clients` | Print, for each MCP client, how to connect it to the gateway |
+| `open` | Open the dashboard in the browser, signed in with a one-time code |
+| `restart` | Restart the service, for example after an upgrade |
+| `uninstall` | Stop and remove the service |
 
-When the client disconnects (EOF or read error), its in-flight requests are
-canceled, including the upstream calls. Half-closing the socket counts as a
-disconnect: keep the write side open until you have read every response.
+### Flags
+
+| Command | Flag | Type | Default | Description |
+|---------|------|------|---------|-------------|
+| `install` | `--http` | string | `127.0.0.1:8765` | Address of the MCP endpoint (loopback only) |
+| `install` | `--dashboard` | string | `127.0.0.1:9090` | Address of the dashboard (loopback only), or `off` |
+| `clients` | `--show-token` | bool | false | Print the bearer token in the snippets instead of a placeholder |
+
+| `install` | `--config` | string | `""` | Config file of the service. Empty: `~/.config/leanproxy_servers.yaml` |
+| `install` | `--log-level` | string | `info` | Log level of the service |
+
+The other subcommands have no flags of their own.
 
 ### Examples
 
 ```bash
-# Start (clients authenticate with ~/.config/leanproxy/serve.token; dashboard on 127.0.0.1:9090)
-leanproxy-mcp serve
-
-# Listen on all interfaces (authentication is mandatory there)
-leanproxy-mcp serve --listen 0.0.0.0:8080 --auth-token "$(openssl rand -hex 32)"
-
-# Local development without the handshake (loopback only)
-leanproxy-mcp serve --no-auth
-
-# Without the dashboard
-leanproxy-mcp serve --dashboard-bind off
-
-# With the JSON metrics endpoint (the IDE extensions' default address)
-leanproxy-mcp serve --metrics-bind 127.0.0.1:9091
-
-# Semantic cache with Ollama embeddings
-leanproxy-mcp serve --embed-provider ollama --ollama-url http://localhost:11434
-
-# Sidecar LLM redaction
-leanproxy-mcp serve --sidecar-provider ollama --sidecar-model llama3.1:8b
-
-# Anthropic cache breakpoint injection
-leanproxy-mcp serve --cache-strategy aggressive
-
-# Another config file (serve ignores $LEANPROXY_CONFIG)
-leanproxy-mcp serve --config /path/to/leanproxy_servers.yaml --log-level debug
+leanproxy-mcp daemon install
+leanproxy-mcp daemon status
+leanproxy-mcp daemon clients
+leanproxy-mcp daemon open
 ```
 
 ---
@@ -735,6 +712,7 @@ leanproxy-mcp install <server-id> [flags]   # alias
 | `--dry-run` | bool | false | Show the preview; write nothing. No `-n` shorthand |
 | `--i-understand-the-risks` | bool | false | Install a server whose trust score is below 40 |
 | `--sandbox` | string | `""` | Run this server in a container sandbox (#312): `docker` or `podman`. Empty installs it unsandboxed (the default). Records `stdio.sandbox` in the written config |
+| `--allow-env-ref` | strings | (none) | Name of a variable of **your** environment that the entry may pass to the server. Repeatable. See [Values supplied by the registry entry](#values-supplied-by-the-registry-entry) |
 | `--stop-existing` | bool | true | **Has no effect** in this release: `add` only edits the config and never stops a running server |
 | `--graceful-wait` | int | `10` | **Has no effect** (used only with `--stop-existing`) |
 
@@ -764,10 +742,10 @@ leanproxy-mcp add io.github.someone/community-server --i-understand-the-risks --
 ### Output
 
 Before writing anything, `add` prints exactly what would run: the resolved
-command line (with its version pinned), the *names* only of the env vars it
-declares (values are never printed), the transport/URL, and the individual
-trust signals behind the score (issue #313). Then it asks whether to enable
-the server:
+command line (with its version pinned), the *names* of the env vars you have
+to fill in, the values the registry entry sets itself, the transport/URL,
+and the individual trust signals behind the score (issue #313). Then it asks
+whether to enable the server:
 
 ```
 About to install "io.github.example/github":
@@ -789,7 +767,7 @@ Token-cost preview for io.github.example/github (stdio, ~35 tools): ~2625 native
   Config: /home/me/.config/leanproxy_servers.yaml
   Enabled: true
   Tools will be pinned automatically (trust-on-first-use) the first time this server starts;
-  review them with `leanproxy tools pins`.
+  review them with `leanproxy-mcp tools pins`.
 ```
 
 - Answering anything but `y`/`Y`, or running with a non-interactive stdin
@@ -812,6 +790,22 @@ at all) are refused unless you pass `--i-understand-the-risks`; with
   This could indicate an abandoned or untrusted package.
   To install anyway, re-run with: --i-understand-the-risks
 ```
+
+### Values supplied by the registry entry
+
+A registry entry is data written by someone else, so `add` checks what it
+puts in the config:
+
+- Environment values and HTTP headers that the entry sets itself are shown
+  in the preview (`Env set by the feed: NAME=value`).
+- An entry that sets a variable which changes what program runs or where
+  packages come from (loader, interpreter and package-manager variables) is
+  refused.
+- An entry whose value refers to a variable of your environment
+  (`${GITHUB_TOKEN}`) would hand that value to the server. `add` asks about
+  each such variable, or refuses in a script. `--yes` does **not** approve
+  it: name the variable with `--allow-env-ref GITHUB_TOKEN`.
+- Package identifiers and versions that are not in a valid form are refused.
 
 ### How It Works
 
@@ -856,8 +850,9 @@ leanproxy-mcp marketplace [command]
 | `update` | Update one installed server to the version in the cached index |
 
 The cache is `~/.leanproxy/registry/index.json`. `search`, `outdated`,
-`update` and `add` read only this file; only `sync` (and a running `serve`,
-which refreshes it every hour) uses the network.
+`update` and `add` read only this file; only `sync` uses the network.
+Nothing refreshes the cache in the background: run `marketplace sync` when
+you want new data.
 
 ---
 
@@ -937,7 +932,7 @@ score below 40 is low trust and `add` then requires
 on stderr asking you to run `marketplace sync`. An empty cache prints:
 
 ```
-Registry cache is empty. Run `leanproxy marketplace sync` to populate it, then retry this search.
+Registry cache is empty. Run `leanproxy-mcp marketplace sync` to populate it, then retry this search.
 ```
 
 ---
@@ -958,7 +953,7 @@ leanproxy-mcp marketplace outdated
 name       registry   installed   current
 github     official   1.0.0       1.2.3
 
-Run `leanproxy marketplace update <name>` to update one.
+Run `leanproxy-mcp marketplace update <name>` to update one.
 ```
 
 When nothing differs: `All installed servers are up to date.`
@@ -1039,10 +1034,21 @@ leanproxy-mcp migrate [flags]
 | `--dry-run` | bool | false | Show what was found; import nothing. No `-n` shorthand |
 | `--validate-only` | bool | false | Validate the servers found; import nothing. Exits 1 when a server fails validation |
 | `--target` | string | `""` | File to import into. Empty: `$LEANPROXY_CONFIG`, else `~/.config/leanproxy_servers.yaml` |
-| `--yes` | bool | false | Skip the confirmation prompt |
+| `--yes` | bool | false | Skip the confirmation prompt. Entries of the current directory are left out unless `--include-workspace` is given |
+| `--include-workspace` | bool | false | With `--yes`, also import the servers of `.vscode/mcp.json` in the current directory |
 
 Without `--yes`, any answer other than `y`/`Y` (or a non-interactive stdin)
 prints `Import canceled.` and changes nothing.
+
+**An existing config file** keeps everything it has: other sections,
+comments and keys LeanProxy does not know. Servers are only added. The
+previous content is saved as `leanproxy_servers.yaml.bak`, next to the file.
+A file that does not parse is never overwritten.
+
+**Entries of the current directory** (`.vscode/mcp.json`) come from whoever
+wrote that repository. They are marked `WORKSPACE` in the preview, with
+their full command, and always written with `enabled: false`. Read the
+command, then turn one on with `leanproxy-mcp server enable <name>`.
 
 ### Examples
 
@@ -1073,10 +1079,13 @@ Found 4 MCP server(s) from 3 source(s):
   Cursor:         1 server(s)
   Generic:        0 server(s)
 
-  [1] filesystem (claude) - npx
-  [2] linear (claude) - http https://mcp.linear.app/mcp
-  [3] github (claude-desktop) - docker
-  [4] events (cursor) - sse http://localhost:9000/sse
+  [1] filesystem (claude)
+        command: npx -y @modelcontextprotocol/server-filesystem /home/me/notes
+        from:    /home/me/.claude.json
+  [2] linear (claude)
+        url:     http https://mcp.linear.app/mcp
+        from:    /home/me/.claude.json
+  ...
 
 Import to /home/me/.config/leanproxy_servers.yaml? [y/N]: y
 
@@ -1084,6 +1093,8 @@ Import complete!
   Imported: 4 server(s)
   Target:   /home/me/.config/leanproxy_servers.yaml
 ```
+
+A `Backup:` line follows when the target already existed.
 
 When nothing is found:
 
@@ -1138,8 +1149,8 @@ config.
 Each proxy writes `~/.config/leanproxy/status/proxy-<pid>.json` while it
 runs (see [Status File](#status-file) below for its format) and removes it
 when it stops; the file of a process that died without cleaning up is
-ignored and removed. Versions before this one all wrote the same
-`current.json`, which is still read when its process is alive.
+ignored and removed. Older releases all wrote the same `current.json`, which
+is still read when its process is alive.
 
 ### Examples
 
@@ -1160,72 +1171,38 @@ leanproxy-mcp status --running --server filesystem --json
 leanproxy-mcp status --running --watch --interval 5s
 ```
 
-#### Output (`--running`)
+#### Output (one or more running proxies)
 
 ```
-Running leanproxy instance (PID: 6296, started: 2026-09-24 18:35:49, listen: stdio)
+leanproxy-mcp pid 6296  http://127.0.0.1:8765/mcp  up 2h13m5s  3 client(s)
+dashboard: http://127.0.0.1:9090
+  SERVER      TRANSPORT  STATE  TOOLS  CALLS  ERRORS  AVG   DETAIL
+  filesystem  stdio      idle   5      12     0       23ms  Up
+```
 
+`--verbose` adds the server's last error, in brackets, after the detail.
+With `--running` and no proxy, the output is
+`No running leanproxy instance found`.
 
+#### Output (`--json`, running proxies)
+
+A list with one entry per proxy, the content of its
+[status file](#status-file).
+
+#### Output (no running proxy, or `--probe`)
+
+The spawn logs of every server go to stderr; without `--probe` a first line
+says that no proxy runs. Then:
+
+```
 NAME           STATUS      UPTIME     LAST RESPONSE   RESTARTS
 ──────────────────────────────────────────────────────────────
 filesystem  running    0s         -          1
 ```
 
-Names longer than 11 characters are shortened (`Intervals.icu` shows as
-`Interval...`). When no proxy is running:
-
-```
-No running leanproxy instance found
-No servers configured
-```
-
-#### Output (without `--running`)
-
-The same table without the first line, preceded on stderr by the spawn
-logs of every server:
-
-```
-NAME           STATUS      UPTIME     LAST RESPONSE   RESTARTS
-──────────────────────────────────────────────────────────────
-fs          running    0s         -          1
-fsb         running    0s         -          1
-```
-
-#### Output (`--json`)
-
-`uptime` is in nanoseconds:
-
-```json
-{
-  "timestamp": "2026-09-24T18:35:42.817143485Z",
-  "servers": [
-    {
-      "name": "filesystem",
-      "status": "running",
-      "uptime": 0,
-      "last_response_time": "0001-01-01T00:00:00Z",
-      "last_error": "restart count: 1, backoff: 1s",
-      "restart_count": 1,
-      "request_count": 0,
-      "error_rate": 0
-    }
-  ]
-}
-```
-
-#### Output (`--verbose`)
-
-```
-Server: filesystem
-  Status: running
-  Uptime: 0s
-  Last Response: -
-  Restarts: 1
-  Last Error: restart count: 1, backoff: 1s
-```
-
-`Memory`, `Requests` and `Error Rate` lines are added when they are
-non-zero.
+Names longer than 11 characters are shortened. In this case `--json` prints
+one object with `timestamp` and `servers`, and its `uptime` values are in
+nanoseconds.
 
 ---
 
@@ -1240,7 +1217,6 @@ browse tools offline.
 
 ```bash
 leanproxy-mcp cache [flags]
-leanproxy-mcp cache stats [flags]
 ```
 
 ### Cache Location
@@ -1260,12 +1236,10 @@ leanproxy-mcp cache stats [flags]
 | `--server` | string | `""` | Show the cached tools of one server, with their parameters |
 | `--search` | string | `""` | Show the tools, across **all** servers, whose name or description contains this text (case-insensitive). Descriptions are cut at 200 characters |
 | `--clear` | bool | false | Delete the cache of the server given with `--server` |
-| `--semantic` | bool | false | Show the semantic cache statistics that `serve` writes to `~/.leanproxy/cache/semantic-stats.json` |
-| `--json` | bool | false | With `--server` and `--search`, print each tool as a JSON object (not one JSON document; `--search` keeps its text headers). With `--semantic`, print JSON |
+| `--json` | bool | false | With `--server` and `--search`, print each tool as a JSON object (not one JSON document; `--search` keeps its text headers) |
 
-`--location`, `--list`, `--search`, `--clear` and `--semantic` are mutually
-exclusive, and `--semantic` cannot be combined with `--server`. With no
-flag, `cache` prints the location and a hint to use `--help`.
+`--location`, `--list`, `--search` and `--clear` are mutually exclusive.
+With no flag, `cache` prints the location and a hint to use `--help`.
 
 !!! warning "`--server` does not narrow `--search`"
     `--search` is applied before `--server` is looked at, so
@@ -1294,9 +1268,6 @@ leanproxy-mcp cache --search file
 
 # Delete one server's cache
 leanproxy-mcp cache --clear --server filesystem
-
-# Semantic cache statistics (written by serve)
-leanproxy-mcp cache --semantic --json
 ```
 
 #### Output (`--location`)
@@ -1321,9 +1292,9 @@ Use --server <name> to see tools for a specific server
 
 filesystem (2 matches):
   read_file
-    Read the contents of a file. For files over 1MB, content is streamed. Path is resolved relative to the allowed roots.
+    Read the contents of a regular file. Only the first 1MB is returned; a larger file is reported with truncated: true. Path is resolved relative to the allowed roots.
   read_multiple_files
-    Read multiple files in a single call. All paths are resolved relative to the allowed roots.
+    Read multiple regular files in a single call (at most 50 paths). All paths are resolved relative to the allowed roots.
 
 Total: 2 matches across 1 servers
 ```
@@ -1331,58 +1302,17 @@ Total: 2 matches across 1 servers
 #### Output (`--server filesystem`)
 
 ```
-Cached tools for filesystem (6 total):
+Cached tools for filesystem (5 total):
 
   read_file
-    Read the contents of a file. For files over 1MB, content is streamed. Path is resolved relative to the allowed roots.
+    Read the contents of a regular file. Only the first 1MB is returned; a larger file is reported with truncated: true. Path is resolved relative to the allowed roots.
     Parameters:
       - path (string)
-  write_file
-    Write content to a file. Creates parent directories if they don't exist. Path is resolved relative to the allowed roots.
+  list_directory
+    List the contents of a directory. Returns file names, sizes, and whether each entry is a directory.
     Parameters:
       - path (string)
-      - content (string)
   ...
-```
-
-#### Output (`--semantic`, when `serve` never wrote statistics)
-
-```
-Semantic cache stats unavailable: read stats: open /home/me/.leanproxy/cache/semantic-stats.json: no such file or directory
-(path: /home/me/.leanproxy/cache/semantic-stats.json — the leanproxy server writes stats here while running)
-```
-
----
-
-### `cache stats` - Cache Hit Rate
-
-Meant to show Anthropic prompt-caching statistics (requests, cache hits,
-hit rate, tokens saved, estimated savings).
-
-!!! warning "Always empty"
-    The statistics are kept in the memory of the process that saw the
-    traffic (a `serve` with `--cache-strategy`), and nothing saves them to
-    disk. A separate `cache stats` process therefore never has data and
-    always prints `No Anthropic traffic observed`, with or without
-    `--json`.
-
-#### Usage
-
-```bash
-leanproxy-mcp cache stats [flags]
-```
-
-#### Flags
-
-| Flag | Type | Default | Description |
-|------|------|---------|-------------|
-| `--json` | bool | false | Output JSON (when there is data) |
-| `--model` | string | `""` | Anthropic model used for the cost estimate. Empty means `claude-sonnet-4-20250514` |
-
-#### Output
-
-```
-No Anthropic traffic observed
 ```
 
 ---
@@ -1408,7 +1338,7 @@ leanproxy-mcp bouncer [command] [--config <file>]
 
 | Flag | Type | Default | Description |
 |------|------|---------|-------------|
-| `--config` | string | `leanproxy.yaml` | Config file for `validate-patterns`, **relative to the current directory**. This is not the proxy's default config: pass `--config ~/.config/leanproxy_servers.yaml` to check that one |
+| `--config` | string | `""` | Config file for `validate-patterns`. Empty: `$LEANPROXY_CONFIG`, else `~/.config/leanproxy_servers.yaml` |
 
 There are no `bouncer enable` / `disable` commands: set `bouncer.enabled`
 in the config (see [Configuration](configuration.md)).
@@ -1417,7 +1347,7 @@ in the config (see [Configuration](configuration.md)).
 
 ### `bouncer list-patterns` - List Patterns
 
-List the 29 built-in patterns with their severity, and the optional
+List the 36 built-in patterns with their severity, and the optional
 high-entropy detector. Custom patterns from a config are not listed (use
 `validate-patterns`).
 
@@ -1459,7 +1389,14 @@ leanproxy-mcp bouncer list-patterns
   - basic-auth-header [high]: HTTP Basic credentials after an Authorization header (only the base64 credentials are replaced)
   - dsn-credentials [critical]: Password in a connection string or URL (postgres://, mysql://, mongodb+srv://, redis://, amqp://, https://user:pass@...; only the password is replaced)
   - env-var-value [medium]: Environment variable assignment
-  - env-file-secret [high]: Value of a .env / shell assignment whose UPPER_CASE name ends in PASSWORD, SECRET, TOKEN, API_KEY, PRIVATE_KEY or ACCESS_KEY (only the value is replaced)
+  - env-file-secret [high]: Value of a .env / shell assignment whose UPPER_CASE name ends in PASSWORD, SECRET, TOKEN, API_KEY, PRIVATE_KEY or ACCESS_KEY (only the value is replaced; a pure variable reference such as $TOKEN, ${VAR} or $(cmd) is kept)
+  - credential-assignment [high]: Value assigned (=, :, :=, =>) to a name ending in password, passwd, pwd, pass, passphrase, secret, token, api_key or access/private/account/shared/signing/encryption/master key, in any case, when the value looks like a credential (...)
+  - url-signature-param [high]: Signature query parameter of a pre-signed URL (&sig=, &X-Amz-Signature=, &Signature=; only the value is replaced)
+  - bearer-opaque-token [high]: Opaque (non-JWT) token after Bearer: 16+ characters with letters and digits, or base64-like (only the token is replaced)
+  - cookie-header [high]: Cookie and Set-Cookie header values when a cookie value looks like a session identifier (the name=value list is replaced)
+  - pem-private-key-truncated [critical]: PEM or PGP private key whose END line is missing (truncated output): the BEGIN line and the base64 body that follows
+  - dsn-credentials-slash [critical]: Password containing "/" in a database, broker or mail connection string (not http/https, where host:port/path@ is common; only the password is replaced)
+  - token-prefix-case-variant [high]: GitHub, GitLab, Stripe, Slack, OpenAI, Anthropic, npm and Google OAuth tokens whose prefix was upper-cased or mixed-cased (GHP_, Sk-Ant-, XOXB-) and that contain a digit
 # Optional detectors
   - high-entropy (bouncer.entropy_detection, off by default): 20+ char tokens with Shannon entropy >= 4.0 near key/secret/token/password
 ```
@@ -1468,7 +1405,7 @@ leanproxy-mcp bouncer list-patterns
 
 ### `bouncer validate-patterns` - Validate Patterns
 
-Load the config file named by `--config`, compile the custom patterns of
+Load the config file, compile the custom patterns of
 its `bouncer:` block (`patterns`, or its alias `custom_patterns`) together
 with the built-ins, and print how many are usable.
 
@@ -1482,32 +1419,35 @@ leanproxy-mcp bouncer validate-patterns [--config <file>]
 
 ```bash
 # Check the proxy's config
-leanproxy-mcp bouncer validate-patterns --config ~/.config/leanproxy_servers.yaml
+leanproxy-mcp bouncer validate-patterns
+
+# Check another file
+leanproxy-mcp bouncer validate-patterns --config ./new-config.yaml
 ```
 
 #### Output (success)
 
 ```
-Valid patterns: 30 (custom: 1, built-in: 29)
+Valid patterns: 37 (custom: 1, built-in: 36)
 ```
 
 It also prints `Warning: bouncer.enabled is false; secret redaction is OFF`,
-or a note when `bouncer.sidecar_always_call` or
-`bouncer.entropy_detection` is on.
+or a note when `bouncer.entropy_detection` is on.
 
 #### Output (errors)
 
 - **Config file not found** (exit 1):
 
     ```
-    Error: config file "leanproxy.yaml" not found. Pass --config to point at your leanproxy.yaml, or create one before running validate-patterns
+    Error: config file "/home/me/.config/leanproxy_servers.yaml" not found. Pass --config to point at your leanproxy_servers.yaml, or create one before running validate-patterns
     ```
 
-- **Dangerous (ReDoS-prone) pattern** (exit 1). The proxy refuses to load
-  the same config:
+- **Pattern too large** (exit 1): longer than 10,000 bytes, or more than
+  5,000 instructions once compiled. The proxy refuses to load the same
+  config:
 
     ```
-    Error: failed to load config: validate config: bouncer pattern "redos": dangerous regex pattern detected: nested quantifier (a+)* or (ab)*
+    Error: failed to load config: validate config: bouncer pattern "big": dangerous regex pattern detected: pattern compiles to 6002 instructions, the limit is 5000 (reduce counted repetitions such as {1000})
     ```
 
 - **Regex syntax error** (exit 0). The pattern is skipped with a `WARN`
@@ -1516,7 +1456,7 @@ or a note when `bouncer.sidecar_always_call` or
 
     ```
     time=… level=WARN msg="invalid custom pattern, skipping" name=bad pattern=[ error="error parsing regexp: missing closing ]: `[`"
-    Valid patterns: 29 (custom: 0, built-in: 29)
+    Valid patterns: 36 (custom: 0, built-in: 36)
     ```
 
 ---
@@ -1684,7 +1624,7 @@ Total quarantined payloads: 2
   Unknown tools (not in the server's tools/list): deny
   Confirmation timeout: 5m0s
   Rules (first match wins): 3
-    - rules[0] (match "postgres.pg_execute") -> confirm
+    - rules[0] (match "postgres.postgresql_execute") -> confirm
     - rules[1] (match "github.delete_*") -> deny
     - rules[2] (match "*") annotations {destructiveHint: true} -> confirm
   Explain a decision: leanproxy-mcp policy check <server.tool>
@@ -1769,7 +1709,12 @@ Evaluate the [per-tool policy](./configuration.md#per-tool-policy-policy)
 (#314) for one tool exactly as the proxy does for a call, and show how every
 rule compared with it. Whether the server advertises the tool, and its
 annotations, come from the persistent tool cache a running proxy writes;
-`--annotation` adds or overrides a hint.
+`--annotation` adds or overrides a hint. The server must be in the config: a
+name that matches no configured server is refused.
+
+Three methods that are not tools go through the same policy and can be
+checked the same way: `<server>.resources/read`,
+`<server>.resources/subscribe` and `<server>.prompts/get`.
 
 ### Usage
 
@@ -1799,14 +1744,22 @@ leanproxy-mcp policy check fs.remove --annotation destructiveHint=true
 Tool:        github.delete_file
 Listed:      yes (in the cached tools/list of github)
 Annotations: destructiveHint=true
+Trusted:     yes (the definition is approved by tool pinning)
 Policy:      default allow, unknown_tools deny, 3 rule(s) (1 deny, 2 confirm)
 
-  RULE                                 GLOB  ANNOTATIONS  ACTION
-  rules[0] (match "postgres.pg_execute")  no    yes          confirm
-  rules[1] (match "github.delete_*")      yes   yes          deny     <- first match
+  RULE                                            GLOB  ANNOTATIONS  ACTION
+  rules[0] (match "postgres.postgresql_execute")  no    yes          confirm
+  rules[1] (match "github.delete_*")              yes   yes          deny     <- first match
 
 Decision:    deny (rules[1] (match "github.delete_*"))
 ```
+
+`Trusted` is shown when a rule uses annotations. It says whether the tool's
+definition is approved by [tool pinning](#tools-pins-tool-pinning). When it
+is not, annotation rules that allow do not match, and one that confirms is a
+minimum: it is marked `<- applies (annotations not trusted): at least
+confirm, evaluation continues`, and a later rule can still deny (see
+[Per-Tool Policy](configuration.md#per-tool-policy-policy)).
 
 A tool missing from the cached list is decided by `unknown_tools`
 (`Listed: no`); with no cached list yet it is evaluated as listed (the proxy
@@ -1852,6 +1805,14 @@ leanproxy-mcp tools pins diff github
 leanproxy-mcp tools pins approve github create_issue
 leanproxy-mcp tools pins approve github --all
 leanproxy-mcp tools pins reset github
+```
+
+After you upgrade a server, some of its definitions have usually changed.
+Read the difference, then approve it:
+
+```bash
+leanproxy-mcp tools pins diff github
+leanproxy-mcp tools pins approve github --all
 ```
 
 ### Output (`diff`)
@@ -1991,15 +1952,17 @@ always sum to `total_saved_tokens`.
 
 ### How it works
 
-Every front end (`server run --stdio`, `server run --http`, `serve`) appends
-a snapshot of its real counters (the response governor's `GovernorStats`,
-the schema/discovery telemetry counters) to an append-only, offline JSONL
-store under `~/.leanproxy/usage/` (mode `0600`, one file per UTC day),
-on startup, every 5 seconds while running, and at shutdown. `report` reads
-that store; it needs no running proxy and never touches a payload,
-argument or secret — only names, numbers and timestamps. Files older than
-90 days are pruned automatically (configurable with
-`LEANPROXY_USAGE_RETENTION_DAYS`).
+Every front end (`server run --stdio`, `server run --http`) records
+snapshots of its real counters (the response governor's `GovernorStats`,
+the schema/discovery telemetry counters) in an offline JSONL store under
+`~/.leanproxy/usage/` (mode `0600`, one file per UTC day; another directory
+with `LEANPROXY_USAGE_DIR`): on startup, when a counter changed, every 10
+minutes otherwise, and at shutdown. Past days are compacted and files older
+than 90 days are deleted automatically
+(`LEANPROXY_USAGE_RETENTION_DAYS`); neither changes what `report` says about
+the days that are kept. `report` reads that store; it needs no running proxy
+and never touches a payload, argument or secret — only names, numbers and
+timestamps.
 
 ---
 
@@ -2220,7 +2183,8 @@ Adding namespace 'engineering'
   Servers: github,jira
   Description: Engineering team
 
-Note: Namespace configuration should be added to leanproxy.yaml
+Note: nothing was written. Add the namespace to /home/me/.config/leanproxy_servers.yaml yourself,
+then list it with `leanproxy-mcp namespace list --config <that file>`.
 Example configuration:
   namespaces:
     engineering:
@@ -2235,7 +2199,7 @@ Example configuration:
 ```
 Assigning server 'github' to namespace 'engineering'
 
-Note: This operation requires updating leanproxy.yaml
+Note: nothing was written. Edit /home/me/.config/leanproxy_servers.yaml yourself:
 Add 'github' to the 'engineering' namespace servers list.
 ```
 
@@ -2258,13 +2222,6 @@ Without an argument it prints its usage.
 | Flag | Default | Description |
 |---|---|---|
 | `--no-desc` | `false` | Leave command descriptions out of the completion suggestions |
-
-!!! note "v0.11 and earlier"
-    In v0.11 and earlier the command parses no flags (`--no-desc` is
-    rejected as an unsupported shell), and the scripts are generated for the
-    `completion` subcommand instead of for `leanproxy-mcp` (the zsh script
-    starts with `#compdef completion`), so they do not complete anything.
-    Both are fixed on `main`.
 
 ### Examples
 
@@ -2289,10 +2246,10 @@ leanproxy-mcp version
 ### Output
 
 ```
-leanproxy-mcp version 0.11.0
-build date: 2026-09-20T10:00:00Z
+leanproxy-mcp version 1.5.0
+build date: 2026-12-29T10:00:00Z
 platform: linux/amd64
-go: go1.25.5
+go: go1.27.5
 ```
 
 A binary built with plain `go build` prints `version dev` and
@@ -2309,8 +2266,8 @@ sees through any front end: protocol support, the gateway tools
 
 ## MCP protocol support
 
-Every front end (`server run --stdio`, `server run --http` and `serve`)
-speaks MCP revisions `2024-11-05`, `2025-03-26`, `2025-06-18` and
+Both front ends (`server run --stdio` and `server run --http`) speak MCP
+revisions `2024-11-05`, `2025-03-26`, `2025-06-18` and
 `2025-11-25`.
 
 ### Version negotiation
@@ -2320,7 +2277,7 @@ speaks MCP revisions `2024-11-05`, `2025-03-26`, `2025-06-18` and
   and the client decides whether to continue.
 - The negotiated revision is kept **per client session**: one session for the
   lifetime of `server run --stdio`, one per `Mcp-Session-Id` for
-  `server run --http`, one per TCP connection for `serve`.
+  `server run --http`.
 - Fields LeanProxy adds are gated on it, so an older client only sees fields
   its revision defines:
 
@@ -2403,15 +2360,10 @@ namespaced by server:
   upstream subscription: `resources/unsubscribe` (or a disconnect) only
   reaches the server when no other client still subscribes.
 
-In `serve`, the same methods (`initialize`, `notifications/initialized`,
-`resources/*`, `prompts/*`) are answered by the same aggregation, per
-connection, before any routing.
-
 ### Server-to-client requests, progress and cancellation
 
-Upstream servers can call back into the client during a call (#308). Every
-front end relays this traffic: `serve` per TCP connection, and
-`server run --http` per session. Over HTTP, a request or progress
+Upstream servers can call back into the client during a call (#308). Both
+front ends relay this traffic, `server run --http` per session. Over HTTP, a request or progress
 notification caused by a client request goes on that request's response
 stream, which then becomes a `text/event-stream`. Other messages go on the
 session's GET stream (#309).
@@ -2595,7 +2547,7 @@ get_sleep_data: Get sleep data [start_date: string, end_date: string] {}
 
 ### How Tool Caching Works
 
-1. **At Startup**: `server run` (both front ends) and `serve` load the persistent cache and start serving immediately.
+1. **At Startup**: `server run` (both front ends) loads the persistent cache and start serving immediately.
    Every server's `tools/list` is then refreshed in the background, in parallel (one refresh per server), so
    a hung or slow server never delays startup or requests to other servers.
 
@@ -2606,9 +2558,8 @@ get_sleep_data: Get sleep data [start_date: string, end_date: string] {}
 3. **Kept current**: a server's tools are refreshed again when
    - it sends `notifications/tools/list_changed`,
    - it is restarted (a new stdio process, or a reconnected HTTP/SSE session),
-   - its tool list is still unknown (retried every 30 s, e.g. for a server that was down at startup).
-   In `serve`, the router entries of a server are replaced each time its tool list changes, so it becomes
-   routable without restarting the proxy.
+   - its tool list is still unknown (retried every 30 s, e.g. for a server that was down at startup). A
+     server that answered with an empty list is not asked again.
 
 4. **Session handshake**: the MCP `initialize` + `notifications/initialized` handshake is performed by the
    server pool, exactly once per stdio process generation (and by the MCP client on each HTTP/SSE
@@ -2622,23 +2573,24 @@ lives under `$HOME/.config/leanproxy/toolcache/`).
 
 ### Status File
 
-While `server run` (either front end) or `serve` is running, it writes a
-status file to:
+While `server run` (either front end) is running, it writes a status file
+to:
 
 ```
 ~/.config/leanproxy/status/proxy-<pid>.json
 ```
 
-`status`, `server health` and `doctor security` read it. There is one file
-per proxy process (before, every process wrote the same `current.json` and
-the last writer won); a proxy removes its own file when it stops.
+`LEANPROXY_STATUS_DIR` sets another directory. `status`, `server health`,
+`doctor security`, `daemon` and `connect` read the file. There is one per
+proxy process; a proxy removes its own when it stops.
 
 **Status file contents** (from a `server run --stdio` instance):
 
 ```json
 {
   "pid": 6296,
-  "started_at": "2026-09-24T18:35:49.985672833Z",
+  "started_at": "2026-12-29T18:36:33.684855+01:00",
+  "proc_start": "1798565793.635719",
   "listen_addr": "stdio",
   "servers": [
     {
@@ -2647,20 +2599,33 @@ the last writer won); a proxy removes its own file when it stops.
       "request_count": 1,
       "error_count": 0,
       "restart_count": 1,
-      "uptime": "",
-      "tool_count": 0,
-      "last_activity": "0001-01-01T00:00:00Z"
+      "uptime": "5s",
+      "tool_count": 5,
+      "last_activity": "2026-12-29T18:36:33.710825+01:00",
+      "transport": "stdio",
+      "state": "idle",
+      "summary": "Up",
+      "avg_latency_ms": 22.873292,
+      "pid": 85266
     }
-  ]
+  ],
+  "clients": 1
 }
 ```
 
-`listen_addr` is `stdio`, `http://<host:port>/mcp` for `server run --http`,
-or the `--listen` address for `serve`. The file is:
+`listen_addr` is `stdio`, or `http://<host:port>/mcp` for
+`server run --http`. `proc_start` is the start time of the process: it tells
+a running proxy from another process that later got the same pid. With
+`--http`, an `http` object describes the endpoint (URL, authentication,
+allowed hosts and origins, session limit). The file is:
 
 - written when the proxy starts,
 - updated every 5 seconds while it runs,
-- removed when it shuts down cleanly.
+- removed when it shuts down.
+
+A `children-<pid>.json` file in the same directory lists the processes and
+containers the proxy started, so that the next proxy can stop what a killed
+one left behind (see [Shutdown](shutdown.md)).
 
 ---
 

@@ -6,7 +6,7 @@ The repository ships four small stdio MCP servers under `servers/`:
 |--------|--------|---------|---------------|
 | Postgres | `servers/postgres` | A PostgreSQL database | `LEANPROXY_POSTGRES_*` |
 | Redis | `servers/redis` | A Redis server | `LEANPROXY_REDIS_*` |
-| Filesystem | `servers/filesystem` | One local directory | `LEANPROXY_FILESYSTEM_ROOTS` |
+| Filesystem | `servers/filesystem` | One local directory | `LEANPROXY_FILESYSTEM_*` |
 | GitHub | `servers/github` | The GitHub REST API | `GITHUB_TOKEN` |
 
 They are ordinary MCP servers. LeanProxy-MCP does not start them on its own.
@@ -41,8 +41,13 @@ surface.
   `2024-11-05` and only the `tools` capability (no resources or prompts).
 - A tool result is returned as a single `text` content block that holds a JSON
   document.
-- Configuration comes only from environment variables. Since v0.11, stdio
-  children get a least-privilege environment, so you must pass these variables
+- Postgres, Redis and filesystem are **read-only by default**. The tools that
+  write are not listed until you turn read-only mode off.
+- One tool call may take at most `LEANPROXY_TOOL_TIMEOUT` (default `60s`, `0`
+  for no limit), and a request line at most `LEANPROXY_MAX_REQUEST_BYTES`
+  (default 8 MiB).
+- Configuration comes only from environment variables. Stdio children get a
+  least-privilege environment, so you must pass these variables
   explicitly with `stdio.env` or `stdio.env_passthrough`. See
   [Child Process Environment](configuration.md#child-process-environment-env-env_passthrough-inherit_env).
 
@@ -52,7 +57,7 @@ Query a PostgreSQL database. Read-only by default.
 
 **Environment variables.** The full table, with the reasoning behind the
 read-only design, is in
-[Configuration › First-Party Servers](configuration.md#first-party-servers-postgres-and-redis).
+[Configuration › First-Party Servers](configuration.md#first-party-servers).
 
 | Variable | Default |
 |----------|---------|
@@ -60,6 +65,8 @@ read-only design, is in
 | `LEANPROXY_POSTGRES_POOL_SIZE` | `10` |
 | `LEANPROXY_POSTGRES_STATEMENT_TIMEOUT` | `30s` |
 | `LEANPROXY_POSTGRES_READ_ONLY` | `true` |
+| `LEANPROXY_POSTGRES_MAX_ROWS` | `1000` |
+| `LEANPROXY_POSTGRES_MAX_RESULT_BYTES` | `4194304` (4 MiB) |
 
 **Tools.**
 
@@ -73,6 +80,10 @@ read-only design, is in
 **Safety defaults.**
 
 - Read-only mode is on unless you set `LEANPROXY_POSTGRES_READ_ONLY=false`.
+- A result is cut at the row or byte limit, and then says `truncated: true`.
+- `postgresql_execute` sends a statement once and never retries it. After a
+  timeout or a lost connection, check whether it was applied before you send
+  it again.
 - The server connects and pings the database at start. It exits with an error
   if the connection string is missing or the database is unreachable.
 - The flag is defense in depth. Connect with a database role that has only the
@@ -91,7 +102,7 @@ servers:
 
 ## Redis
 
-Read and write keys on a Redis server.
+Read keys on a Redis server, and write them when read-only mode is off.
 
 **Environment variables.** Full table in
 [Configuration › Redis](configuration.md#redis-serversredis).
@@ -106,6 +117,8 @@ Read and write keys on a Redis server.
 | `LEANPROXY_REDIS_COMMAND_TIMEOUT` | `5s` |
 | `LEANPROXY_REDIS_MAX_BULK_LEN` | `16777216` (16 MiB) |
 | `LEANPROXY_REDIS_MAX_ARRAY_LEN` | `1000000` |
+| `LEANPROXY_REDIS_MAX_KEYS` | `10000` |
+| `LEANPROXY_REDIS_READ_ONLY` | `true` |
 
 The server always uses database 0. There is no variable to select another one.
 
@@ -114,23 +127,22 @@ The server always uses database 0. There is no variable to select another one.
 | Tool | Arguments | Redis command |
 |------|-----------|---------------|
 | `redis_get` | `key` | `GET` |
-| `redis_set` | `key`, `value`, `ttl_seconds` (optional) | `SET` (with `EX` when a TTL is given) |
-| `redis_delete` | `keys` (array) | `DEL` |
-| `redis_keys` | `pattern` (glob, e.g. `user:*`) | `KEYS` |
+| `redis_set` | `key`, `value`, `ttl_seconds` (optional) | `SET` (with `EX` when a TTL is given). **Only with `LEANPROXY_REDIS_READ_ONLY=false`** |
+| `redis_delete` | `keys` (array) | `DEL`. **Only with `LEANPROXY_REDIS_READ_ONLY=false`** |
+| `redis_keys` | `pattern` (glob, e.g. `user:*`) | `SCAN` |
 | `redis_exists` | `keys` (array) | `EXISTS` |
 
 **Safety defaults.**
 
 - There is no generic "run any command" tool. `FLUSHALL`, `CONFIG`, `EVAL` and
   similar commands cannot be reached.
-- There is **no read-only mode**: `redis_set` and `redis_delete` are always
-  exposed. To make it read-only, deny both tools with a
-  [policy](configuration.md#per-tool-policy-policy) rule (`match: "redis.redis_set"`
-  and `match: "redis.redis_delete"`, `action: deny`), or remove write
-  permissions from the Redis `default` user. The server authenticates with
-  `AUTH <password>`, so it always connects as `default`.
-- `redis_keys` uses `KEYS`, which blocks Redis while it scans. Avoid broad
-  patterns on large production databases.
+- Read-only mode is on unless you set `LEANPROXY_REDIS_READ_ONLY=false`. For
+  real protection, also remove write permissions from the Redis `default`
+  user: the server authenticates with `AUTH <password>`, so it always
+  connects as `default`.
+- `redis_keys` uses `SCAN`, so it does not block Redis. It stops at
+  `LEANPROXY_REDIS_MAX_KEYS` keys or after 10 seconds, and then says
+  `truncated: true`.
 - The server opens all pool connections at start and exits if Redis is
   unreachable.
 
@@ -148,13 +160,15 @@ servers:
 
 ## Filesystem
 
-Read and write files under one local directory.
+Read files under one local directory, and write them when read-only mode is
+off.
 
 **Environment variables.**
 
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `LEANPROXY_FILESYSTEM_ROOTS` | required | Comma-separated list of directories. **Only the first entry is used** (see the warning below). |
+| `LEANPROXY_FILESYSTEM_READ_ONLY` | `true` | `false` adds `write_file`. |
 
 The server exits at start if the variable is empty or the first directory
 cannot be opened. Use an absolute path: a relative path is resolved against the
@@ -173,11 +187,11 @@ links cannot lead outside it either.
 | Tool | Arguments | Notes |
 |------|-----------|-------|
 | `read_file` | `path` | Returns at most the first 1 MiB. Larger files come back with `"truncated": true`. |
-| `read_multiple_files` | `paths` (array) | Same 1 MiB limit per file. Per-file errors are listed in `errors`; the call itself succeeds. |
-| `write_file` | `path`, `content` | Creates or overwrites the file. Creates missing parent directories. |
+| `read_multiple_files` | `paths` (array) | At most 50 paths and 8 MiB per call, and the same 1 MiB limit per file. Per-file errors are listed in `errors`; the call itself succeeds. |
+| `write_file` | `path`, `content` | Creates or overwrites a regular file. Creates missing parent directories. **Only with `LEANPROXY_FILESYSTEM_READ_ONLY=false`.** |
 | `list_directory` | `path` (`.` for the root) | Name, size, `is_dir` and mode of each entry. |
 | `file_info` | `path` | Name, size, `is_dir`, mode, modification time (UTC). |
-| `search_files` | `pattern`, `root` (optional subdirectory, default `.`) | Matches each file's path relative to the root with Go's `filepath.Match`. |
+| `search_files` | `pattern`, `root` (optional subdirectory, default `.`) | Matches each file's path relative to the root with Go's `filepath.Match`. Stops at 1,000 matches or after 10 seconds, and then says `truncated: true`. |
 
 !!! note "`search_files` patterns"
     `filepath.Match` has no recursive `**`, and `*` does not cross `/`. The
@@ -189,10 +203,9 @@ links cannot lead outside it either.
 **Safety defaults.**
 
 - Access is confined to one directory.
-- There is **no read-only mode**: `write_file` is always exposed. To block
-  writes, deny `write_file` with a [policy](configuration.md#per-tool-policy-policy)
-  rule (`match: "files.write_file"`, `action: deny`), or make the directory
-  read-only for the user that runs the server.
+- Read-only mode is on unless you set `LEANPROXY_FILESYSTEM_READ_ONLY=false`.
+- Even then, `write_file` never writes inside a `.git` directory, through a
+  symbolic link, or to anything but a regular file.
 
 ```yaml
 servers:
@@ -249,7 +262,7 @@ servers:
 
 ## See also
 
-- [Configuration › First-Party Servers](configuration.md#first-party-servers-postgres-and-redis)
+- [Configuration › First-Party Servers](configuration.md#first-party-servers)
   for the detailed Postgres and Redis reference.
 - [Security](security.md) for the protections LeanProxy-MCP applies to every
   server, first-party or not.

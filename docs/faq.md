@@ -7,7 +7,7 @@ Common questions about LeanProxy-MCP.
 ### What is LeanProxy-MCP?
 
 LeanProxy-MCP is a local proxy that sits between your MCP client (IDE or
-agent) and your MCP servers. The client starts one MCP server, LeanProxy,
+agent) and your MCP servers. The client talks to one MCP server, LeanProxy,
 which starts and aggregates all the others. On the way through it redacts
 secrets, can screen for prompt injection, enforces per-tool policy and tool
 pinning, and can cut the tokens that tool schemas and tool results cost.
@@ -80,11 +80,11 @@ The default is `~/.config/leanproxy_servers.yaml`. To use another file:
 
 - set `LEANPROXY_CONFIG=/path/to/file.yaml`. `server add`, `server list`,
   `server enable/disable/remove`, `add`, `migrate` and `server run` read it;
-- or pass `--config /path/to/file.yaml` to `server run`, `server health` or
-  `status`. There it takes precedence over `LEANPROXY_CONFIG`.
+- or pass `--config /path/to/file.yaml` to `server run`, `server health`,
+  `status` or `bouncer validate-patterns`. There it takes precedence over `LEANPROXY_CONFIG`.
 
 Not every command follows these rules: `server add/list/...` ignore
-`--config`, and `serve` and `doctor` ignore `LEANPROXY_CONFIG`. The full
+`--config`, and `doctor` ignores `LEANPROXY_CONFIG`. The full
 table is in
 [Config File Locations](configuration.md#config-file-locations).
 
@@ -113,20 +113,23 @@ bouncer:
       pattern: "MY_SECRET=[A-Za-z0-9]+"
 ```
 
-Check the patterns before you restart the proxy. An invalid or dangerous
-pattern stops the config from loading:
+Check the patterns before you restart the proxy. A pattern that is too large
+stops the config from loading; one that is not valid syntax is skipped with a
+warning in the log:
 
 ```bash
-leanproxy-mcp bouncer validate-patterns --config ~/.config/leanproxy_servers.yaml
+leanproxy-mcp bouncer validate-patterns
 ```
 
 ### What built-in patterns are available?
 
-29 patterns: AWS keys, GCP and Google API credentials, GitHub, GitLab,
+36 patterns: AWS keys, GCP and Google API credentials, GitHub, GitLab,
 Slack, Stripe, OpenAI, Anthropic and npm tokens, JWTs and bearer tokens,
-PEM/PGP private keys and certificates, HTTP Basic credentials, passwords in
-connection strings, a generic API-key pattern, and environment-variable and
-`.env` style secrets. Print the full list with severities:
+PEM/PGP private keys and certificates, HTTP Basic credentials, session
+cookies, signatures of pre-signed URLs, passwords in connection strings, a
+generic API-key pattern, values assigned to names such as `password` or
+`api_key`, and environment-variable and `.env` style secrets. Print the full
+list with severities:
 
 ```bash
 leanproxy-mcp bouncer list-patterns
@@ -134,7 +137,8 @@ leanproxy-mcp bouncer list-patterns
 
 A high-entropy detector is also available but off by default
 (`bouncer.entropy_detection: true`). There is no email or phone-number
-detection. See [Security](security.md#in-memory-redaction).
+detection. See
+[What redaction does not catch](security.md#what-redaction-does-not-catch).
 
 ### Is the prompt-injection guard on by default?
 
@@ -160,13 +164,31 @@ one by hand. Put `--` before the server's command:
 leanproxy-mcp server add myserver -- npx -y @modelcontextprotocol/server-filesystem "$HOME/projects"
 ```
 
-For `http` and `sse` servers, edit `~/.config/leanproxy_servers.yaml` (see
-[Quick Start](quickstart.md#1-configure-mcp-servers)).
+A remote server is added by its URL:
+
+```bash
+leanproxy-mcp server add myremote --url https://example.com/mcp
+```
+
+A running proxy picks the new server up within a few seconds.
+
+### A tool disappeared after I upgraded a server. Why?
+
+Its definition changed, and tool pinning withholds a changed tool until you
+approve it. Look at the change, then approve it:
+
+```bash
+leanproxy-mcp tools pins diff <server>
+leanproxy-mcp tools pins approve <server> --all
+```
+
+See [After you upgrade a server](configuration.md#after-you-upgrade-a-server).
 
 ### How do I start the proxy?
 
 You normally don't: your MCP client starts
-`leanproxy-mcp server run --stdio` for you
+`leanproxy-mcp server run --stdio` for you, or `leanproxy-mcp connect`, which
+starts one [shared gateway](shared-gateway.md) for all your clients
 ([Quick Start](quickstart.md#connect-your-client)). To run it by hand:
 
 ```bash
@@ -177,8 +199,10 @@ leanproxy-mcp server run --stdio
 leanproxy-mcp server run --http 127.0.0.1:8765
 ```
 
-Do not use `leanproxy-mcp serve` for an IDE. It is a deprecated, non-MCP
-TCP protocol.
+### What happened to `serve`?
+
+It was removed in v1.5: no MCP client speaks its protocol. See
+[Migrating from `serve`](quickstart.md#migrating-from-serve).
 
 ### How do I see token savings?
 
@@ -244,7 +268,8 @@ Logs go to stderr. Check one server on its own with
 
 ### IDE cannot connect
 
-1. Check that the IDE runs `leanproxy-mcp server run --stdio` (not `serve`).
+1. Check that the IDE runs `leanproxy-mcp server run --stdio` or
+   `leanproxy-mcp connect`.
 2. Check that the config has at least one enabled server:
    `leanproxy-mcp server list`.
 3. Check that a proxy is running while the IDE is connected:
@@ -254,7 +279,7 @@ Logs go to stderr. Check one server on its own with
 
 1. Check that it is on: `leanproxy-mcp doctor security`.
 2. Validate your custom patterns:
-   `leanproxy-mcp bouncer validate-patterns --config ~/.config/leanproxy_servers.yaml`.
+   `leanproxy-mcp bouncer validate-patterns`.
 3. Restart the proxy after any config change.
 
 ---
@@ -272,10 +297,8 @@ when you turn on one of these features:
 | Hybrid tool search with `provider: openai` (`tool_search.hybrid`) | Tool names and descriptions, and search queries, to the OpenAI embeddings API |
 | OpenTelemetry export (`telemetry`, or `OTEL_EXPORTER_OTLP_*`) | Traces and metrics to your OTLP endpoint |
 | `marketplace sync` | A download of the server index from the MCP Registry (or your `registry.sources`). `add`, `marketplace search`, `outdated` and `update` read the local copy |
-| Local LLM features (injection judge, response summarizer, Ollama embedder, `serve` sidecar) | The Ollama URL you configure, `http://localhost:11434` by default. If you point it at another host, tool data goes there. The summarizer refuses a non-loopback URL unless you set `response.summarize.allow_remote: true` |
-
-The same features under the deprecated `serve` command (`--embed-provider
-openai`) also send data to OpenAI.
+| `connect` or `server login`, when used with a remote gateway or server | That gateway, or the server's OAuth provider |
+| Local LLM features (injection judge, response summarizer, Ollama embedder) | The Ollama URL you configure, `http://localhost:11434` by default. If you point it at another host, tool data goes there. The summarizer refuses a non-loopback URL unless you set `response.summarize.allow_remote: true` |
 
 ### Where is data stored?
 
@@ -283,16 +306,20 @@ openai`) also send data to OpenAI.
 |---|---|
 | `~/.config/leanproxy_servers.yaml` | Configuration |
 | `~/.config/leanproxy/toolcache/` | Cached tool definitions |
-| `~/.config/leanproxy/status/proxy-<pid>.json` | Status of running instances |
+| `~/.config/leanproxy/status/` | Status of running instances, and the servers they started |
 | `~/.config/leanproxy/pins.json` | Tool pins |
-| `~/.config/leanproxy/serve.token` | Token for `server run --http` and `serve` |
+| `~/.config/leanproxy/serve.token` | Token of the HTTP gateway |
+| `~/.config/leanproxy/dashboard.token` | Token of the dashboard of the shared gateway |
+| `leanproxy/oauth.db` in `~/Library/Application Support/` (macOS) or `~/.config/` (Linux) | OAuth tokens from `server login` |
+| `~/.leanproxy/logs/` | Log of the shared gateway (20 MiB, plus one older file) |
 | `~/.leanproxy/usage/` | Usage counters for `report` (kept 90 days) |
 | `~/.leanproxy/registry/index.json` | Marketplace index |
-| `~/.leanproxy/quarantine/` | Content quarantined by the injection guard |
+| `~/.leanproxy/quarantine/` | Content quarantined by the injection guard (kept 30 days, at most 100 MB) |
 | `~/.leanproxy/results/` | Spilled tool results, only with `response.spill.disk: true` |
-| `~/.leanproxy/cache/` | Semantic cache (`serve` only) |
 
-Logs go to stderr, or to the file given with `--log-file`.
+Otherwise logs go to stderr, or to the file given with `--log-file`. Every
+path, with its limits, is in
+[Files on disk](configuration.md#files-on-disk).
 
 ### Are my secrets safe?
 

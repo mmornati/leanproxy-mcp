@@ -58,9 +58,9 @@ Measured by `make harness`: the real `leanproxy-mcp server run --stdio` binary, 
 
 MCP servers run arbitrary, third-party code with your credentials and your filesystem access, and their tool descriptions and results are untrusted input the model reads. LeanProxy sits in front of every one of them, locally, and adds the layer most setups are missing:
 
-- **Redacts secrets** in tool arguments and responses, both directions, before they reach an LLM provider. On by default: 29 built-in patterns, plus your own; an optional high-entropy detector.
+- **Redacts secrets** in tool arguments and responses, both directions, before they reach an LLM provider. On by default: 36 built-in patterns, plus your own; an optional high-entropy detector. It recognizes known formats, not every secret.
 - **Screens for prompt injection** (opt-in, `injection.enabled: true`) in requests and tool output, with configurable risk-band actions (block / quarantine / redact / log) and a local classifier.
-- **Pins every upstream tool definition** and flags drift ("rug pulls"), scans descriptions for hidden instructions and invisible unicode.
+- **Pins every upstream tool definition** and withholds a tool that changed ("rug pulls") until you approve it, scans descriptions for hidden instructions and invisible unicode.
 - **Per-tool policy**: allow / deny / confirm rules by tool and by annotation (e.g. require confirmation on anything `destructiveHint`), refuses calls to tools a server never advertised.
 - **Sandboxes** third-party stdio servers in a container with no network and no filesystem access by default, and gives each server a minimal environment instead of your full one.
 - **One command tells you where you stand:** `leanproxy-mcp doctor security` — a local-only, read-only report mapped to the [OWASP MCP Top 10](docs/security.md#owasp-mcp-top-10-security-report-doctor-security-323), with a `--json` form for CI. See [docs/security.md](docs/security.md) for the full threat model — what this protects against and what it does not.
@@ -85,8 +85,7 @@ a URL: it starts the gateway when a session needs it, every session shares
 it, and it stops by itself when the last one has left
 ([details](https://mmornati.github.io/leanproxy-mcp/shared-gateway/#without-a-service-start-on-demand)).
 
-Every client connects to the same gateway by URL and shares one set of
-servers. The dashboard shows each server with a one-line diagnosis, the
+Every client uses the same gateway and shares one set of servers. The dashboard shows each server with a one-line diagnosis, the
 connected clients and the latest tool calls, and can restart, add, disable
 or remove a server; `server add` from a terminal is picked up in seconds,
 with no restart.
@@ -233,7 +232,7 @@ LeanProxy's niche is the combination: token-cost reduction (response governor, s
 
 | Feature | Benefit |
 |:--------|:--------|
-| 🛡️ **Token Firewall** | Redacts secrets in tool arguments and responses (on by default) and, when enabled, screens calls for prompt injection — in `server run --stdio`, `server run --http` and `serve` |
+| 🛡️ **Token Firewall** | Redacts secrets in tool arguments and responses (on by default) and, when enabled, screens calls for prompt injection — in `server run --stdio` and `server run --http` |
 | ⚡ **JIT Schema Loading** | Tool schemas load only when actually called — not on every request |
 | 🔎 **Works With Native Tool Search** | Passthrough mode for clients that defer tools themselves (Claude Code, Cursor, VS Code, Claude Desktop): every tool listed as `<server>__<tool>` with full metadata and `tools/list_changed`, every security layer still applied; `--exposure` or `exposure:` to choose per client ([docs](docs/configuration.md#exposure-modes-exposure)) |
 | ✂️ **Response Token Governor** | Opt-in: drops unneeded JSON fields per tool (`keep`/`drop` projection rules, a default noise pack, or the model's `fields` argument), caps large tool results (smart head/tail truncation, structural JSON truncation), dedups a result byte-identical to one already seen this session (never across sessions), and can hand a still-oversized result to a local Ollama model for summarization (falls back to truncation on any failure) — keeps the full result per session for paged `read_result` / `grep` / `jsonpath` retrieval — −92% on a large-results session, −72% from projection alone on a GitHub issue listing, −74% on a repeated-reads session ([docs](docs/configuration.md#response-token-governor-response)) |
@@ -256,6 +255,12 @@ Releases are published for macOS and Linux (amd64 and arm64). There is no Window
 # macOS/Linux via Homebrew
 brew tap mmornati/leanproxy-mcp https://github.com/mmornati/leanproxy-mcp
 brew install leanproxy-mcp
+```
+
+Or run the install script, which picks your platform, checks the checksum and, when the GitHub CLI is logged in, the build provenance:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/mmornati/leanproxy-mcp/main/install/install.sh | sh
 ```
 
 Or download the latest release for your platform:
@@ -283,10 +288,14 @@ Servers live in `~/.config/leanproxy_servers.yaml`.
 
 ### Connect Your IDE
 
-Every client starts the same command, `leanproxy-mcp server run --stdio`. For Claude Code:
+Every client starts one command. `leanproxy-mcp server run --stdio` gives each session its own proxy; `leanproxy-mcp connect` shares [one gateway](#one-gateway-for-every-session) between all of them. For Claude Code:
 
 ```bash
+# one proxy per session
 claude mcp add leanproxy -- leanproxy-mcp server run --stdio
+
+# or one shared gateway, started on demand
+claude mcp add leanproxy -- leanproxy-mcp connect
 ```
 
 For OpenCode (`~/.config/opencode/opencode.json`):
@@ -362,30 +371,16 @@ flowchart TB
 
 ---
 
-## v0.11: What's New
+## What's New in v1.5
 
-| Feature | Description |
-|:--------|:------------|
-| 🔎 **`search_tools`** | Ranked (BM25, optional hybrid embeddings) tool search across every server in one call |
-| 🔀 **Exposure Modes** | Passthrough for clients with their own tool search (Claude Code, Claude Desktop, Cursor, VS Code), router for the rest; `--exposure` / `exposure:` to choose |
-| 🌐 **Streamable HTTP Front End** | `server run --http`: one local, token-protected gateway shared by several MCP clients; replaces the deprecated `serve` |
-| ✂️ **Response Token Governor** | Opt-in truncation with paged `read_result`, per-tool field projection, in-session dedup and optional local-LLM summarization |
-| 📌 **Tool Pinning** | Hashes every upstream tool definition, warns about or blocks rug pulls and poisoned descriptions (`leanproxy-mcp tools pins`) |
-| 🚦 **Per-Tool Policy** | Allow / deny / confirm rules per `server.tool` glob and annotation; no calls to tools a server does not advertise (`leanproxy-mcp policy check`) |
-| 🛡️ **Prompt-Injection Guard v2** | Scans decoded text and tool outputs, per-direction risk-band actions, optional local judge model |
-| 📦 **Sandbox** | Optional Docker/Podman isolation for stdio servers, with no network and no host filesystem by default |
-| 🔐 **Least-Privilege Environment** | Stdio servers get a minimal environment instead of the proxy's full one (`doctor env`) |
-| 🛒 **Marketplace Integrity** | Official MCP Registry by default, version-pinned installs, a trust score from verifiable signals only, confirm before enable |
-| 🩺 **`doctor security`** | Local security report mapped to the OWASP MCP Top 10 |
-| 📊 **Auditable `report`** | Savings report from real counters, exportable to CSV, JSON or Markdown |
-| 📈 **OpenTelemetry** | Opt-in OTLP traces and metrics for the MCP pipeline |
-| 🔄 **MCP Protocol Upgrade** | Version negotiation, resources and prompts aggregation, sampling/roots/elicitation relay, progress and cancellation |
+- **`serve` is gone**, with the semantic cache and the LLM redaction that only it had. Use `server run --http`, `daemon` or `connect`.
+- **Tool pinning withholds changed tools by default.** After you upgrade a server, review and approve: `leanproxy-mcp tools pins diff <server>`, then `leanproxy-mcp tools pins approve <server> --all`.
+- **`connect` checks the gateway** before it sends the token, and the dashboard signs in with a one-time code instead of a cookie.
+- **More is covered**: 36 redaction patterns, injection scanning of errors, listings and large results, policy rules for resources and prompts.
+- **Less disk**: usage data is compacted, and logs and the quarantine have limits.
+- **The built-in Redis and filesystem servers are read-only by default**, like Postgres.
 
-See [CHANGELOG.md](CHANGELOG.md) for the full list and the breaking changes.
-
-See [CHANGELOG.md](CHANGELOG.md#removed-in-v010) for the features removed in v0.10 (budget management,
-federation, model routing, lazy tool-schema loading, and the MLX sidecar placeholder) because they were
-never wired into any command.
+Read [Breaking changes and what to do](CHANGELOG.md#breaking-changes-and-what-to-do) before you upgrade. Earlier versions are in the [CHANGELOG](CHANGELOG.md).
 
 ---
 

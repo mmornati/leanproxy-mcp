@@ -24,7 +24,7 @@ LeanProxy-MCP is a single local Go binary that sits between the AI client and ev
 
 ## Operating Context
 
-- Installed via Homebrew, a release tarball, or `go install`; configured with `~/.config/leanproxy_servers.yaml` and added to the client as a stdio MCP server (`leanproxy-mcp server run --stdio`) or as an HTTP gateway (`serve`).
+- Installed via Homebrew, a release tarball, or `go install`; configured with `~/.config/leanproxy_servers.yaml` and added to the client as a stdio MCP server (`leanproxy-mcp server run --stdio`) or, to share one gateway between clients, with `leanproxy-mcp connect` or by URL (`leanproxy-mcp server run --http`, `leanproxy-mcp daemon install`).
 - Evaluated by reading the docs site at https://mmornati.github.io/leanproxy-mcp and the README benchmark table.
 - Terminal-first users; the docs are read beside an editor.
 

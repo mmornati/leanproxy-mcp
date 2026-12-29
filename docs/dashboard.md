@@ -2,15 +2,14 @@
 
 LeanProxy-MCP has a small web dashboard and a JSON `/metrics` endpoint. They
 show how many tokens the proxy handled and saved today and this week, per
-upstream server and per tool. Both front ends have them: `server run`
-(`--stdio` and `--http`) and the deprecated `serve`.
+upstream server and per tool. Both front ends have them: `server run --stdio`
+and `server run --http`.
 
 ## Where the numbers come from
 
 Both read the **usage store** (`~/.leanproxy/usage/`, see
 [Savings Report](savings-report.md#where-the-numbers-come-from)). Every
-front end (`server run --stdio`, `server run --http`, `serve`) appends a
-snapshot of its real counters to it every 5 seconds, and
+proxy appends a snapshot of its real counters to it when they change, and
 `leanproxy-mcp report` reads the same store. As a result:
 
 - the dashboard covers **every proxy process on this machine**, not just
@@ -50,73 +49,76 @@ separately as a cost.
 
 ## Enabling the Dashboard
 
-`serve` starts the dashboard on `127.0.0.1:9090` by default. `server run`
-has the same flags, off by default, since an MCP client may start several
-`server run --stdio` processes and they cannot all bind the same port.
-Enable it on one process, typically a shared `server run --http` gateway:
+A gateway started by [`daemon install`](shared-gateway.md) or by `connect`
+has the dashboard on `127.0.0.1:9090`: open it with
+`leanproxy-mcp daemon open`.
+
+A `server run` you start yourself has it off by default, since an MCP client
+may start several `server run --stdio` processes and they cannot all bind the
+same port. Enable it on one process, typically a shared gateway:
 
 ```bash
-# server run (the recommended front end)
-leanproxy-mcp server run --http 127.0.0.1:8765 --dashboard-bind 127.0.0.1:9090
-
-# serve (deprecated line-TCP front end): on by default
-leanproxy-mcp serve
-
-# Another address
-leanproxy-mcp serve --dashboard-bind 127.0.0.1:9095
-
-# Disable the dashboard
-leanproxy-mcp serve --dashboard-bind off
+leanproxy-mcp server run --http 127.0.0.1:8765 \
+  --dashboard-bind 127.0.0.1:9090 --dashboard-token-file ~/.config/leanproxy/dashboard.token
 ```
-
-!!! note "Port 9090 is taken by default under `serve`"
-    Because `serve`'s dashboard binds `127.0.0.1:9090` by default, any other
-    listener you give `serve` on that address (`--listen` or
-    `--metrics-bind`) fails to start. Pick another port, or move the
-    dashboard.
 
 | Flag | Default | Description |
 |------|---------|-------------|
-| `--dashboard-bind` | `serve`: `127.0.0.1:9090`; `server run`: off | Bind address. `off` or empty disables the dashboard. |
-| `--dashboard-token` | none | Bearer token. Required on a non-loopback bind, and for the admin write actions. |
+| `--dashboard-bind` | off | Bind address. `off` or empty disables the dashboard. |
+| `--dashboard-token` | none | Bearer token, at least 16 characters, no whitespace. Required on a non-loopback bind, and for the admin write actions. |
 | `--dashboard-token-file` | none | Read the token from this file instead (created with a random token if missing), so it does not appear in a process listing. |
 | `--dashboard-allowed-hosts` | none | Extra `Host` header values to accept. |
 
 ### Authentication
 
 A non-loopback `--dashboard-bind` (anything but `127.0.0.1`, `localhost` or
-`::1`) **requires** `--dashboard-token`. Without one, the proxy refuses to
-start rather than expose the dashboard unauthenticated:
+`::1`) **requires** a token. Without one, the proxy refuses to start rather
+than expose the dashboard unauthenticated:
 
 ```bash
-leanproxy-mcp server run --http 127.0.0.1:8765 --dashboard-bind 0.0.0.0:9090 --dashboard-token my-secret-token
+leanproxy-mcp server run --http 127.0.0.1:8765 \
+  --dashboard-bind 0.0.0.0:9090 --dashboard-token "$(openssl rand -hex 32)"
 ```
 
 A loopback bind works without a token. Once a token **is** configured,
 every client must send it, loopback included. There is no bypass for local
 processes.
 
-Send the token on every request:
+A script sends the token on every request:
 
 ```
-Authorization: Bearer my-secret-token
+Authorization: Bearer <token>
 ```
 
-Or, from a browser, exchange it once for a cookie:
+### Signing in
 
-```
-GET /login?token=my-secret-token
+A browser signs in with a one-time code, never with the token itself. For
+the shared gateway, one command does it:
+
+```bash
+leanproxy-mcp daemon open
 ```
 
-A browser is then redirected to the dashboard (anything else gets a plain
-`200`). `GET /login?code=<code>` does the same with a one-time code
-obtained from an authenticated `POST /login/code` (valid once, for one
-minute): `leanproxy-mcp daemon open` uses it so the token itself never
-reaches a command line or the browser history. The cookie holds a random session id kept by the proxy, valid 12 hours
-(a proxy restart signs every browser out), never the token itself. It is
-an `HttpOnly`, `SameSite=Strict` cookie (also `Secure` when served
-over TLS), so later page loads need no header. Without a configured token,
-`/login` returns 404.
+It asks the dashboard for a code, which works once and for one minute, and
+opens the page with it. The page trades the code for a session that is kept
+in **that tab only**: there is no cookie, so a new tab or another browser
+needs its own sign-in. A session lasts 12 hours, and a restart of the proxy
+ends every session. Run the command again to sign in again.
+
+For a dashboard you started yourself with `--dashboard-token`, get a code
+with the token, then open `http://127.0.0.1:9090/login?code=<code>`:
+
+```bash
+curl -s -X POST -H "Authorization: Bearer $TOKEN" http://127.0.0.1:9090/login/code
+```
+
+After ten wrong codes in a minute, the address that sent them gets `429` with
+a `Retry-After` header. Without a configured token there is nothing to sign
+in to: `/login` returns 404 and the dashboard is read-only.
+
+!!! note "Changed in v1.5"
+    `/login?token=…` and the session cookie are gone. A bookmark that
+    contains the token no longer works; use `daemon open` or a code.
 
 The dashboard does not use TLS itself. On a non-loopback bind, traffic,
 including the token, is sent in clear text unless you put a TLS proxy in
@@ -130,15 +132,14 @@ The dashboard only serves requests whose `Host` header is the bind host,
 DNS rebinding: a page on an unrelated site cannot reach `127.0.0.1:9090`
 through a victim's browser. A state-changing request whose `Origin` header
 does not match the request's own host is rejected the same way. Every
-response also carries a same-origin `Content-Security-Policy`,
-`X-Frame-Options: DENY`, `Referrer-Policy: no-referrer` and
+response also carries a same-origin `Content-Security-Policy` that also
+forbids framing, `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer` and
 `X-Content-Type-Options: nosniff`.
 
 ## Dashboard UI
 
 The dashboard is an HTMX page at `http://127.0.0.1:9090/` that refreshes
-itself every few seconds. Under `server run` it opens with the admin
-views: the upstream servers and their state, the connected clients and the
+itself every few seconds. It opens with the admin views: the upstream servers and their state, the connected clients and the
 recent tool calls, with actions to restart, enable, disable, add and
 remove servers when the dashboard has a token. They are described in
 [Shared Gateway and Admin Dashboard](shared-gateway.md#the-admin-dashboard).
@@ -155,23 +156,31 @@ The tool pinning panel lists servers pinned on first use, tools added,
 changed or removed, server identity changes, scanner findings and cross-server
 name collisions, with server, tool and severity. Review and approve them with
 `leanproxy-mcp tools pins diff` and `approve` (see
-[Commands](./commands.md#tools-pins-tool-pinning)).
+[Commands](./commands.md#tools-pins-tool-pinning)). A dashboard without a
+token leaves out the detail of each event.
 
 ## API Endpoints
 
+When the dashboard has a token, every endpoint needs it (or a session)
+except `/`, `/static/...` and the sign-in page, which hold no data.
+
 | Endpoint | Method | Returns |
 |----------|--------|---------|
-| `/` | GET | Dashboard HTML page |
+| `/` | GET | Dashboard HTML page, without data |
 | `/api/dashboard` | GET | HTML fragment with the summary cards |
+| `/api/dashboard/meta` | GET | HTML fragment with the reporting windows |
 | `/api/dashboard/json` | GET | The usage summary as JSON (below); `503` when the usage store cannot be read |
 | `/api/dashboard/servers` | GET | HTML table of today's servers |
 | `/api/dashboard/servers/{server}` | GET | HTML drill-down: today's tools for one server |
 | `/api/dashboard/tool-pins` | GET | HTML table of the latest 50 tool pinning events |
-| `/admin/servers`, `/admin/sessions`, `/admin/calls` | GET | HTML fragments of the admin views |
+| `/admin/overview`, `/admin/servers`, `/admin/sessions`, `/admin/calls` | GET | HTML fragments of the admin views |
 | `/api/admin/overview`, `/servers`, `/sessions`, `/calls` | GET | The admin views as JSON (see [Admin API](shared-gateway.md#admin-api)) |
 | `/admin/servers`, `/admin/reload`, `/admin/servers/{server}/restart\|enable\|disable\|remove` | POST | Write actions; token required (see [Managing servers](shared-gateway.md#managing-servers-from-the-dashboard)) |
 | `/static/...` | GET | Static assets (`htmx.min.js`, `app.css`, `app.js`) |
-| `/login?token=…` | GET | Exchanges a valid token for a session cookie |
+| `/login` | GET | Sign-in page; reads the one-time code from `?code=` |
+| `/login/code` | POST | A one-time code, valid for one minute. Needs the token itself |
+| `/login/session` | POST | Trades a one-time code for a session |
+| `/logout` | POST | Ends the session. Returns `204` |
 
 ### JSON Response Format
 
@@ -218,7 +227,6 @@ available on both front ends and off by default:
 
 ```bash
 leanproxy-mcp server run --http 127.0.0.1:8765 --metrics-bind 127.0.0.1:9091
-leanproxy-mcp serve --metrics-bind 127.0.0.1:9091
 ```
 
 `127.0.0.1:9091` is the extensions' default address. `9090` is the
@@ -226,8 +234,8 @@ dashboard's, and it has no `/metrics` route.
 
 | Flag | Default | Description |
 |------|---------|-------------|
-| `--metrics-bind` | empty (disabled) | Bind address. `off` or empty disables it. Under `serve`, do not use `127.0.0.1:9090` while the dashboard is on its default address. |
-| `--metrics-token` | none | Bearer token (`Authorization: Bearer <token>`). Required on a non-loopback bind. There is no cookie login. |
+| `--metrics-bind` | empty (disabled) | Bind address. `off` or empty disables it. |
+| `--metrics-token` | none | Bearer token (`Authorization: Bearer <token>`), at least 16 characters, no whitespace. Required on a non-loopback bind. There is no browser sign-in. |
 | `--metrics-allowed-hosts` | none | Extra `Host` header values to accept. |
 
 The endpoint accepts only `GET`. Host validation is the same as for the

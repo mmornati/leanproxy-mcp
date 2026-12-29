@@ -24,27 +24,32 @@ notice pointing here. `report` was rewritten to read only real counters.
 
 ## Where the numbers come from
 
-Every front end (`server run --stdio`, `server run --http`, `serve`)
-maintains the same process-wide counters (`pkg/metrics.Snapshot`): the
+Both front ends (`server run --stdio` and `server run --http`) maintain the same process-wide counters (`pkg/metrics.Snapshot`): the
 response governor's `GovernorStats` (`pkg/mcp/middleware_governor.go`,
 issues #319-#321) and the schema/discovery telemetry counters
 (`pkg/mcp/telemetry.go`, this issue). The counters are kept whether or not
-OpenTelemetry is enabled. `server run` and `serve` can also expose them
-live, on the JSON `/metrics` endpoint, when started with `--metrics-bind`
+OpenTelemetry is enabled. `server run` can also expose them live, on the JSON `/metrics` endpoint, when started with `--metrics-bind`
 (off by default; see [Dashboard](dashboard.md#metrics-endpoint)). You do
 not need that endpoint: each front end appends a snapshot of
 `pkg/metrics.Snapshot()` to an append-only, per-UTC-day JSONL store
-(`pkg/usage`) under `~/.leanproxy/usage/`, mode `0600`:
+(`pkg/usage`) under `~/.leanproxy/usage/` (`LEANPROXY_USAGE_DIR` names
+another directory), mode `0600`:
 
 - once at startup,
-- every 5 seconds while running (the same tick the status file already
-  uses),
-- and once more at shutdown (SIGINT/SIGTERM or, for `server run --stdio`,
-  EOF on stdin),
+- while running, when a counter changed (looked at every 5 seconds), and
+  every 10 minutes otherwise,
+- and once more at shutdown,
 
-so even a short-lived session leaves at least one record behind. Files
-older than 90 days are pruned on every process start (configurable with
-`LEANPROXY_USAGE_RETENTION_DAYS`, a positive integer number of days).
+so even a short-lived session leaves at least one record behind.
+
+When a proxy starts, and every 6 hours after that, the store is maintained:
+
+- files older than 90 days are deleted (configurable with
+  `LEANPROXY_USAGE_RETENTION_DAYS`, a positive integer number of days);
+- past days are compacted to the first and the last record of each session.
+  The records in between are cumulative, so `report` gives the same result
+  without them. On one real store this reduced 413 MB to 128 KB in 3.3
+  seconds, with an identical report.
 
 `report` reads that store — `pkg/usage.Store.Load(since)` — and builds the
 report (`pkg/usage.BuildSavingsReport`) from it. It needs no running proxy.
@@ -57,8 +62,7 @@ double count).
 
 The [web dashboard](dashboard.md), the `/metrics` endpoint's `usage`
 section and the [IDE extensions](extensions.md) read the same store, from
-a running proxy (`server run` or `serve` with `--dashboard-bind` /
-`--metrics-bind`). They show two fixed windows, **today** (since 00:00 UTC)
+a running proxy (`server run` with `--dashboard-bind` / `--metrics-bind`). They show two fixed windows, **today** (since 00:00 UTC)
 and **week to date** (since Monday 00:00 UTC), computed with the same
 `BuildSavingsReport`, so their totals are `report`'s `total_*` numbers.
 There is one difference in how a window is cut:
