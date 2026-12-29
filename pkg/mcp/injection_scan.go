@@ -23,16 +23,16 @@ import (
 //     name, title, description and URI of a resource_link, resource.uri,
 //     annotations, _meta, mime types. Keys are classified where the
 //     upstream chooses them (structuredContent, _meta). Only binary
-//     payloads are skipped (the "data" of an image or audio block, the
-//     "blob" of a resource);
-//   - a JSON-RPC error from upstream: error.message and every string of
-//     error.data;
+//     payloads are skipped: the "data" member of a content block and the
+//     "blob" member of a resource, when they hold nothing but base64;
+//   - a JSON-RPC error, for every method that is forwarded upstream:
+//     error.message and every string of error.data;
 //   - prompts/list, resources/list, resources/templates/list: each entry
 //     is checked on its own (see injection_lists.go).
 //
 // Nothing is sampled: text longer than max_scan_bytes (256 KiB by
 // default) is classified in windows of that size which overlap by
-// scanWindowOverlap, so an instruction placed after megabytes of padding
+// injection.WindowOverlap, so an instruction placed after megabytes of padding
 // is read like one at the top.
 
 // scanKind is the kind of message being classified.
@@ -49,12 +49,6 @@ const (
 	// scanList: prompts/list, resources/list, resources/templates/list.
 	scanList
 )
-
-// scanWindowOverlap is how much consecutive classification windows share.
-// It is several times the longest text a pattern looks at at once
-// (injection's pattern windows are under 1 KiB), so a phrase cut by one
-// window boundary lies whole inside the next window.
-const scanWindowOverlap = 4096
 
 // maxNestedScanDepth is how many levels of JSON-inside-a-string are opened.
 const maxNestedScanDepth = 3
@@ -77,7 +71,8 @@ func keyIs(e bouncer.JSONPathElem, k string) bool {
 }
 
 // inScope reports whether string s of a message of kind k is classified.
-func inScope(k scanKind, s bouncer.JSONString) bool {
+// data is the document s belongs to.
+func inScope(k scanKind, s bouncer.JSONString, data []byte) bool {
 	p := s.Path
 	switch k {
 	case scanRequest, scanError:
@@ -87,12 +82,57 @@ func inScope(k scanKind, s bouncer.JSONString) bool {
 			// Keys are schema, except where the upstream picks them.
 			return len(p) > 1 && freeForm(p[:len(p)-1])
 		}
-		if n := len(p); n > 1 && (keyIs(p[n-1], "data") || keyIs(p[n-1], "blob")) && !freeForm(p[:n-1]) {
-			return false // base64 payload of an image, audio or blob item
+		if k != scanList && !s.Escaped && binaryMember(p) && isBase64(data[s.Start:s.End]) {
+			return false // payload of an image, audio or blob item
 		}
 		return true
 	}
 	return false
+}
+
+// binaryMember reports whether p is the "data" member of a content block
+// or the "blob" member of a resource: content[i].data,
+// content[i].resource.blob, contents[i].blob, messages[i].content.data,
+// messages[i].content[j].data, messages[i].content.resource.blob.
+func binaryMember(p []bouncer.JSONPathElem) bool {
+	n := len(p)
+	if n < 3 || !(keyIs(p[0], "content") || keyIs(p[0], "contents") || keyIs(p[0], "messages")) || p[1].Index < 0 {
+		return false
+	}
+	rest := p[2 : n-1] // between the item and the member
+	if keyIs(p[0], "messages") {
+		if len(rest) == 0 || !keyIs(rest[0], "content") {
+			return false
+		}
+		rest = rest[1:]
+		if len(rest) > 0 && rest[0].Index >= 0 {
+			rest = rest[1:]
+		}
+	}
+	switch {
+	case keyIs(p[n-1], "data"):
+		return len(rest) == 0 && !keyIs(p[0], "contents")
+	case keyIs(p[n-1], "blob"):
+		if keyIs(p[0], "contents") {
+			return len(rest) == 0
+		}
+		return len(rest) == 1 && keyIs(rest[0], "resource")
+	}
+	return false
+}
+
+// isBase64 reports whether raw holds only characters of the base64
+// alphabets (standard and URL-safe) and padding.
+func isBase64(raw []byte) bool {
+	for _, c := range raw {
+		switch {
+		case c >= 'A' && c <= 'Z', c >= 'a' && c <= 'z', c >= '0' && c <= '9',
+			c == '+', c == '/', c == '=', c == '-', c == '_':
+		default:
+			return false
+		}
+	}
+	return true
 }
 
 // freeForm reports whether p passes through a member whose content the
@@ -126,7 +166,7 @@ func requestRouting(invokeEnvelope bool, s bouncer.JSONString) bool {
 // data is not valid JSON.
 func collectSegments(data []byte, k scanKind, invokeEnvelope bool) (segs []segment, ok bool) {
 	ok = bouncer.WalkJSONStrings(data, func(s bouncer.JSONString) {
-		if !inScope(k, s) {
+		if !inScope(k, s, data) {
 			return
 		}
 		segs = append(segs, segment{
@@ -195,38 +235,8 @@ func buildScanText(tb *injection.TextBuilder, data []byte, segs []segment) {
 	}
 }
 
-// classifyText scores normalized text. Text longer than window bytes is
-// classified window by window (consecutive windows overlap by
-// scanWindowOverlap) and the results are combined as one classification of
-// the whole text would be: each pattern counts once.
+// classifyText scores normalized text of any size (see
+// injection.Classifier.ClassifyWindows).
 func classifyText(c *injection.Classifier, text []byte, window int) injection.Result {
-	if len(text) <= window {
-		return c.ClassifyNormalized(text)
-	}
-	overlap := scanWindowOverlap
-	if overlap > window/2 {
-		overlap = window / 2
-	}
-	var out injection.Result
-	seen := map[string]bool{}
-	for start := 0; ; start += window - overlap {
-		end := start + window
-		if end > len(text) {
-			end = len(text)
-		}
-		for _, m := range c.ClassifyNormalized(text[start:end]).Matches {
-			if !seen[m.PatternName] {
-				seen[m.PatternName] = true
-				out.Matches = append(out.Matches, m)
-				out.RiskScore += m.Weight
-			}
-		}
-		if end == len(text) {
-			break
-		}
-	}
-	if out.RiskScore > 100 {
-		out.RiskScore = 100
-	}
-	return out
+	return c.ClassifyWindows(text, window)
 }

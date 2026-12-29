@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/mmornati/leanproxy-mcp/pkg/bouncer"
 	"github.com/mmornati/leanproxy-mcp/pkg/bouncer/injection"
@@ -73,6 +74,11 @@ func (st *injectionState) checkList(ctx context.Context, req *Request, resp *Res
 	if err := json.Unmarshal(result[arrStart:arrEnd], &entries); err != nil {
 		return resp
 	}
+	// One deadline for all the judge calls of a listing: with a judge
+	// configured, hundreds of borderline entries must not each wait for
+	// it. Past the deadline the regex score stands (see classify).
+	ctx, cancel := context.WithTimeout(ctx, listJudgeBudget)
+	defer cancel()
 	kept := make([]json.RawMessage, 0, len(entries))
 	for _, entry := range entries {
 		if reason := st.listEntryFlag(ctx, entry); reason != "" {
@@ -106,10 +112,35 @@ func (st *injectionState) listEntryFlag(ctx context.Context, entry json.RawMessa
 			return "injection patterns: " + matchNames(res)
 		}
 	}
-	// The scanner also runs the guard's patterns ("injection/<name>");
-	// those were just judged under the operator's policy.
-	for _, f := range listScanner().Scan(toolpin.Definition{Annotations: entry}, nil) {
-		if f.Severity == toolpin.SeverityHigh && !strings.HasPrefix(f.Rule, "injection/") && f.Rule != "combined-signals" {
+	return poisoningFlag(listScanner().Scan(toolpin.Definition{Annotations: entry}, nil))
+}
+
+// listJudgeBudget is the total time the judge may take for one listing.
+const listJudgeBudget = 10 * time.Second
+
+// scannerOwnRules are the scanner findings that do not come from a pattern.
+var scannerOwnRules = map[string]bool{
+	"hidden-unicode": true, "invisible-unicode": true, "external-url": true,
+	"base64-blob": true, "long-description": true, "combined-signals": true,
+}
+
+// poisoningFlag returns the high-severity scanner finding that withholds
+// an entry ("" when none). The scanner also runs the guard's patterns
+// ("injection/<name>"): those were just judged under the operator's
+// response policy and do not count here, alone or as the only
+// contributors to combined-signals.
+func poisoningFlag(findings []toolpin.Finding) string {
+	poisonPattern := false
+	for _, f := range findings {
+		if !scannerOwnRules[f.Rule] && !strings.HasPrefix(f.Rule, "injection/") && f.Severity.AtLeast(toolpin.SeverityMedium) {
+			poisonPattern = true
+		}
+	}
+	for _, f := range findings {
+		switch {
+		case f.Severity != toolpin.SeverityHigh, strings.HasPrefix(f.Rule, "injection/"):
+		case f.Rule == "combined-signals" && !poisonPattern:
+		default:
 			return "poisoning scan: " + f.Rule
 		}
 	}
