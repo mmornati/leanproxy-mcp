@@ -131,6 +131,8 @@ type StdioPool struct {
 	// registry, when enabled (EnableChildRegistry), records the process
 	// groups and containers this pool starts.
 	registry *childRegistry
+	// closing holds the servers Close is stopping, for Kill.
+	closing []*StdioServerV2
 }
 
 // ErrServerNotHealthy is wrapped by the error returned for a server that
@@ -461,6 +463,30 @@ func (p *StdioPool) do(ctx context.Context, name string, req Request) (*Response
 	return resp, nil
 }
 
+// Kill force-kills (SIGKILL) the process group of every server at once,
+// without the grace period Close gives them. It is for a shutdown that was
+// told to hurry (a second signal): no child outlives the proxy, at the
+// price of an unclean stop. Servers already handed to Close are included.
+func (p *StdioPool) Kill() {
+	p.cancel()
+	p.mu.Lock()
+	servers := make([]*StdioServerV2, 0, len(p.servers)+len(p.closing))
+	for _, server := range p.servers {
+		servers = append(servers, server)
+	}
+	servers = append(servers, p.closing...)
+	p.mu.Unlock()
+	for _, server := range servers {
+		server.closed.Store(true)
+		server.mu.Lock()
+		proc, pgid := server.process, server.pgid
+		server.mu.Unlock()
+		if proc != nil && proc.Process != nil {
+			killProcessTree(proc.Process, pgid)
+		}
+	}
+}
+
 // Close stops every server. The server list is taken (and the pool emptied)
 // under the lock; the servers are then stopped in parallel outside it, so
 // Close takes about one stop grace period however many servers ignore
@@ -471,6 +497,9 @@ func (p *StdioPool) Close() error {
 	p.mu.Lock()
 	servers := p.servers
 	p.servers = make(map[string]*StdioServerV2)
+	for _, server := range servers {
+		p.closing = append(p.closing, server)
+	}
 	// golang.org/x/time/rate.Limiter holds no background goroutine or
 	// resources to release, so the rate limiters just get a fresh map.
 	p.rateLimiters = newServerRateLimiters()

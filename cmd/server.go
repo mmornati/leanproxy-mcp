@@ -7,11 +7,14 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net"
+	"net/http"
 	"os"
 	"os/signal"
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -360,6 +363,7 @@ var runFlags struct {
 	noAuth             bool
 	exposure           string
 	idleExit           time.Duration
+	dashboardOptional  bool
 	endpoints          endpointFlags
 }
 
@@ -376,6 +380,11 @@ func init() {
 	runCmd.Flags().BoolVar(&runFlags.noAuth, "no-auth", false, "Serve --http without a bearer token (only allowed on a loopback address)")
 	runCmd.Flags().DurationVar(&runFlags.idleExit, "idle-exit", 0, "With --http: stop once no client has been connected for this long (e.g. 10m); 0 keeps running. Used by `connect`, which starts the gateway on demand")
 	runFlags.endpoints.register(runCmd, "")
+	// Passed by `connect` when it starts the gateway with the default
+	// dashboard address: the dashboard then is a convenience, not a
+	// condition for serving MCP.
+	runCmd.Flags().BoolVar(&runFlags.dashboardOptional, "dashboard-optional", false, "Keep running without the dashboard or metrics endpoint when its address cannot be bound")
+	_ = runCmd.Flags().MarkHidden("dashboard-optional")
 	runCmd.Flags().StringVar(&runFlags.exposure, "exposure", "", "Force how the upstream tools are exposed to every client: auto, router, passthrough or hybrid (default: per client, see exposure: in the config)")
 	serverCmd.AddCommand(runCmd)
 
@@ -463,6 +472,24 @@ func runServerRun(cmd *cobra.Command, args []string) error {
 		httpOpts = &opts
 	}
 
+	// Claim the MCP port before anything is started: a gateway that loses
+	// the race for it (two `connect` starting one at the same moment) must
+	// not spawn, and then stop, a full set of upstream servers.
+	var mcpListener net.Listener
+	if httpOpts != nil {
+		ln, err := net.Listen("tcp", httpOpts.Addr)
+		if err != nil {
+			return fmt.Errorf("HTTP front end: %w", err)
+		}
+		mcpListener = ln
+	}
+	// Closed on every return that comes before the front end takes it.
+	releaseListener := func() {
+		if mcpListener != nil {
+			_ = mcpListener.Close()
+		}
+	}
+
 	telemetryProvider := initTelemetry(ctx, cfg)
 
 	stdioPool := pool.NewStdioPool(5, 5*time.Minute, slog.Default())
@@ -484,6 +511,46 @@ func runServerRun(cmd *cobra.Command, args []string) error {
 	// The server manager applies the config's server list to the pools,
 	// now and again whenever the file changes.
 	manager := newServerManager(configPath, unifiedPool, slog.Default())
+
+	frontendLabel := "stdio"
+	if httpOpts != nil {
+		frontendLabel = "http"
+	}
+	initUsageStore(frontendLabel)
+
+	// Dashboard and /metrics (off unless --dashboard-bind/--metrics-bind),
+	// fed from the usage store like `serve`'s. Bound here, before the
+	// upstream servers start, for the same reason as the MCP port; the
+	// manager's views are empty until attach, further down.
+	metricsSrv, dashboardSrv, err := startOptionalEndpoints(runFlags.endpoints, manager, runFlags.dashboardOptional)
+	if err != nil {
+		releaseListener()
+		return err
+	}
+	var endpointsOnce sync.Once
+	stopEndpoints := func() {
+		endpointsOnce.Do(func() {
+			if metricsSrv != nil {
+				_ = metricsSrv.Close()
+			}
+			if dashboardSrv != nil {
+				_ = dashboardSrv.Close()
+			}
+		})
+	}
+	defer stopEndpoints()
+
+	// What a previous proxy left running because it was killed is stopped
+	// before this one starts its own servers, and this one records what it
+	// starts for the next (see pool.SweepOrphans for what it will and will
+	// not signal).
+	if statusDir, err := statusfile.EnsureDir(); err != nil {
+		slog.Warn("upstream servers will not be recorded for cleanup after a crash", "error", err)
+	} else {
+		pool.SweepOrphans(statusDir, slog.Default())
+		stdioPool.EnableChildRegistry(statusDir)
+	}
+
 	if manager.start(ctx, cfg) == 0 {
 		slog.Warn("no servers started")
 	}
@@ -524,11 +591,6 @@ func runServerRun(cmd *cobra.Command, args []string) error {
 		slog.Info("status file enabled", "path", statusStore.GetFilePath())
 		updateStdioServerStatusOnce(statusStore, stdioPool)
 	}
-	frontendLabel := "stdio"
-	if httpOpts != nil {
-		frontendLabel = "http"
-	}
-	initUsageStore(frontendLabel)
 	flushUsageSnapshotNow()
 
 	// Response token governor (#319), off by default. Built before
@@ -545,11 +607,17 @@ func runServerRun(cmd *cobra.Command, args []string) error {
 	var pinner *toolpin.Pinner
 	closePools := func() {
 		closeOnce.Do(func() {
+			// The dashboard port is released first: while the pools stop
+			// (seconds) the MCP port is already free, and a gateway that
+			// `connect` starts in that window must find both free.
+			stopEndpoints()
 			// A pin comparison in progress has already shown its result
 			// to the client: let it reach the pin file and the log.
 			if !pinner.Wait(pinFlushTimeout) {
 				slog.Warn("tool pinning: a pin file update was still in progress at shutdown")
 			}
+			// Also stops the status publisher: nothing rewrites the
+			// status file from here on.
 			stopRefresh()
 			if healthCancel != nil {
 				healthCancel()
@@ -557,32 +625,101 @@ func runServerRun(cmd *cobra.Command, args []string) error {
 			if healthChecker != nil {
 				healthChecker.Stop()
 			}
-			stdioPool.Close()
-			httpPool.Close()
-			ssePool.Close()
-			gov.Close()
-			shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-			defer cancel()
-			if err := telemetryProvider.Shutdown(shutdownCtx); err != nil {
-				slog.Warn("telemetry: shutdown error", "error", err)
+			// The three pools and the telemetry flush stop side by side.
+			// The stdio pool bounds itself (grace period, then SIGKILL)
+			// and is always waited for: its children must be gone. A
+			// remote upstream that does not answer its close is not
+			// worth outliving the service manager's patience for.
+			stdioDone := make(chan struct{})
+			go func() {
+				defer close(stdioDone)
+				_ = stdioPool.Close()
+			}()
+			remoteDone := make(chan struct{})
+			go func() {
+				defer close(remoteDone)
+				var wg sync.WaitGroup
+				wg.Add(3)
+				go func() { defer wg.Done(); _ = httpPool.Close() }()
+				go func() { defer wg.Done(); _ = ssePool.Close() }()
+				go func() {
+					defer wg.Done()
+					shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+					defer cancel()
+					if err := telemetryProvider.Shutdown(shutdownCtx); err != nil {
+						slog.Warn("telemetry: shutdown error", "error", err)
+					}
+				}()
+				wg.Wait()
+			}()
+			<-stdioDone
+			timer := time.NewTimer(remotePoolCloseTimeout)
+			defer timer.Stop()
+			select {
+			case <-remoteDone:
+			case <-timer.C:
+				slog.Warn("remote upstream servers did not close in time, exiting anyway", "waited", remotePoolCloseTimeout)
 			}
+			gov.Close()
+			flushUsageSnapshotNow()
 		})
 	}
 
-	sigChan := make(chan os.Signal, 1)
-	signal.Notify(sigChan, syscall.SIGINT, syscall.SIGTERM)
-	if httpOpts == nil {
-		go func() {
-			<-sigChan
-			slog.Info("shutting down server")
-			flushUsageSnapshotNow()
-			if statusStore != nil {
-				statusStore.RemoveFile()
-			}
-			closePools()
-			os.Exit(0)
-		}()
+	// shutdown tracks the signals: the first starts the orderly shutdown,
+	// one more during it means "now" (a stop that takes too long, an
+	// impatient Ctrl-C): the children are killed outright and the process
+	// exits.
+	var shuttingDown atomic.Bool
+	forceExit := func() {
+		slog.Warn("second signal during shutdown: killing the upstream servers and exiting now")
+		if statusStore != nil {
+			statusStore.RemoveFile()
+		}
+		stdioPool.Kill()
+		os.Exit(1)
 	}
+	// beginShutdown runs once, at the very start of a shutdown whatever
+	// started it (a signal, --idle-exit, the client closing stdin).
+	var beginOnce sync.Once
+	beginShutdown := func() {
+		beginOnce.Do(func() {
+			shuttingDown.Store(true)
+			stopEndpoints()
+			// The HTTP front end gives requests in flight up to
+			// httpShutdownGrace; the pools do not wait that long for it.
+			go func() {
+				time.Sleep(poolCloseDelay)
+				closePools()
+			}()
+		})
+	}
+
+	sigChan := make(chan os.Signal, 2)
+	signal.Notify(sigChan, syscall.SIGINT, syscall.SIGTERM)
+	// httpSig is the front end's view of the first signal.
+	httpSig := make(chan os.Signal, 1)
+	go func() {
+		for sig := range sigChan {
+			if shuttingDown.Load() {
+				forceExit()
+			}
+			if httpOpts != nil {
+				shuttingDown.Store(true)
+				httpSig <- sig
+				continue
+			}
+			shuttingDown.Store(true)
+			go func() {
+				slog.Info("shutting down server")
+				if statusStore != nil {
+					statusStore.RemoveFile()
+				}
+				stopEndpoints()
+				closePools()
+				os.Exit(0)
+			}()
+		}
+	}()
 
 	handler := mcp.NewHandlerWithToolStore(unifiedPool, slog.Default(), cache)
 	handler.SetExposure(exposureResolver)
@@ -649,8 +786,7 @@ func runServerRun(cmd *cobra.Command, args []string) error {
 	})
 	metrics.SetResponseGovernorProvider(gov.Stats)
 
-	// Dashboard and /metrics (off unless --dashboard-bind/--metrics-bind),
-	// fed from the usage store like `serve`'s.
+	// The dashboard's servers / clients / calls views get their data.
 	manager.attach(handler, callLog, pinner, statusListen)
 	// Hot reload of the server list: on a change of the config file and,
 	// for the long-lived HTTP gateway, on SIGHUP. A stdio proxy keeps the
@@ -662,27 +798,20 @@ func runServerRun(cmd *cobra.Command, args []string) error {
 	if statusStore != nil {
 		go manager.publishStatus(refreshCtx, statusStore)
 	}
-
-	metricsSrv, dashboardSrv, err := runFlags.endpoints.startEndpoints(manager)
-	if err != nil {
-		closePools()
-		return err
-	}
-	stopEndpoints := func() {
-		if metricsSrv != nil {
-			metricsSrv.Close()
-		}
-		if dashboardSrv != nil {
-			dashboardSrv.Close()
-		}
-	}
-	defer stopEndpoints()
 	if dashboardSrv != nil && statusStore != nil {
 		statusStore.SetDashboard("http://" + dashboardSrv.Addr)
 	}
 
 	if httpOpts != nil {
-		return handleHTTP(handler, *httpOpts, sigChan, closePools, statusStore, runFlags.idleExit)
+		// The front end closes its listener first when it stops, whatever
+		// made it stop: that is where the shutdown begins.
+		ln := &closeHookListener{Listener: mcpListener, onClose: beginShutdown}
+		err := handleHTTP(handler, *httpOpts, ln, httpSig, closePools, statusStore, runFlags.idleExit)
+		// Also on the paths where the front end never started.
+		if statusStore != nil {
+			statusStore.RemoveFile()
+		}
+		return err
 	}
 
 	frontendOpts := stdioFrontendOptions{
@@ -856,7 +985,6 @@ func handleStdio(ctx context.Context, handler *mcp.Handler, opts stdioFrontendOp
 	slog.Info("leanproxy-mcp stdio mode started", "max_concurrent_requests", opts.MaxConcurrent)
 
 	defer func() {
-		flushUsageSnapshotNow()
 		if statusStore != nil {
 			statusStore.RemoveFile()
 		}
@@ -1019,4 +1147,57 @@ func runServerHealth(cmd *cobra.Command, args []string) error {
 		}
 	}
 	return nil
+}
+
+const (
+	// poolCloseDelay is how long after a shutdown began the upstream
+	// servers start being stopped. The HTTP front end waits up to
+	// httpShutdownGrace for requests in flight; letting the pools wait for
+	// all of it, then for their own grace periods, used to add up to more
+	// than a service manager allows (launchd: about 20 s). A request still
+	// running after this delay fails as its server stops.
+	poolCloseDelay = 2 * time.Second
+	// remotePoolCloseTimeout bounds the wait for HTTP and SSE upstreams
+	// (and the telemetry flush) to close, counted once the stdio servers
+	// are stopped.
+	remotePoolCloseTimeout = 5 * time.Second
+)
+
+// closeHookListener calls onClose, once, right before closing the listener
+// it wraps.
+type closeHookListener struct {
+	net.Listener
+	once    sync.Once
+	onClose func()
+}
+
+func (l *closeHookListener) Close() error {
+	l.once.Do(l.onClose)
+	return l.Listener.Close()
+}
+
+// startOptionalEndpoints is endpointFlags.startEndpoints, except that with
+// optional set an address that cannot be bound turns that endpoint off
+// (with a warning) instead of failing the start. Only a failure to listen
+// is forgiven: a refused configuration (a non-loopback bind without a
+// token) stays an error.
+func startOptionalEndpoints(f endpointFlags, admin dashboard.Admin, optional bool) (metricsSrv, dashboardSrv *http.Server, err error) {
+	for attempt := 0; ; attempt++ {
+		metricsSrv, dashboardSrv, err = f.startEndpoints(admin)
+		var opErr *net.OpError
+		if err == nil || !optional || attempt >= 2 || !errors.As(err, &opErr) || opErr.Op != "listen" {
+			return metricsSrv, dashboardSrv, err
+		}
+		// startEndpoints binds the metrics endpoint first and names the
+		// endpoint that failed.
+		if strings.Contains(err.Error(), "dashboard endpoint") {
+			slog.Warn("dashboard address is not available, continuing without the dashboard (the MCP front end is not affected)",
+				"bind", f.dashboardBind, "error", err)
+			f.dashboardBind = "off"
+		} else {
+			slog.Warn("metrics address is not available, continuing without the metrics endpoint (the MCP front end is not affected)",
+				"bind", f.metricsBind, "error", err)
+			f.metricsBind = "off"
+		}
+	}
 }

@@ -247,6 +247,13 @@ func (s *Server) Start() error {
 	if err != nil {
 		return err
 	}
+	return s.Serve(ln)
+}
+
+// Serve serves in the background on ln, a listener the caller already
+// bound on Addr (so it can claim the port before doing anything costly).
+// The server owns ln from here on: it is closed by Shutdown, and on error.
+func (s *Server) Serve(ln net.Listener) error {
 	host, _, err := net.SplitHostPort(s.opts.Addr)
 	if err != nil {
 		_ = ln.Close()

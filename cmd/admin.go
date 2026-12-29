@@ -52,6 +52,9 @@ type serverManager struct {
 	startedAt  time.Time
 	logger     *slog.Logger
 
+	// attachMu guards handler, calls, pinner and frontend, set by attach.
+	attachMu sync.RWMutex
+
 	// reloadMu serializes reloads and config writes.
 	reloadMu sync.Mutex
 
@@ -134,8 +137,8 @@ func (m *serverManager) apply(ctx context.Context, servers []*migrate.ServerConf
 		if err := m.pool.RemoveServer(name); err != nil {
 			m.logger.Warn("reload: failed to stop server", "name", name, "error", err)
 		}
-		if m.handler != nil {
-			m.handler.ServerRemoved(name)
+		if m.h() != nil {
+			m.h().ServerRemoved(name)
 		}
 		m.mu.Lock()
 		delete(m.running, name)
@@ -168,10 +171,10 @@ func (m *serverManager) apply(ctx context.Context, servers []*migrate.ServerConf
 		// The message names the transport, as it always has ("stdio server
 		// started"): log readers and the e2e suite count these lines.
 		m.logger.Info(transportLabel(srv.Transport)+" server started", "name", name)
-		if m.handler != nil {
-			m.handler.SetTimeout(name, srv.TimeoutValue)
-			m.handler.ConfigureRelay([]*migrate.ServerConfig{srv})
-			m.handler.ServerAdded(name)
+		if m.h() != nil {
+			m.h().SetTimeout(name, srv.TimeoutValue)
+			m.h().ConfigureRelay([]*migrate.ServerConfig{srv})
+			m.h().ServerAdded(name)
 		}
 	}
 	return started, stopped
@@ -211,10 +214,40 @@ func (m *serverManager) start(ctx context.Context, cfg *migrate.Config) int {
 // attach gives the manager the handler (and the views' data sources) once
 // they exist. Servers started before it get their handler settings here.
 func (m *serverManager) attach(handler *mcp.Handler, calls *mcp.CallLog, pinner *toolpin.Pinner, frontend string) {
+	m.attachMu.Lock()
+	defer m.attachMu.Unlock()
 	m.handler = handler
 	m.calls = calls
 	m.pinner = pinner
 	m.frontend = frontend
+}
+
+// The dashboard is bound before the upstream servers start (so a port that
+// is taken costs nothing), which is before attach: its views read these
+// through the accessors and show an empty proxy until then.
+
+func (m *serverManager) h() *mcp.Handler {
+	m.attachMu.RLock()
+	defer m.attachMu.RUnlock()
+	return m.handler
+}
+
+func (m *serverManager) callLog() *mcp.CallLog {
+	m.attachMu.RLock()
+	defer m.attachMu.RUnlock()
+	return m.calls
+}
+
+func (m *serverManager) pins() *toolpin.Pinner {
+	m.attachMu.RLock()
+	defer m.attachMu.RUnlock()
+	return m.pinner
+}
+
+func (m *serverManager) frontendLabel() string {
+	m.attachMu.RLock()
+	defer m.attachMu.RUnlock()
+	return m.frontend
 }
 
 // Reload re-reads the config file and applies its server list. A file that
@@ -306,9 +339,9 @@ func (m *serverManager) RestartServer(ctx context.Context, name string) error {
 	if err := m.pool.RestartServer(ctx, name); err != nil {
 		return err
 	}
-	if m.handler != nil {
+	if m.h() != nil {
 		// Do not wait for the tool list: the dashboard shows it arrive.
-		go func() { _ = m.handler.RefreshServerTools(context.WithoutCancel(ctx), name) }()
+		go func() { _ = m.h().RefreshServerTools(context.WithoutCancel(ctx), name) }()
 	}
 	return nil
 }
@@ -414,7 +447,7 @@ func (m *serverManager) Overview() dashboard.Overview {
 		Version:         version.Version,
 		PID:             os.Getpid(),
 		StartedAt:       m.startedAt,
-		Frontend:        m.frontend,
+		Frontend:        m.frontendLabel(),
 		ConfigPath:      m.configPath,
 		LastReloadAt:    m.lastReloadAt,
 		LastReloadError: m.lastReloadError,
@@ -464,16 +497,16 @@ func (m *serverManager) Servers() []dashboard.ServerStatus {
 			continue
 		}
 		fillFromSnapshot(&st, snap)
-		if m.handler != nil {
-			st.Tools, st.ToolsKnown = m.handler.ToolCount(srv.Name)
-			rs := m.handler.ToolRefreshStatus(srv.Name)
+		if m.h() != nil {
+			st.Tools, st.ToolsKnown = m.h().ToolCount(srv.Name)
+			rs := m.h().ToolRefreshStatus(srv.Name)
 			st.RefreshFailures, st.NextRetryAt = rs.Failures, rs.NextRetryAt
 			if rs.Failures > 0 && rs.LastErrorAt.After(st.LastErrorAt) {
 				st.LastError, st.LastErrorAt = pool.ScrubURLs(rs.LastError), rs.LastErrorAt
 			}
 		}
-		if m.pinner != nil {
-			if pending, ok := m.pinner.Unapproved(srv.Name); ok {
+		if m.pins() != nil {
+			if pending, ok := m.pins().Unapproved(srv.Name); ok {
 				st.PendingPins = len(pending)
 			}
 		}
@@ -561,10 +594,10 @@ func firstLine(s string) string {
 
 // Sessions implements dashboard.Admin.
 func (m *serverManager) Sessions() []dashboard.Session {
-	if m.handler == nil {
+	if m.h() == nil {
 		return nil
 	}
-	sessions := m.handler.Sessions()
+	sessions := m.h().Sessions()
 	out := make([]dashboard.Session, 0, len(sessions))
 	for _, s := range sessions {
 		out = append(out, dashboard.Session(s))
@@ -574,7 +607,7 @@ func (m *serverManager) Sessions() []dashboard.Session {
 
 // Calls implements dashboard.Admin.
 func (m *serverManager) Calls(limit int, server string) []dashboard.Call {
-	recent := m.calls.Recent(limit, server)
+	recent := m.callLog().Recent(limit, server)
 	out := make([]dashboard.Call, 0, len(recent))
 	for _, c := range recent {
 		out = append(out, dashboard.Call(c))
@@ -626,8 +659,8 @@ func (m *serverManager) writeStatus(store *statusfile.FileStatusStore) {
 			PID:          sv.PID,
 		})
 	}
-	if m.handler != nil {
-		store.SetClients(len(m.handler.Sessions()))
+	if m.h() != nil {
+		store.SetClients(len(m.h().Sessions()))
 	}
 	store.UpdateServers(out)
 	flushUsageSnapshot()

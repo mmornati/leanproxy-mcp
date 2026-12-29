@@ -155,6 +155,11 @@ func spawnGateway(spec daemonSpec, idleExit time.Duration, extraEnv []string) (<
 		}
 	}
 	args := append(spec.args(), "--idle-exit", idleExit.String())
+	if spec.DashAddr == defaultDaemonDash {
+		// Nobody asked for this dashboard: another process holding its
+		// port must not keep the MCP gateway from starting.
+		args = append(args, "--dashboard-optional")
+	}
 	cmd := exec.Command(spec.Executable, args...) // #nosec G204 -- our own executable and arguments built here
 	cmd.Dir = spec.Home
 	cmd.Env = append(os.Environ(), extraEnv...)
