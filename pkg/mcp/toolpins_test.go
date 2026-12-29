@@ -133,11 +133,11 @@ func TestToolPins_BlockMode(t *testing.T) {
 		"invoke_tool prefixed":  {Method: MethodToolsCall, Params: json.RawMessage(`{"name":"invoke_tool","arguments":{"server":"github","tool":"github_create_issue"}}`)},
 		"namespaced tools/call": {Method: MethodToolsCall, Params: json.RawMessage(`{"name":"github_create_issue","arguments":{}}`)},
 		"dotted tools/call":     {Method: MethodToolsCall, Params: json.RawMessage(`{"name":"github.create_issue","arguments":{}}`)},
-		"serve invoke_tool":     {Method: "invoke_tool", Params: json.RawMessage(`{"server_name":"github","tool_name":"create_issue"}`)},
-		"serve method":          {Method: "github.create_issue", Params: json.RawMessage(`{}`)},
+		"legacy invoke_tool":    {Method: "invoke_tool", Params: json.RawMessage(`{"server_name":"github","tool_name":"create_issue"}`)},
+		"legacy method":         {Method: "github.create_issue", Params: json.RawMessage(`{}`)},
 	} {
 		req.JSONRPC, req.ID = "2.0", 9
-		// serve's forms go through the middleware only.
+		// The legacy method forms go through the middleware only.
 		resp, err := Chain(func(ctx context.Context, r *Request) (*Response, error) {
 			return h.HandleRequest(ctx, r)
 		}, pins.Middleware())(context.Background(), req)

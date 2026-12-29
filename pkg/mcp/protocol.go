@@ -84,7 +84,8 @@ type NotifyFunc func(method string, params json.RawMessage)
 // ClientSession is the MCP session state of one connected client: the
 // protocol revision negotiated by its initialize request, what it declared
 // about itself, and how to send it notifications. `server run --stdio` has
-// one session for its lifetime; `serve` opens one per TCP connection.
+// one session for its lifetime; `server run --http` opens one per HTTP
+// session.
 type ClientSession struct {
 	notify NotifyFunc
 

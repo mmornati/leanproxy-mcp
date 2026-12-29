@@ -8,7 +8,7 @@ import (
 )
 
 // Firewall is the "Token Firewall": the security middlewares every front end
-// (`server run --stdio` and `serve`) installs, built from one config.
+// (`server run --stdio` and `--http`) installs, built from one config.
 type Firewall struct {
 	Redaction *Redaction
 	Injection *InjectionGuard

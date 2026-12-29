@@ -37,9 +37,8 @@ type ToolCache struct {
 	tools map[string][]Tool
 }
 
-// CachedTools returns a snapshot of the tools known per server name. It is
-// used by the serve listener to register backend tools with the router so
-// tool calls can be routed to the owning server.
+// CachedTools returns a snapshot of the tools known per server name,
+// for search_tools.
 func (h *Handler) CachedTools() map[string][]Tool {
 	h.toolCache.mu.RLock()
 	defer h.toolCache.mu.RUnlock()
@@ -65,13 +64,12 @@ type Handler struct {
 	cacheFailures  atomic.Uint64
 
 	// Background per-server tool refresh (see toolrefresh.go).
-	refreshMu      sync.Mutex
-	refreshing     map[string]*refreshCall
-	refreshErrs    map[string]error
-	refreshStatus  map[string]*refreshState
-	bgCtx          context.Context
-	retryInterval  time.Duration
-	toolsListeners []func(server string, tools []Tool)
+	refreshMu     sync.Mutex
+	refreshing    map[string]*refreshCall
+	refreshErrs   map[string]error
+	refreshStatus map[string]*refreshState
+	bgCtx         context.Context
+	retryInterval time.Duration
 
 	// search is the ranked cross-server tool index behind search_tools,
 	// kept in step with toolCache (see toolrefresh.go).

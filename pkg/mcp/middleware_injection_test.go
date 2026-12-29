@@ -294,7 +294,7 @@ func TestInjectionGuard_ResourcesAndPrompts(t *testing.T) {
 	assert.Equal(t, pageResult(t, exfilPage), string(catalog.Result))
 }
 
-// serve's gateway method invoke_tool and namespaced tool methods are tool
+// The legacy method invoke_tool and namespaced tool methods are tool
 // calls too.
 func TestInjectionGuard_ServeMethods(t *testing.T) {
 	g := responseGuard(t, only(injection.ActionBlock))

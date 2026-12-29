@@ -414,7 +414,7 @@ const fieldsArg = `"fields"`
 // takeFields returns req without invoke_tool's fields argument, and that
 // argument (nil when absent). It looks at the two invoke_tool forms: the
 // tools/call envelope ({"name":"invoke_tool","arguments":{...,"fields":…}})
-// and serve's method form (method invoke_tool, fields in params). req is
+// and the legacy method form (method invoke_tool, fields in params). req is
 // not modified: a copy carries the new params, and every other byte of
 // the params is kept (the tool's own arguments travel byte for byte).
 func takeFields(req *Request) (*Request, json.RawMessage) {
@@ -1387,7 +1387,7 @@ type readResultParams struct {
 }
 
 // readResultArgs recognizes a read_result call: tools/call with name
-// read_result (every front end), or serve's gateway-method form (method
+// read_result (every front end), or the legacy method form (method
 // read_result, the arguments as params).
 func readResultArgs(req *Request) (json.RawMessage, bool) {
 	switch req.Method {

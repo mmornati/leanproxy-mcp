@@ -481,7 +481,7 @@ func TestGovernor_ServeMethodForms(t *testing.T) {
 	defer done()
 	_, r := gh.invoke(t, ctx, "read_file")
 	id := markerID(t, r.Content[0].Text)
-	// serve's gateway-method form: method read_result, arguments as params.
+	// the legacy method form: method read_result, arguments as params.
 	resp, err := gh.h.HandleRequest(ctx, &Request{JSONRPC: JSONRPCVersion, Method: ReadResultToolName, ID: 9,
 		Params: mustJSON(t, map[string]any{"result_id": id, "limit_tokens": 200})})
 	require.NoError(t, err)

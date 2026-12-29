@@ -81,20 +81,12 @@ func (rc *ResponseCache) Enabled() bool {
 	return rc != nil && rc.cfg != nil && rc.cfg.Enabled && rc.store != nil
 }
 
-// Allows reports whether the cache is on and its policy (the allowlist of
-// idempotent read tools) permits caching the tool identified by identity
-// ("server.tool"). Other caches, e.g. `serve`'s semantic cache, use it so
-// that every cache honors the same policy.
+// allowed applies the cache policy (the allowlist of idempotent read tools)
+// to a call of tool on server (server "" when tool is a namespaced name).
 //
 // With honor_annotations, a tool whose cached definition declares
 // readOnlyHint: true and idempotentHint: true (and not destructiveHint:
 // true) is cacheable too.
-func (rc *ResponseCache) Allows(identity string) bool {
-	return rc.Enabled() && identity != "" && rc.allowed("", identity)
-}
-
-// allowed applies the cache policy to a call of tool on server (server ""
-// when tool is a namespaced name).
 func (rc *ResponseCache) allowed(server, tool string) bool {
 	if rc.cfg.Allowed(cacheIdentity(server, tool)) {
 		return true
@@ -208,7 +200,7 @@ const invokeToolGatewayName = "invoke_tool"
 //     `server run --stdio` for a (possibly already namespaced) tool.
 //   - `tools/call` with name == "invoke_tool": the stdio gateway's own
 //     virtual tool, whose arguments carry {server, tool, arguments}.
-//   - top-level `invoke_tool` method: the `serve` gateway envelope, whose
+//   - top-level `invoke_tool` method: the legacy method form, whose
 //     params carry {server_name, tool_name, arguments}.
 //
 // ok is false when req does not address a single tool (so it is never

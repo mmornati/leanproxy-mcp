@@ -23,6 +23,7 @@ type lifecyclePool struct {
 	servers []string
 	delay   map[string]time.Duration
 	hung    map[string]bool
+	panics  bool // every request panics
 	tools   map[string][]Tool
 	calls   map[string]int // "server method" -> count
 	events  pool.ServerEventHandler
@@ -68,8 +69,11 @@ func (p *lifecyclePool) SendRequestToServer(ctx context.Context, name, method st
 	p.mu.Lock()
 	p.calls[name+" "+method]++
 	delay, hung := p.delay[name], p.hung[name]
-	tools := p.tools[name]
+	tools, panics := p.tools[name], p.panics
 	p.mu.Unlock()
+	if panics {
+		panic("pool bug")
+	}
 
 	if timeout > 0 {
 		var cancel context.CancelFunc
@@ -212,27 +216,14 @@ func TestListToolsHungServerFailsAfterItsTimeout(t *testing.T) {
 // TestBackgroundRefresh covers the startup path: StartBackgroundRefresh
 // returns at once even with a hung server, fills the cache in the
 // background, and refreshes a server again on a pool event
-// (tools/list_changed or a new session after a restart), notifying the
-// OnToolsChanged listeners.
+// (tools/list_changed or a new session after a restart). What clients are told
+// is covered by TestExposure_ListChangedNotifiesListingSessionsOnly.
 func TestBackgroundRefresh(t *testing.T) {
 	p := newLifecyclePool("ok", "hung")
 	p.setTools("ok", "one")
 	p.hung["hung"] = true
 	h := NewHandler(p, nil)
 	h.SetTimeout("hung", time.Hour)
-
-	var changes atomic.Int32
-	var lastMu sync.Mutex
-	var last []Tool
-	h.OnToolsChanged(func(server string, tools []Tool) {
-		if server != "ok" {
-			return
-		}
-		lastMu.Lock()
-		last = tools
-		lastMu.Unlock()
-		changes.Add(1)
-	})
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -241,36 +232,20 @@ func TestBackgroundRefresh(t *testing.T) {
 	require.Less(t, time.Since(start), time.Second, "StartBackgroundRefresh must not block")
 
 	require.Eventually(t, func() bool { return h.toolCountFor("ok") == 1 }, 5*time.Second, 5*time.Millisecond)
-	// The cache is published before the listeners run (on the refresh
-	// goroutine), so seeing the tools cached does not mean the listener has
-	// been called yet. Wait for the refresh to finish: RefreshServerTools
-	// joins the one in progress (or, if it already finished, runs a new one
-	// with an unchanged list, which must not notify).
-	waitRefreshed := func() {
-		t.Helper()
-		require.NoError(t, h.RefreshServerTools(ctx, "ok"))
-	}
-	waitRefreshed()
-	require.Equal(t, int32(1), changes.Load())
+	// RefreshServerTools joins the refresh in progress, or runs a new one.
+	require.NoError(t, h.RefreshServerTools(ctx, "ok"))
 
 	p.setTools("ok", "one", "two")
 	p.emit(pool.ServerEvent{Server: "ok", Kind: pool.EventToolsListChanged})
 	require.Eventually(t, func() bool { return h.toolCountFor("ok") == 2 }, 5*time.Second, 5*time.Millisecond)
-	require.Eventually(t, func() bool { return changes.Load() == 2 }, 5*time.Second, 5*time.Millisecond)
-	lastMu.Lock()
-	require.Len(t, last, 2)
-	lastMu.Unlock()
 
-	// A new session with an unchanged tool list refreshes but does not
-	// notify listeners again.
+	// A new session refreshes again (once the refresh above is over: an
+	// event during a refresh joins it).
+	require.NoError(t, h.RefreshServerTools(ctx, "ok"))
 	before := p.count("ok", MethodToolsList)
 	p.emit(pool.ServerEvent{Server: "ok", Kind: pool.EventSessionStarted, Generation: 2})
-	// The event handler starts (or joins) the refresh synchronously, so
-	// this waits for the refresh triggered by the event to complete,
-	// listeners included.
-	waitRefreshed()
-	require.Greater(t, p.count("ok", MethodToolsList), before)
-	require.Equal(t, int32(2), changes.Load())
+	require.Eventually(t, func() bool { return p.count("ok", MethodToolsList) > before }, 5*time.Second, 5*time.Millisecond)
+	require.Equal(t, 2, h.toolCountFor("ok"))
 }
 
 // TestBackgroundRefreshRetriesUnknownServers: a server that fails at

@@ -157,15 +157,6 @@ func (h *Handler) SetToolRefreshRetryInterval(d time.Duration) {
 	h.refreshMu.Unlock()
 }
 
-// OnToolsChanged registers fn to be called (on the refresh goroutine) with a
-// server's new tool list every time a refresh changes it. `serve` uses it to
-// re-register the server's tools with its router.
-func (h *Handler) OnToolsChanged(fn func(server string, tools []Tool)) {
-	h.refreshMu.Lock()
-	h.toolsListeners = append(h.toolsListeners, fn)
-	h.refreshMu.Unlock()
-}
-
 // LoadPersistentToolCache seeds the in-memory tool cache from the
 // persistent toolstore cache. It does no network I/O, so the proxy can
 // serve immediately at startup.
@@ -478,8 +469,8 @@ func (h *Handler) dropRepeatedTools(server string, tools []Tool) []Tool {
 	return out
 }
 
-// setServerTools stores a server's tool list, persists it and notifies the
-// OnToolsChanged listeners when it changed.
+// setServerTools stores a server's tool list, persists it and tells
+// the clients that list these tools themselves when it changed.
 func (h *Handler) setServerTools(name string, tools []Tool) {
 	if tools == nil {
 		tools = []Tool{}
@@ -509,14 +500,6 @@ func (h *Handler) setServerTools(name string, tools []Tool) {
 	}
 	// Passthrough and hybrid clients list these tools themselves (#322).
 	h.exposureChanged(true)
-	h.refreshMu.Lock()
-	listeners := append([]func(string, []Tool){}, h.toolsListeners...)
-	h.refreshMu.Unlock()
-	for _, fn := range listeners {
-		snapshot := make([]Tool, len(tools))
-		copy(snapshot, tools)
-		fn(name, snapshot)
-	}
 }
 
 func (h *Handler) loadFromPersistentCache() {

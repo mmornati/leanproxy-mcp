@@ -121,15 +121,15 @@ func toolsCall(name, args string) *Request {
 }
 
 // callForms are the ways a client can call server's tool (as the pinning
-// tests list them): stdio's and serve's.
+// tests list them): the live ones and the legacy method forms.
 func callForms(server, tool string) map[string]*Request {
 	return map[string]*Request{
 		"invoke_tool":           toolsCall("invoke_tool", `{"server":"`+server+`","tool":"`+tool+`","arguments":{}}`),
 		"invoke_tool prefixed":  toolsCall("invoke_tool", `{"server":"`+server+`","tool":"`+server+`_`+tool+`"}`),
 		"namespaced tools/call": toolsCall(server+"_"+tool, `{}`),
 		"dotted tools/call":     toolsCall(server+"."+tool, `{}`),
-		"serve invoke_tool":     {Method: "invoke_tool", Params: json.RawMessage(`{"server_name":"` + server + `","tool_name":"` + tool + `"}`)},
-		"serve method":          {Method: server + "." + tool, Params: json.RawMessage(`{}`)},
+		"legacy invoke_tool":    {Method: "invoke_tool", Params: json.RawMessage(`{"server_name":"` + server + `","tool_name":"` + tool + `"}`)},
+		"legacy method":         {Method: server + "." + tool, Params: json.RawMessage(`{}`)},
 	}
 }
 
@@ -158,7 +158,7 @@ func TestPolicy_UnknownToolRefusedInEveryForm(t *testing.T) {
 
 	// Advertised tools pass in every form.
 	for form, req := range callForms("github", "create_issue") {
-		if strings.HasPrefix(form, "serve") {
+		if strings.HasPrefix(form, "legacy") {
 			continue // the handler does not serve these methods itself
 		}
 		resp := e.do(context.Background(), req)
@@ -541,11 +541,11 @@ func TestResponseCache_HonorAnnotations(t *testing.T) {
 				// (the tools/call and the invoke_tool form have their own keys).
 				assert.Equal(t, 2, reads, "%v", calls)
 				assert.Len(t, calls, 6, "destructive / unannotated tools are never cached: %v", calls)
-				assert.True(t, rc.Allows("fs.read"))
-				assert.False(t, rc.Allows("fs.remove"))
+				assert.True(t, rc.allowed("", "fs.read"))
+				assert.False(t, rc.allowed("", "fs.remove"))
 			} else {
 				assert.Equal(t, 4, reads, "honor_annotations off: only the allowlist")
-				assert.False(t, rc.Allows("fs.read"))
+				assert.False(t, rc.allowed("", "fs.read"))
 			}
 		})
 	}

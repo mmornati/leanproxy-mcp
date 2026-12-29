@@ -40,8 +40,7 @@ import (
 // list_tools and search_tools. A call on a namespaced name is rewritten by
 // ExposureMiddleware, the outermost stage, into the canonical
 // "<server>.<tool>" form every later stage (telemetry, governor, pinning,
-// policy, response cache, redaction, injection guard) and the router of
-// `serve` already understand, so each of them sees and decides the call
+// policy, response cache, redaction, injection guard) already understands, so each of them sees and decides the call
 // exactly as for the other forms.
 
 // exposureWatchInterval is how often the exposed list is compared with the
