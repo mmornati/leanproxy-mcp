@@ -118,14 +118,14 @@ bouncer:
   enabled: true
   patterns:
     - name: redos
-      pattern: "(.+)+secret"
+      pattern: "[a-z]{1000}[a-z]{1000}[a-z]{1000}[a-z]{1000}[a-z]{1000}[a-z]{1000}"
 `), 0o600); err != nil {
 		t.Fatalf("write config: %v", err)
 	}
 
 	_, err := runRootForTest(t, []string{"bouncer", "validate-patterns", "--config", cfgPath})
 	if err == nil {
-		t.Fatal("validate-patterns should reject a dangerous nested-quantifier pattern")
+		t.Fatal("validate-patterns should reject an oversized pattern")
 	}
 	if !strings.Contains(err.Error(), "redos") {
 		t.Errorf("error should mention the offending pattern name, got %v", err)
@@ -144,7 +144,7 @@ bouncer:
   enabled: true
   custom_patterns:
     - name: legacy-redos
-      pattern: "(a+)+"
+      pattern: "[a-z]{1000}[a-z]{1000}[a-z]{1000}[a-z]{1000}[a-z]{1000}[a-z]{1000}"
 `), 0o600); err != nil {
 		t.Fatalf("write config: %v", err)
 	}

@@ -223,64 +223,10 @@ func TestValidatePattern_Valid(t *testing.T) {
 	}
 }
 
-func TestValidatePattern_NestedQuantifiers(t *testing.T) {
-	dangerousPatterns := []string{
-		"(.+)+",
-		"(.*)*",
-		"(a+)+",
-		"([a-z]+)+",
-		"(x+)++",
-	}
-
-	for _, p := range dangerousPatterns {
-		if err := ValidatePattern(p); err == nil {
-			t.Errorf("pattern %q should be rejected as dangerous nested quantifier", p)
-		}
-	}
-}
-
-func TestValidatePattern_OverlappingAlt(t *testing.T) {
-	dangerousPatterns := []string{
-		"(a|a)*",
-		"(x|y)*",
-		"(foo|bar)*",
-		"(abc|def)*",
-	}
-
-	for _, p := range dangerousPatterns {
-		if err := ValidatePattern(p); err == nil {
-			t.Errorf("pattern %q should be rejected as overlapping alternation", p)
-		}
-	}
-}
-
-func TestValidatePattern_GreedyQuantifiers(t *testing.T) {
-	dangerousPatterns := []string{
-		"(.*)*",
-		"(a+)*",
-		"(a+)++",
-	}
-
-	for _, p := range dangerousPatterns {
-		if err := ValidatePattern(p); err == nil {
-			t.Errorf("pattern %q should be rejected as greedy quantifier", p)
-		}
-	}
-}
-
-func TestValidatePattern_ComplexBacktracking(t *testing.T) {
-	dangerousPatterns := []string{
-		"(a+)+(a+)+",
-		"(a*)*(.*)*",
-		"([a-z]+)([a-z]+)+",
-	}
-
-	for _, p := range dangerousPatterns {
-		if err := ValidatePattern(p); err == nil {
-			t.Errorf("pattern %q should be rejected as complex backtracking", p)
-		}
-	}
-}
+// The PCRE backtracking shapes (nested quantifiers, overlapping
+// alternations) that these tests used to expect a rejection for are valid
+// under RE2: see TestValidatePattern_BacktrackingShapesAreAccepted and
+// TestValidatePattern_SizeLimits in safe_pattern_test.go.
 
 func TestValidatePattern_EmptyPattern(t *testing.T) {
 	if err := ValidatePattern(""); err != nil {
@@ -298,7 +244,7 @@ func TestValidatePattern_VeryLongPattern(t *testing.T) {
 func TestCompilePatterns_ValidRejectsDangerous(t *testing.T) {
 	cfg := &Config{
 		CustomPatterns: []PatternDef{
-			{Name: "dangerous", Pattern: "(.+)+"},
+			{Name: "dangerous", Pattern: oversizedPattern},
 			{Name: "safe", Pattern: "safe-pattern"},
 		},
 	}

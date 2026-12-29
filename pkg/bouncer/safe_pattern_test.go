@@ -1,6 +1,8 @@
 package bouncer
 
 import (
+	"errors"
+	"strings"
 	"testing"
 )
 
@@ -29,37 +31,66 @@ func TestValidatePattern_ValidPatterns(t *testing.T) {
 	}
 }
 
-func TestValidatePattern_DangerousNestedQuantifiers(t *testing.T) {
-	dangerousPatterns := []string{
-		`(.+)+`,
-		`(.*)*`,
-		`(a+)*`,
-		`([a-z]+)+`,
-	}
+// oversizedPattern compiles to 6000 instructions, above
+// MaxPatternProgramSize, from 66 bytes of source.
+var oversizedPattern = strings.Repeat(`[a-z]{1000}`, 6)
 
-	for _, p := range dangerousPatterns {
-		if err := ValidatePattern(p); err == nil {
-			t.Errorf("pattern %q should be rejected as dangerous", p)
+// TestValidatePattern_BacktrackingShapesAreAccepted: Go's regexp is RE2 and
+// cannot backtrack catastrophically, so the shapes that are dangerous in
+// PCRE are valid custom patterns here. (They used to be rejected.)
+func TestValidatePattern_BacktrackingShapesAreAccepted(t *testing.T) {
+	for _, p := range []string{
+		`(a|b)*`, `(foo|bar)*`, `(x|y)*`, `(a|a)*`,
+		`(.+)+`, `(.*)*`, `(a+)*`, `([a-z]+)+`, `(a+)+(a+)+`,
+		`(?:key|token)(?:[_-](?:id|secret))*=[A-Za-z0-9]{16,}`,
+	} {
+		if err := ValidatePattern(p); err != nil {
+			t.Errorf("pattern %q should be accepted, got %v", p, err)
 		}
+		re, err := SafeCompile(p)
+		if err != nil {
+			t.Fatalf("SafeCompile(%q): %v", p, err)
+		}
+		// Linear time whatever the input: this returns at once.
+		re.MatchString(strings.Repeat("a", 1<<16) + "!")
 	}
 }
 
-func TestValidatePattern_DangerousAlternation(t *testing.T) {
-	dangerousPatterns := []string{
-		`(a|a)*`,
-		`(x|y)*`,
-		`(foo|bar)*`,
+// TestValidatePattern_SizeLimits: what is bounded is the pattern length
+// and the compiled program size.
+func TestValidatePattern_SizeLimits(t *testing.T) {
+	rejected := map[string]string{
+		"program size": oversizedPattern,
+		"length":       strings.Repeat("a", MaxPatternLength+1),
 	}
-
-	for _, p := range dangerousPatterns {
-		if err := ValidatePattern(p); err == nil {
-			t.Errorf("pattern %q should be rejected as dangerous", p)
+	for name, p := range rejected {
+		err := ValidatePattern(p)
+		if !errors.Is(err, ErrDangerousPattern) {
+			t.Errorf("%s: want ErrDangerousPattern, got %v", name, err)
 		}
+		if err := ValidateReDoS(p, 0); err == nil {
+			t.Errorf("%s: ValidateReDoS should reject too", name)
+		}
+	}
+	for _, p := range []string{strings.Repeat("[a-z0-9]", 1000), strings.Repeat(`[a-z]{1000}`, 4)} {
+		if err := ValidatePattern(p); err != nil {
+			t.Errorf("pattern of %d bytes should pass, got %v", len(p), err)
+		}
+	}
+	// A pattern that does not parse is left to the compiler's error.
+	if err := ValidatePattern(`(unclosed`); err != nil {
+		t.Errorf("syntax errors are not a size problem, got %v", err)
+	}
+	if err := ValidateReDoS(`(unclosed`, 0); err == nil {
+		t.Error("ValidateReDoS must report a pattern that does not compile")
+	}
+	if err := ValidateReDoS(`(a|b)*`, 0); err != nil {
+		t.Errorf("ValidateReDoS((a|b)*) = %v, want nil", err)
 	}
 }
 
 func TestValidatePattern_ErrorMessages(t *testing.T) {
-	pattern := `(.+)+`
+	pattern := oversizedPattern
 	err := ValidatePattern(pattern)
 	if err == nil {
 		t.Fatal("expected error for dangerous pattern")
@@ -81,7 +112,7 @@ func TestSafeCompile_ValidPattern(t *testing.T) {
 }
 
 func TestSafeCompile_DangerousPattern(t *testing.T) {
-	_, err := SafeCompile(`(.+)+`)
+	_, err := SafeCompile(oversizedPattern)
 	if err == nil {
 		t.Fatal("expected error for dangerous pattern")
 	}
@@ -93,14 +124,14 @@ func TestSafeCompileMust_Panic(t *testing.T) {
 			t.Fatal("expected panic for dangerous pattern")
 		}
 	}()
-	SafeCompileMust(`(.+)+`)
+	SafeCompileMust(oversizedPattern)
 }
 
 func TestIsPatternSafe(t *testing.T) {
 	if !IsPatternSafe(`[A-Z0-9]{20}`) {
 		t.Error("expected valid pattern to be safe")
 	}
-	if IsPatternSafe(`(.+)+`) {
+	if IsPatternSafe(oversizedPattern) {
 		t.Error("expected dangerous pattern to be unsafe")
 	}
 }
@@ -108,9 +139,9 @@ func TestIsPatternSafe(t *testing.T) {
 func TestFindDangerousPatterns(t *testing.T) {
 	patterns := []string{
 		`[A-Z0-9]{20}`,
-		`(.+)+`,
+		oversizedPattern,
 		`api_key_[a-f0-9]{32}`,
-		`(.*)*`,
+		strings.Repeat("b", MaxPatternLength+1),
 	}
 
 	unsafe, err := FindDangerousPatterns(patterns)
@@ -159,7 +190,7 @@ func TestStripComments(t *testing.T) {
 func TestConfigCompilePatterns_RejectsDangerous(t *testing.T) {
 	cfg := &Config{
 		CustomPatterns: []PatternDef{
-			{Name: "dangerous", Pattern: `(.+)+`},
+			{Name: "dangerous", Pattern: oversizedPattern},
 			{Name: "safe", Pattern: `safe-pattern`},
 		},
 	}
@@ -177,7 +208,7 @@ func TestConfigCompilePatterns_RejectsDangerous(t *testing.T) {
 
 func TestBoilerplatePruner_RejectsDangerous(t *testing.T) {
 	customPatterns := []PatternDef{
-		{Name: "dangerous", Pattern: `(.*)*`},
+		{Name: "dangerous", Pattern: oversizedPattern},
 		{Name: "safe", Pattern: `safe-pattern`},
 	}
 
@@ -194,7 +225,7 @@ func TestBoilerplatePruner_RejectsDangerous(t *testing.T) {
 
 func TestCompilePatterns_RejectsDangerous(t *testing.T) {
 	configs := []PatternConfig{
-		{Name: "dangerous", Pattern: `(.+)+`},
+		{Name: "dangerous", Pattern: oversizedPattern},
 		{Name: "safe", Pattern: `safe-pattern`},
 	}
 
