@@ -52,6 +52,10 @@ type serverManager struct {
 	startedAt  time.Time
 	logger     *slog.Logger
 
+	// loaded is set (under mu) once a server list was applied, by start or
+	// by a reload that came first.
+	loaded bool
+
 	// attachMu guards handler, calls, pinner and frontend, set by attach.
 	attachMu sync.RWMutex
 
@@ -201,8 +205,22 @@ func stopReason(stillConfigured bool) string {
 
 // start applies the startup config. The handler does not exist yet, so its
 // per-server settings are applied by attach.
+//
+// The dashboard is already listening when it runs, so an edit made there
+// (disable, remove, add) can have rewritten and applied the config file
+// after cfg was read: start then keeps what that reload applied, instead
+// of bringing back the servers of a file that no longer exists. It holds
+// reloadMu, so an edit arriving while it runs waits for it.
 func (m *serverManager) start(ctx context.Context, cfg *migrate.Config) int {
+	m.reloadMu.Lock()
+	defer m.reloadMu.Unlock()
 	m.mu.Lock()
+	if m.loaded {
+		running := len(m.running)
+		m.mu.Unlock()
+		return running
+	}
+	m.loaded = true
 	m.configured = cfg.Servers
 	m.lastReloadAt = time.Now()
 	m.stamp = stampOf(m.configPath)
@@ -272,6 +290,7 @@ func (m *serverManager) reloadLocked(ctx context.Context) error {
 		m.logger.Warn("config reload failed, keeping the running servers", "path", m.configPath, "error", err)
 		return fmt.Errorf("reload %s: %w", m.configPath, err)
 	}
+	m.loaded = true
 	m.configured = cfg.Servers
 	m.lastReloadAt = time.Now()
 	m.lastReloadError = ""

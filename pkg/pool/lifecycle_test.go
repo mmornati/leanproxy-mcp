@@ -432,3 +432,88 @@ func TestPanicsWhileHandlingUpstreamInputAreContained(t *testing.T) {
 		require.True(t, s.handleLineSafely(newStdioConn("s", &lockedBuffer{}, logger), []byte(`{"jsonrpc":"2.0","id":1,"result":{}}`)))
 	})
 }
+
+// A forced exit (StdioPool.Kill) removes the sandbox containers itself:
+// killing the runtime's CLI does not stop a container, and the process is
+// about to exit without waiting for the per-generation cleanup.
+func TestKillRemovesSandboxContainers(t *testing.T) {
+	p := lifecyclePool(t, time.Second)
+	logPath := installFakeDocker(t)
+	config := StdioServerConfig{
+		Name:           "boxed",
+		Command:        "sh",
+		Args:           []string{"-c", `while read -r line; do :; done`},
+		EnvPassthrough: []string{"DOCKER_LOG"},
+		Sandbox:        &migrate.SandboxConfig{Runtime: "docker", Image: "node:22-alpine", Network: "none"},
+	}
+	server := newServerV2(config.Name, config, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	server.stopGrace = testStopGrace
+	require.NoError(t, server.spawn(context.Background()))
+	p.mu.Lock()
+	p.servers[config.Name] = server
+	p.mu.Unlock()
+	server.mu.Lock()
+	pid, container := server.process.Process.Pid, server.sandboxContainer
+	server.mu.Unlock()
+	require.NotEmpty(t, container)
+
+	removals := func() int {
+		data, _ := os.ReadFile(logPath)
+		return strings.Count(string(data), "RM -f "+container)
+	}
+	p.Kill()
+	// Kill waited for its own removal; the generation's exit path adds a
+	// second one when it sees the process die.
+	require.GreaterOrEqual(t, removals(), 1, "Kill returned before the container was removed")
+	waitFor(t, 5*time.Second, "both removals", func() bool { return removals() == 2 })
+	waitFor(t, 5*time.Second, "the runtime process to die", func() bool { return !pidAlive(pid) })
+}
+
+// Kill does not wait longer than its bound for a container runtime that
+// does not answer.
+func TestKillIsBoundedByAStuckContainerRuntime(t *testing.T) {
+	p := lifecyclePool(t, time.Second)
+	dir := t.TempDir()
+	runtime := filepath.Join(dir, "docker")
+	require.NoError(t, os.WriteFile(runtime, []byte("#!/bin/sh\nexec sleep 30\n"), 0o700)) //nolint:gosec // test fixture
+	server := newServerV2("stuck", StdioServerConfig{Name: "stuck", Command: "true"}, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	server.sandboxRuntimePath, server.sandboxContainer = runtime, "leanproxy-stuck-test-1"
+	p.mu.Lock()
+	p.servers["stuck"] = server
+	p.mu.Unlock()
+
+	start := time.Now()
+	p.Kill()
+	require.Less(t, time.Since(start), killContainersTimeout+2*time.Second)
+}
+
+// Once a server's process is reaped the server forgets its pid and group
+// id: the system may hand them out again, and Kill (or anything else going
+// through the server) must not signal whoever got them.
+func TestExitedServerForgetsItsProcess(t *testing.T) {
+	p := lifecyclePool(t, time.Hour)
+	require.NoError(t, p.StartServer(context.Background(), shServer("gone", `read line; exit 3`)))
+	p.mu.RLock()
+	server := p.servers["gone"]
+	p.mu.RUnlock()
+	server.mu.Lock()
+	pgid := server.pgid
+	server.mu.Unlock()
+	require.Positive(t, pgid)
+
+	_, _ = p.SendRequestToServer(context.Background(), "gone", "tools/list", nil, 5*time.Second)
+	waitFor(t, 5*time.Second, "the server to forget its process", func() bool {
+		server.mu.Lock()
+		defer server.mu.Unlock()
+		return server.process == nil && server.pgid == 0 && server.sandboxContainer == ""
+	})
+
+	// A process group that happens to carry the forgotten id later on is
+	// out of Kill's reach: stand-in, an unrelated group this test owns.
+	bystander := startGroup(t)
+	server.mu.Lock()
+	require.Zero(t, server.pgid)
+	server.mu.Unlock()
+	p.Kill()
+	require.True(t, pidAlive(bystander))
+}

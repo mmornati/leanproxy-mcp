@@ -463,10 +463,18 @@ func (p *StdioPool) do(ctx context.Context, name string, req Request) (*Response
 	return resp, nil
 }
 
+// killContainersTimeout bounds, in total, the removal of the sandbox
+// containers by Kill.
+const killContainersTimeout = 3 * time.Second
+
 // Kill force-kills (SIGKILL) the process group of every server at once,
-// without the grace period Close gives them. It is for a shutdown that was
-// told to hurry (a second signal): no child outlives the proxy, at the
-// price of an unclean stop. Servers already handed to Close are included.
+// without the grace period Close gives them, and removes their sandbox
+// containers (killing the container runtime's CLI does not stop the
+// container). It is for a shutdown that was told to hurry (a second
+// signal): nothing outlives the proxy, at the price of an unclean stop.
+// Servers already handed to Close are included. The containers are removed
+// side by side and Kill returns after killContainersTimeout at the latest;
+// one still there then is removed by the next proxy's orphan sweep.
 func (p *StdioPool) Kill() {
 	p.cancel()
 	p.mu.Lock()
@@ -476,14 +484,34 @@ func (p *StdioPool) Kill() {
 	}
 	servers = append(servers, p.closing...)
 	p.mu.Unlock()
+	var containers sync.WaitGroup
 	for _, server := range servers {
 		server.closed.Store(true)
+		// process and pgid are cleared (under mu) when a generation has
+		// been reaped, so what is signalled here is a child this proxy
+		// still holds, never a pid the system may have handed out again.
 		server.mu.Lock()
 		proc, pgid := server.process, server.pgid
-		server.mu.Unlock()
+		runtimePath, container := server.sandboxRuntimePath, server.sandboxContainer
 		if proc != nil && proc.Process != nil {
 			killProcessTree(proc.Process, pgid)
 		}
+		server.mu.Unlock()
+		if container != "" {
+			containers.Add(1)
+			go func() {
+				defer containers.Done()
+				sandboxCleanup(runtimePath, container, server.logger)
+			}()
+		}
+	}
+	done := make(chan struct{})
+	go func() { containers.Wait(); close(done) }()
+	timer := time.NewTimer(killContainersTimeout)
+	defer timer.Stop()
+	select {
+	case <-done:
+	case <-timer.C:
 	}
 }
 

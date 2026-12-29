@@ -665,6 +665,16 @@ func (s *StdioServerV2) waitForExit(ctx context.Context, cmd *exec.Cmd, conn *st
 	}
 
 	s.mu.Lock()
+	// The child is reaped: its pid, and once its group is empty its group
+	// id, may be handed out again by the system. Nothing may signal them
+	// through the server from here on (StdioPool.Kill reads these). A
+	// deliberate stop finishes its own sweep of the group with the copy
+	// it took (stopLocked); the crash path swept it above.
+	if s.process == cmd {
+		s.process = nil
+		s.pgid = 0
+		s.sandboxRuntimePath, s.sandboxContainer = "", ""
+	}
 	currentState := atomic.LoadInt32(&s.state)
 	if currentState == stateStopping {
 		atomic.StoreInt32(&s.state, stateStopped)

@@ -252,3 +252,42 @@ func TestServerTargetHidesCredentials(t *testing.T) {
 		t.Fatalf("target = %q", got)
 	}
 }
+
+// The dashboard listens before the servers are started: an edit made there
+// in that window (here: alpha disabled) is not undone by start, which was
+// given the config read before the edit.
+func TestServerManagerStartKeepsAnEarlierEdit(t *testing.T) {
+	m, path := newTestManager(t, twoRemoteServers)
+	ctx := context.Background()
+	stale, err := migrate.LoadConfig(ctx, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if err := m.SetServerEnabled(ctx, "alpha", false); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.SetServerEnabled(ctx, "beta", true); err != nil {
+		t.Fatal(err)
+	}
+	m.start(ctx, stale)
+
+	running := m.pool.ListServers()
+	if len(running) != 1 || running[0] != "beta" {
+		t.Errorf("running servers = %v, want [beta]: start applied the config read before the edits", running)
+	}
+	servers := serverNames(m)
+	if servers["alpha"].Enabled || !servers["beta"].Enabled {
+		t.Errorf("configured list went back to the stale config: %+v", servers)
+	}
+
+	// Without an earlier edit, start applies what it is given.
+	m2, path2 := newTestManager(t, twoRemoteServers)
+	cfg, err := migrate.LoadConfig(ctx, path2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := m2.start(ctx, cfg); got != 1 {
+		t.Errorf("start = %d servers, want 1", got)
+	}
+}

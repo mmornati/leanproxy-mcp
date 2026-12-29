@@ -806,7 +806,10 @@ func TestStdioPoolAutoRestartOnCrash(t *testing.T) {
 
 	// Kill the child process out from under the pool (SIGKILL so it cannot
 	// clean up). The pool should notice and respawn automatically.
-	require.NoError(t, server.process.Process.Kill())
+	server.mu.Lock()
+	child := server.process.Process
+	server.mu.Unlock()
+	require.NoError(t, child.Kill())
 
 	deadline := time.Now().Add(15 * time.Second)
 	var resp *Response
@@ -927,10 +930,8 @@ func TestHealthCheckerAutoRestartOnPingFailure(t *testing.T) {
 		srv := pool.servers["test-server"]
 		pool.mu.RUnlock()
 		if srv != nil {
-			srv.mu.Lock()
-			pid := srv.process.Process.Pid
-			srv.mu.Unlock()
-			if pid != originalPid {
+			// 0 between two generations: a reaped process is forgotten.
+			if pid := currentPID(srv); pid != 0 && pid != originalPid {
 				break
 			}
 		}
@@ -941,9 +942,19 @@ func TestHealthCheckerAutoRestartOnPingFailure(t *testing.T) {
 	srv := pool.servers["test-server"]
 	pool.mu.RUnlock()
 	require.NotNil(t, srv)
-	srv.mu.Lock()
-	currentPid := srv.process.Process.Pid
-	srv.mu.Unlock()
+	currentPid := currentPID(srv)
+	require.NotZero(t, currentPid)
 	require.NotEqual(t, originalPid, currentPid,
 		"health checker should have restarted the wedged server")
+}
+
+// currentPID is the pid of the server's current process, 0 when it has none
+// (never spawned, or its last process was reaped).
+func currentPID(s *StdioServerV2) int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.process == nil || s.process.Process == nil {
+		return 0
+	}
+	return s.process.Process.Pid
 }
