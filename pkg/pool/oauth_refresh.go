@@ -20,13 +20,16 @@ type managedOAuthTokens struct {
 	config   transport.OAuthConfig
 	baseURL  string
 	resource string
-	mu       sync.Mutex
-	closed   bool
-	active   int
-	changed  chan struct{}
-	flight   *oauthTokenFlight
-	closeCtx context.Context
-	cancel   context.CancelFunc
+	// trustedOrigins are the operator-configured OAuth URLs (see
+	// oauthutil.EndpointPolicy.TrustedOrigins).
+	trustedOrigins []string
+	mu             sync.Mutex
+	closed         bool
+	active         int
+	changed        chan struct{}
+	flight         *oauthTokenFlight
+	closeCtx       context.Context
+	cancel         context.CancelFunc
 }
 
 type oauthTokenFlight struct {
@@ -145,7 +148,7 @@ func (t *managedOAuthTokens) readAndRefresh(ctx context.Context) (_ *transport.T
 	}
 	cfg := t.config
 	cfg.TokenStore = memory
-	cfg.HTTPClient = oauthutil.NewOAuthHTTPClientForMetadata(t.resource, cfg.AuthServerMetadataURL)
+	cfg.HTTPClient = oauthutil.NewOAuthHTTPClientForMetadata(t.resource, cfg.AuthServerMetadataURL, t.trustedOrigins...)
 	handler := transport.NewOAuthHandler(cfg)
 	handler.SetBaseURL(t.baseURL)
 	replacement, err := handler.RefreshToken(refreshCtx, token.RefreshToken)

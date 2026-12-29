@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"net"
 	"net/http"
 	"net/url"
 	"strings"
@@ -207,7 +206,7 @@ func DiscoverAuthorizationMetadataFor(ctx context.Context, policy EndpointPolicy
 		if err := policy.Validate(configuredURL); err != nil {
 			return "", nil, fmt.Errorf("authorization-server metadata URL: %w", err)
 		}
-		metadata, err := fetchAuthorizationMetadata(ctx, configuredURL)
+		metadata, err := fetchAuthorizationMetadata(ctx, policy, configuredURL)
 		if err != nil {
 			return "", nil, err
 		}
@@ -229,7 +228,7 @@ func DiscoverAuthorizationMetadataFor(ctx context.Context, policy EndpointPolicy
 		return "", nil, fmt.Errorf("authorization server: %w", err)
 	}
 	for _, candidate := range authorizationMetadataURLs(authorizationServer) {
-		metadata, err := fetchAuthorizationMetadata(ctx, candidate)
+		metadata, err := fetchAuthorizationMetadata(ctx, policy, candidate)
 		if err != nil {
 			return "", nil, err
 		}
@@ -247,7 +246,7 @@ func DiscoverAuthorizationMetadataFor(ctx context.Context, policy EndpointPolicy
 	return "", nil, fmt.Errorf("no OAuth authorization-server metadata found for issuer %q", authorizationServer)
 }
 
-func fetchAuthorizationMetadata(ctx context.Context, endpoint string) (*transport.AuthServerMetadata, error) {
+func fetchAuthorizationMetadata(ctx context.Context, policy EndpointPolicy, endpoint string) (*transport.AuthServerMetadata, error) {
 	if err := ValidateSecureURL(endpoint); err != nil {
 		return nil, fmt.Errorf("authorization-server metadata URL: %w", err)
 	}
@@ -256,7 +255,7 @@ func fetchAuthorizationMetadata(ctx context.Context, endpoint string) (*transpor
 		return nil, fmt.Errorf("create authorization-server metadata request: %w", err)
 	}
 	req.Header.Set("Accept", "application/json")
-	resp, err := metadataHTTPClient().Do(req)
+	resp, err := metadataHTTPClientFor(policy).Do(req)
 	if err != nil {
 		return nil, fmt.Errorf("fetch authorization-server metadata: %w", err)
 	}
@@ -317,6 +316,11 @@ func ValidateSecureURL(raw string) error {
 	u, err := url.Parse(raw)
 	if err != nil || u.Host == "" || u.Hostname() == "" || u.User != nil || u.Fragment != "" || u.RawFragment != "" {
 		return fmt.Errorf("invalid absolute URL %q", raw)
+	}
+	if ambiguousNumericHost(u.Hostname()) {
+		// "127.1", "0x7f.0.0.1", "2130706433": an address to some parsers
+		// and a name to others.
+		return fmt.Errorf("URL %q names a numeric host that is not a canonical IP address", raw)
 	}
 	if u.Scheme == "https" {
 		return nil
@@ -501,11 +505,11 @@ func isTokenChar(b byte) bool {
 }
 
 func isLoopbackHost(host string) bool {
-	if strings.EqualFold(host, "localhost") {
+	if strings.EqualFold(canonicalHost(host), "localhost") {
 		return true
 	}
-	ip := net.ParseIP(host)
-	return ip != nil && ip.IsLoopback()
+	addr, ok := hostAddr(host)
+	return ok && addr.IsLoopback()
 }
 
 // IsLoopbackHost reports whether host is localhost or a loopback IP literal.
@@ -534,9 +538,15 @@ func contains(values []string, value string) bool {
 	return false
 }
 
-func metadataHTTPClient() *http.Client {
+func metadataHTTPClient() *http.Client { return metadataHTTPClientFor(EndpointPolicy{}) }
+
+// metadataHTTPClientFor is the discovery client for documents whose URL
+// was named by someone else (an authorization server listed by the
+// resource): policy is also checked against the address connected to.
+func metadataHTTPClientFor(policy EndpointPolicy) *http.Client {
 	return &http.Client{
-		Timeout: 15 * time.Second,
+		Timeout:   15 * time.Second,
+		Transport: guardTransport(http.DefaultTransport, policy),
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
 			if len(via) >= 10 {
 				return fmt.Errorf("%w: too many redirects", errUnsafeMetadataRedirect)

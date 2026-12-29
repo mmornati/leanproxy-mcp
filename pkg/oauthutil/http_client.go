@@ -32,33 +32,39 @@ type resourceRoundTripper struct {
 // NewOAuthHTTPClient preserves mcp-go's redirect protections while attaching
 // the validated RFC 8707 audience to token requests.
 func NewOAuthHTTPClient(resource string) *http.Client {
-	return newOAuthHTTPClient(resource, "", nil)
+	return newOAuthHTTPClient(resource, "", nil, nil)
 }
 
 // NewOAuthHTTPClientForMetadata also pins and validates a non-standard
 // authorization metadata endpoint when one is configured.
-func NewOAuthHTTPClientForMetadata(resource string, metadataURL string) *http.Client {
-	return newOAuthHTTPClient(resource, metadataURL, nil)
+//
+// trusted are the URLs the operator wrote in the configuration
+// (http.auth.auth_server_metadata_url, http.auth.credentials_issuer); see
+// EndpointPolicy.TrustedOrigins. metadataURL itself is not trusted: it may
+// have been discovered, or saved by an earlier sign-in.
+func NewOAuthHTTPClientForMetadata(resource string, metadataURL string, trusted ...string) *http.Client {
+	return newOAuthHTTPClient(resource, metadataURL, nil, trusted)
 }
 
 // NewValidatedOAuthHTTPClient pins the metadata returned to mcp-go to the
-// metadata already validated during discovery.
-func NewValidatedOAuthHTTPClient(resource, metadataURL string, metadata *transport.AuthServerMetadata) *http.Client {
-	return newOAuthHTTPClient(resource, metadataURL, metadata)
+// metadata already validated during discovery. trusted is as for
+// NewOAuthHTTPClientForMetadata.
+func NewValidatedOAuthHTTPClient(resource, metadataURL string, metadata *transport.AuthServerMetadata, trusted ...string) *http.Client {
+	return newOAuthHTTPClient(resource, metadataURL, metadata, trusted)
 }
 
-func newOAuthHTTPClient(resource, metadataURL string, metadata *transport.AuthServerMetadata) *http.Client {
+func newOAuthHTTPClient(resource, metadataURL string, metadata *transport.AuthServerMetadata, trusted []string) *http.Client {
 	var expected *transport.AuthServerMetadata
 	if metadata != nil {
 		copy := *metadata
 		expected = &copy
 	}
 	// The audience binds to the MCP endpoint (same origin), so it tells the
-	// policy where the resource lives. The metadata URL was either written
-	// by the operator or validated at discovery.
-	policy := EndpointPolicy{ResourceURL: resource, TrustedOrigins: []string{metadataURL}}
+	// policy where the resource lives. Only what the operator configured is
+	// trusted beyond that.
+	policy := EndpointPolicy{ResourceURL: resource, TrustedOrigins: trusted}
 	rt := &resourceRoundTripper{
-		base: http.DefaultTransport, resource: resource, policy: policy,
+		base: guardTransport(http.DefaultTransport, policy), resource: resource, policy: policy,
 		metadataURL: metadataURL, metadata: expected, supportsRefresh: metadata == nil || contains(metadata.GrantTypesSupported, "refresh_token"),
 	}
 	return &http.Client{

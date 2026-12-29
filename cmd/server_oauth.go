@@ -181,7 +181,7 @@ func runOAuthLogin(ctx context.Context, out io.Writer, srv *migrate.ServerConfig
 		ProtectedResourceMetadataURL: resource.MetadataURL,
 		TokenStore:                   tokenStore,
 		PKCEEnabled:                  true,
-		HTTPClient:                   oauthutil.NewValidatedOAuthHTTPClient(resource.Resource, metadataURL, metadata),
+		HTTPClient:                   oauthutil.NewValidatedOAuthHTTPClient(resource.Resource, metadataURL, metadata, endpointPolicy.TrustedOrigins...),
 	})
 	handler.SetBaseURL(srv.HTTP.URL)
 	if err := oauthutil.ValidateAuthorizationMetadataFor(endpointPolicy, metadata); err != nil {

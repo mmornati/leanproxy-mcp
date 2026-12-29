@@ -348,6 +348,9 @@ func (s *HTTPClientServer) buildClient(ctx context.Context) (*client.Client, *oa
 			return nil, nil, nil, err
 		}
 
+		// Only what the operator wrote in the config is trusted as an OAuth
+		// origin, never a value saved by an earlier sign-in.
+		trustedOAuthOrigins := []string{authCfg.AuthServerMetadataURL, authCfg.CredentialsIssuer}
 		credentials := oauthstore.Credentials{
 			ClientID:                authCfg.ClientID,
 			ClientSecret:            authCfg.ClientSecret,
@@ -415,9 +418,11 @@ func (s *HTTPClientServer) buildClient(ctx context.Context) (*client.Client, *oa
 		}
 		if credentials.AuthServerMetadataURL != "" {
 			// A saved (discovered) metadata URL must suit where the resource
-			// lives; one the operator configured is trusted as written.
-			if err := oauthutil.ValidateEndpointURL(baseURL, credentials.AuthServerMetadataURL, authCfg.AuthServerMetadataURL, authCfg.CredentialsIssuer); err != nil {
-				return fail(fmt.Errorf("http_pool: insecure OAuth metadata URL: %w", err))
+			// lives; one the operator configured is trusted as written. A
+			// saved URL that no longer passes needs a new sign-in.
+			policy := oauthutil.EndpointPolicy{ResourceURL: baseURL, TrustedOrigins: trustedOAuthOrigins}
+			if err := policy.Validate(credentials.AuthServerMetadataURL); err != nil {
+				return fail(fmt.Errorf("http_pool: the OAuth metadata URL saved for server %q is refused: %w; if it is right, set http.auth.auth_server_metadata_url, then run `leanproxy-mcp server login %s`", s.name, err, s.name))
 			}
 		}
 		if credentials.ProtectedResourceURL != "" {
@@ -436,9 +441,10 @@ func (s *HTTPClientServer) buildClient(ctx context.Context) (*client.Client, *oa
 			AuthServerMetadataURL:        credentials.AuthServerMetadataURL,
 			ProtectedResourceMetadataURL: credentials.ProtectedResourceURL,
 			PKCEEnabled:                  true,
-			HTTPClient:                   oauthutil.NewOAuthHTTPClientForMetadata(credentials.Resource, credentials.AuthServerMetadataURL),
+			HTTPClient:                   oauthutil.NewOAuthHTTPClientForMetadata(credentials.Resource, credentials.AuthServerMetadataURL, trustedOAuthOrigins...),
 		}
 		oauthTokens = newManagedOAuthTokens(persistentTokens, oauthCfg, baseURL, credentials.Resource)
+		oauthTokens.trustedOrigins = trustedOAuthOrigins
 		oauthCfg.TokenStore = oauthTokens
 		opts = append(opts, transport.WithHTTPOAuth(oauthCfg))
 	}
