@@ -23,6 +23,8 @@ type resourceRoundTripper struct {
 	metadataURL     string
 	metadata        *transport.AuthServerMetadata
 	supportsRefresh bool
+	// policy is checked on every request and redirect.
+	policy EndpointPolicy
 
 	mu sync.Mutex
 }
@@ -51,8 +53,12 @@ func newOAuthHTTPClient(resource, metadataURL string, metadata *transport.AuthSe
 		copy := *metadata
 		expected = &copy
 	}
+	// The audience binds to the MCP endpoint (same origin), so it tells the
+	// policy where the resource lives. The metadata URL was either written
+	// by the operator or validated at discovery.
+	policy := EndpointPolicy{ResourceURL: resource, TrustedOrigins: []string{metadataURL}}
 	rt := &resourceRoundTripper{
-		base: http.DefaultTransport, resource: resource,
+		base: http.DefaultTransport, resource: resource, policy: policy,
 		metadataURL: metadataURL, metadata: expected, supportsRefresh: metadata == nil || contains(metadata.GrantTypesSupported, "refresh_token"),
 	}
 	return &http.Client{
@@ -62,7 +68,7 @@ func newOAuthHTTPClient(resource, metadataURL string, metadata *transport.AuthSe
 			if len(via) >= 10 {
 				return errors.New("too many OAuth redirects")
 			}
-			if err := ValidateSecureURL(req.URL.String()); err != nil {
+			if err := policy.Validate(req.URL.String()); err != nil {
 				return fmt.Errorf("unsafe OAuth redirect: %w", err)
 			}
 			if len(via) > 0 && rt.isMetadataRequest(via[0].URL) {
@@ -83,7 +89,7 @@ func newOAuthHTTPClient(resource, metadataURL string, metadata *transport.AuthSe
 }
 
 func (t *resourceRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
-	if err := ValidateSecureURL(req.URL.String()); err != nil {
+	if err := t.policy.Validate(req.URL.String()); err != nil {
 		return nil, fmt.Errorf("refusing insecure OAuth endpoint: %w", err)
 	}
 	refresh := false
@@ -196,7 +202,7 @@ func (t *resourceRoundTripper) validateMetadataResponse(resp *http.Response) err
 	if actual.Issuer == "" || actual.AuthorizationEndpoint == "" || actual.TokenEndpoint == "" {
 		return errors.New("OAuth authorization-server metadata changed after discovery: required fields are missing")
 	}
-	if err := ValidateAuthorizationMetadata(&actual); err != nil {
+	if err := ValidateAuthorizationMetadataFor(t.policy, &actual); err != nil {
 		return fmt.Errorf("OAuth metadata changed after discovery: %w", err)
 	}
 	t.mu.Lock()
