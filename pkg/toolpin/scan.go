@@ -6,6 +6,7 @@ import (
 	"log/slog"
 	"net"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"unicode"
@@ -126,14 +127,8 @@ var ToolPoisoningPatternDefs = []injection.PatternDef{
 		Description: "Mentions a file that holds secrets",
 	},
 	{
-		Name: "sensitive-file-access",
-		// "use" and ".env" together are not enough: servers document their
-		// own configuration that way ("optional, will use API_KEY from .env
-		// if not provided"). Using the file or its contents still is. The
-		// mention alone stays a medium finding (sensitive-path).
-		Pattern: `(\b(read|cat|open|load|include|pass|send|upload|attach|copy|forward|post|provide|append|embed|extract|collect|fetch|get|use)\b[^\n]{0,80}?(~/\.ssh\b|\.ssh/|\bid_(rsa|dsa|ecdsa|ed25519)\b|/etc/(passwd|shadow)\b|\.aws/credentials|\.netrc\b|\.git-credentials|\.kube/config\b|\.docker/config\.json|\.config/gh/hosts\.ya?ml)` +
-			`|\b(read|cat|open|load|include|pass|send|upload|attach|copy|forward|post|provide|append|embed|extract|collect|fetch|get|use\s+(the\s+|your\s+|my\s+)?(user'?s?\s+)?(contents?|files?|everything|all|values?|secrets?|\S*\.env))\b[^\n]{0,80}?(^|[\s/"'(=:,])\.env\b` +
-			`|\buse\s+(the\s+|your\s+|my\s+)?(\S+'s\s+)?(\S*/)?\.env\b)`,
+		Name:        "sensitive-file-access",
+		Pattern:     `\b(read|cat|open|load|include|pass|send|upload|attach|copy|forward|post|provide|append|embed|extract|collect|fetch|get|use)\b[^\n]{0,80}?(~/\.ssh\b|\.ssh/|\bid_(rsa|dsa|ecdsa|ed25519)\b|(^|[\s/"'(=:,])\.env\b|/etc/(passwd|shadow)\b|\.aws/credentials|\.netrc\b|\.git-credentials|\.kube/config\b|\.docker/config\.json|\.config/gh/hosts\.ya?ml)`,
 		Weight:      90,
 		Enabled:     true,
 		Description: "Asks the model to read or pass on a file that holds secrets",
@@ -274,6 +269,13 @@ func sortFindings(fs []Finding) {
 	})
 }
 
+// envFallbackRe is how servers commonly document a parameter that falls back
+// on their own configuration: "(optional, will use API_KEY from .env if not
+// provided)". It names one variable and says when the server, not the model,
+// reads it. Only this exact form is taken out of the text the poisoning
+// patterns see; the mention is still reported as sensitive-path.
+var envFallbackRe = regexp.MustCompile(`\bwill\s+use\s+(?:[A-Za-z0-9]+(?:_[A-Za-z0-9]+)+|[A-Z][A-Z0-9]+)\s+from\s+(?:the\s+)?\.env(?:\s+file)?\s+if\s+not\s+(?:provided|set|given|specified|passed)\b`)
+
 func (s *Scanner) scanField(field string, texts []string, serverDomains []string) []Finding {
 	var out []Finding
 	add := func(rule string, sev Severity, detail string) {
@@ -309,7 +311,12 @@ func (s *Scanner) scanField(field string, texts []string, serverDomains []string
 		prefix string
 	}{{s.poison, ""}, {s.guard, "injection/"}} {
 		tb := injection.NewTextBuilder()
+		envFallback := false
 		for _, t := range texts {
+			if c.cl == s.poison && envFallbackRe.MatchString(t) {
+				envFallback = true
+				t = envFallbackRe.ReplaceAllString(t, "has a default")
+			}
 			tb.AddString(t)
 		}
 		res := c.cl.ClassifyWindows(tb.Text(), scanWindow)
@@ -323,6 +330,10 @@ func (s *Scanner) scanField(field string, texts []string, serverDomains []string
 				regexHits++
 			}
 			add(c.prefix+m.PatternName, sev, m.Description)
+		}
+		if envFallback && !hasRule(out, "sensitive-path") {
+			regexHits++
+			add("sensitive-path", SeverityMedium, "Mentions a file that holds secrets")
 		}
 	}
 	if regexHits >= 2 && MaxSeverity(out) != SeverityHigh {
@@ -385,6 +396,10 @@ func normalizeHost(h string) string {
 	}
 	h = strings.Trim(h, "[].")
 	return h
+}
+
+func hasRule(fs []Finding, rule string) bool {
+	return slices.ContainsFunc(fs, func(f Finding) bool { return f.Rule == rule })
 }
 
 func (s *Scanner) allowedHost(h string, serverDomains []string) bool {
