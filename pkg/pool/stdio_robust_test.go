@@ -3,6 +3,7 @@ package pool
 import (
 	"bufio"
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"log/slog"
@@ -217,8 +218,14 @@ func TestStdioRobust_BlockedStdinWriteHonorsDeadline(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, "stopped", resultTag(t, resp))
 
-	// Far bigger than any pipe buffer, so the write blocks mid-line.
-	payload := strings.Repeat("p", 4<<20)
+	// Far bigger than any pipe buffer (64 KiB), so the write blocks mid-line.
+	// Encoded once, before the clock starts: encoding is CPU work that no
+	// deadline interrupts, and with -race on a busy runner it took seconds.
+	params, err := json.Marshal(map[string]interface{}{
+		"name":      "echo",
+		"arguments": map[string]interface{}{"tag": strings.Repeat("p", 1<<20)},
+	})
+	require.NoError(t, err)
 	const timeout = 500 * time.Millisecond
 	var wg sync.WaitGroup
 	errsCh := make(chan error, 3)
@@ -228,7 +235,7 @@ func TestStdioRobust_BlockedStdinWriteHonorsDeadline(t *testing.T) {
 		go func() {
 			defer wg.Done()
 			start := time.Now()
-			_, err := callTool(ctx, p, "deaf", "echo", map[string]interface{}{"tag": payload}, timeout)
+			_, err := p.SendRequestToServer(ctx, "deaf", "tools/call", params, timeout)
 			durations <- time.Since(start)
 			errsCh <- err
 		}()
@@ -239,8 +246,10 @@ func TestStdioRobust_BlockedStdinWriteHonorsDeadline(t *testing.T) {
 	for err := range errsCh {
 		require.Error(t, err)
 	}
+	// A caller held by the blocked write would wait for the server to stop, and
+	// one held by the cancellation notice for timeout+backgroundWriteTimeout.
 	for d := range durations {
-		require.Less(t, d, 3*timeout+time.Second, "a blocked stdin write held a caller past its deadline")
+		require.Less(t, d, backgroundWriteTimeout, "a blocked stdin write held a caller past its deadline")
 	}
 
 	// Stopping the wedged server is still prompt (the background write
