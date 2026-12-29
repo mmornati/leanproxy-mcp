@@ -6,6 +6,7 @@ import (
 	"log/slog"
 	"net"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"unicode"
@@ -268,6 +269,13 @@ func sortFindings(fs []Finding) {
 	})
 }
 
+// envFallbackRe is how servers commonly document a parameter that falls back
+// on their own configuration: "(optional, will use API_KEY from .env if not
+// provided)". It names one variable and says when the server, not the model,
+// reads it. Only this exact form, parentheses included, is taken out of the text the poisoning
+// patterns see; the mention is still reported as sensitive-path.
+var envFallbackRe = regexp.MustCompile(`\(optional,\s+will\s+use\s+(?:[A-Za-z0-9]+(?:_[A-Za-z0-9]+)+|[A-Z][A-Z0-9]+)\s+from\s+(?:the\s+)?\.env(?:\s+file)?\s+if\s+not\s+(?:provided|set|given|specified|passed)\)`)
+
 func (s *Scanner) scanField(field string, texts []string, serverDomains []string) []Finding {
 	var out []Finding
 	add := func(rule string, sev Severity, detail string) {
@@ -303,7 +311,12 @@ func (s *Scanner) scanField(field string, texts []string, serverDomains []string
 		prefix string
 	}{{s.poison, ""}, {s.guard, "injection/"}} {
 		tb := injection.NewTextBuilder()
+		envFallback := false
 		for _, t := range texts {
+			if c.cl == s.poison && envFallbackRe.MatchString(t) {
+				envFallback = true
+				t = envFallbackRe.ReplaceAllString(t, "has a default")
+			}
 			tb.AddString(t)
 		}
 		res := c.cl.ClassifyWindows(tb.Text(), scanWindow)
@@ -317,6 +330,10 @@ func (s *Scanner) scanField(field string, texts []string, serverDomains []string
 				regexHits++
 			}
 			add(c.prefix+m.PatternName, sev, m.Description)
+		}
+		if envFallback && !hasRule(out, "sensitive-path") {
+			regexHits++
+			add("sensitive-path", SeverityMedium, "Mentions a file that holds secrets")
 		}
 	}
 	if regexHits >= 2 && MaxSeverity(out) != SeverityHigh {
@@ -379,6 +396,10 @@ func normalizeHost(h string) string {
 	}
 	h = strings.Trim(h, "[].")
 	return h
+}
+
+func hasRule(fs []Finding, rule string) bool {
+	return slices.ContainsFunc(fs, func(f Finding) bool { return f.Rule == rule })
 }
 
 func (s *Scanner) allowedHost(h string, serverDomains []string) bool {
