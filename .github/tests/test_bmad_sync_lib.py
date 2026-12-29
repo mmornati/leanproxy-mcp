@@ -17,12 +17,14 @@ from bmad_sync_lib import (
     ensure_label_exists,
     extract_epic_key,
     find_delivery_comment,
+    find_issue_by_title,
     format_timestamp,
     get_comments,
     get_commit_author,
     get_file_commit_sha,
     get_issue_from_mapping,
     get_pr_for_commit,
+    is_adoptable_issue,
     is_direct_push_to_main,
     is_step_04_completed,
     is_story_implemented,
@@ -501,3 +503,80 @@ class TestGetIssueFromMapping:
     def test_returns_none_when_not_found(self):
         mapping = {"stories": {}}
         assert get_issue_from_mapping(mapping, "1-1-user-login") is None
+
+
+def _issue(number=7, title="Epic 1: Auth", login="someone", association="NONE", labels=(), **extra):
+    issue = {
+        "id": number * 10,
+        "number": number,
+        "title": title,
+        "state": "open",
+        "user": {"login": login},
+        "author_association": association,
+        "labels": [{"name": name} for name in labels],
+    }
+    issue.update(extra)
+    return issue
+
+
+class TestIsAdoptableIssue:
+    def test_stranger_issue_is_not_adopted(self):
+        assert is_adoptable_issue(_issue()) is False
+
+    @pytest.mark.parametrize("association", ["OWNER", "MEMBER", "COLLABORATOR"])
+    def test_repository_people_are_trusted(self, association):
+        assert is_adoptable_issue(_issue(association=association)) is True
+
+    @pytest.mark.parametrize("association", ["NONE", "CONTRIBUTOR", "FIRST_TIME_CONTRIBUTOR", None])
+    def test_other_associations_are_not_trusted(self, association):
+        assert is_adoptable_issue(_issue(association=association)) is False
+
+    def test_workflow_bot_is_trusted(self):
+        assert is_adoptable_issue(_issue(login="github-actions[bot]")) is True
+
+    def test_bmad_label_is_trusted(self):
+        assert is_adoptable_issue(_issue(labels=["documentation", "bmad"])) is True
+
+    def test_other_label_is_not_trusted(self):
+        assert is_adoptable_issue(_issue(labels=["documentation"])) is False
+
+    def test_pull_request_is_never_adopted(self):
+        assert is_adoptable_issue(_issue(association="OWNER", labels=["bmad"], pull_request={})) is False
+
+    def test_extra_allowlist_from_environment(self, monkeypatch):
+        monkeypatch.setenv("BMAD_TRUSTED_ISSUE_AUTHORS", "some-bot[bot], another")
+        assert is_adoptable_issue(_issue(login="some-bot[bot]")) is True
+        assert is_adoptable_issue(_issue(login="another")) is True
+        assert is_adoptable_issue(_issue(login="someone")) is False
+
+    def test_missing_user_is_not_trusted(self):
+        assert is_adoptable_issue({"number": 1, "title": "x", "user": None}) is False
+
+
+class TestFindIssueByTitle:
+    def _respond(self, mock_urlopen, issues):
+        mock_response = MagicMock()
+        mock_response.read.return_value = json.dumps(issues).encode()
+        mock_response.__enter__ = MagicMock(return_value=mock_response)
+        mock_response.__exit__ = MagicMock(return_value=False)
+        mock_urlopen.return_value = mock_response
+
+    @patch("urllib.request.urlopen")
+    def test_adopts_trusted_issue(self, mock_urlopen):
+        self._respond(mock_urlopen, [_issue(association="OWNER")])
+        assert find_issue_by_title("owner/repo", "token", "Epic 1: Auth") == {"id": 70, "number": 7, "state": "open"}
+
+    @patch("urllib.request.urlopen")
+    def test_ignores_issue_planted_by_a_stranger(self, mock_urlopen):
+        self._respond(mock_urlopen, [_issue()])
+        assert find_issue_by_title("owner/repo", "token", "Epic 1: Auth") is None
+
+    @patch("urllib.request.urlopen")
+    def test_skips_planted_issue_and_adopts_the_trusted_one(self, mock_urlopen):
+        self._respond(mock_urlopen, [_issue(number=9), _issue(number=3, labels=["bmad"])])
+        assert find_issue_by_title("owner/repo", "token", "Epic 1: Auth")["number"] == 3
+
+    @patch("urllib.request.urlopen")
+    def test_no_title_match(self, mock_urlopen):
+        self._respond(mock_urlopen, [_issue(association="OWNER", title="Something else")])
+        assert find_issue_by_title("owner/repo", "token", "Epic 1: Auth") is None

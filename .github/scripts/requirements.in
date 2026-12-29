@@ -1,0 +1,3 @@
+# Direct dependencies of the bmad sync scripts. The pinned, hashed set that
+# CI installs is requirements.txt.
+PyYAML>=6.0
