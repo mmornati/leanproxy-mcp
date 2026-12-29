@@ -82,16 +82,11 @@ func NewDispatcherWithQuarantineDir(rules []Rule, quarantineDir string) *Dispatc
 func defaultQuarantineDir() string {
 	home, err := os.UserHomeDir()
 	if err != nil {
-		// Never the shared temporary directory itself (see
-		// quarantineFallbackDir). Without a usable directory there is no
-		// quarantine: the action falls back to blocking.
-		dir, fbErr := quarantineFallbackDir(os.TempDir())
-		if fbErr != nil {
-			slog.Error("injection: no home directory and no usable temporary quarantine directory: payloads to quarantine will be blocked", "home_error", err, "error", fbErr)
-			return ""
-		}
-		slog.Warn("injection: cannot determine home dir, quarantining under the temporary directory", "path", dir, "error", err)
-		return dir
+		// No directory, and no fallback to the temporary directory: it is
+		// shared, and quarantine files are private and are removed by the
+		// retention. A payload to quarantine is then blocked and not
+		// stored (see quarantine).
+		return ""
 	}
 	return filepath.Join(home, ".leanproxy", "quarantine")
 }
@@ -149,7 +144,8 @@ func (d *Dispatcher) quarantine(result Result) ActionResult {
 	id := uuid.New().String()
 	qDir := d.quarantineDir
 	if qDir == "" {
-		slog.Error("injection: no quarantine directory, blocking instead")
+		slog.Warn("injection: no quarantine directory (the home directory is unknown): the payload is blocked and not stored",
+			"risk_score", result.RiskScore, "matches", len(result.Matches))
 		return d.block(result)
 	}
 	if err := os.MkdirAll(qDir, 0700); err != nil {
@@ -174,7 +170,6 @@ func (d *Dispatcher) quarantine(result Result) ActionResult {
 		qEntry.PayloadTruncated = true
 		qEntry.PayloadBytes = len(result.Payload)
 		qEntry.PayloadSHA256 = hex.EncodeToString(sum[:])
-		qEntry.MatchExcerpts = quarantineExcerpts(result.Payload)
 	}
 
 	data, err := json.MarshalIndent(qEntry, "", "  ")

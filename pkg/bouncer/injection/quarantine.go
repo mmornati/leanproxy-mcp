@@ -6,7 +6,6 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -28,8 +27,7 @@ const (
 	QuarantineMaxFiles       = 10000
 	// QuarantineMaxPayloadBytes caps the payload stored in one file. Of a
 	// longer payload the head and the tail are kept (see
-	// truncateQuarantinePayload), with the size and SHA-256 of the whole
-	// and excerpts around what matched.
+	// truncateQuarantinePayload), with the size and SHA-256 of the whole.
 	QuarantineMaxPayloadBytes = 256 << 10
 
 	// quarantineTrimPercent is what a sweep trims a directory over a cap
@@ -39,12 +37,6 @@ const (
 	// quarantineTailBytes is the part of QuarantineMaxPayloadBytes given
 	// to the end of a truncated payload; the rest goes to its start.
 	quarantineTailBytes = 64 << 10
-	// A truncated entry carries at most quarantineMaxExcerpts excerpts,
-	// each of the matched text and quarantineExcerptContext bytes on
-	// either side, and at most quarantineMaxExcerptBytes long.
-	quarantineMaxExcerpts     = 8
-	quarantineExcerptContext  = 256
-	quarantineMaxExcerptBytes = 2048
 	// quarantineSweepInterval is the longest a directory goes without
 	// its age limit being applied while files are written to it.
 	quarantineSweepInterval = time.Hour
@@ -54,15 +46,14 @@ const (
 // than ID, RiskScore, Payload and Matches were added with the retention;
 // older files lack them.
 type quarantineEntry struct {
-	ID               string   `json:"id"`
-	CreatedAt        string   `json:"created_at,omitempty"`
-	RiskScore        int      `json:"risk_score"`
-	Payload          string   `json:"payload"`
-	PayloadTruncated bool     `json:"payload_truncated,omitempty"`
-	PayloadBytes     int      `json:"payload_bytes,omitempty"`
-	PayloadSHA256    string   `json:"payload_sha256,omitempty"`
-	MatchExcerpts    []string `json:"match_excerpts,omitempty"`
-	Matches          []Match  `json:"matches"`
+	ID               string  `json:"id"`
+	CreatedAt        string  `json:"created_at,omitempty"`
+	RiskScore        int     `json:"risk_score"`
+	Payload          string  `json:"payload"`
+	PayloadTruncated bool    `json:"payload_truncated,omitempty"`
+	PayloadBytes     int     `json:"payload_bytes,omitempty"`
+	PayloadSHA256    string  `json:"payload_sha256,omitempty"`
+	Matches          []Match `json:"matches"`
 }
 
 // truncateQuarantinePayload returns payload as stored: whole up to
@@ -80,75 +71,8 @@ func truncateQuarantinePayload(payload string) (string, bool) {
 	for tail < len(payload) && !utf8.RuneStart(payload[tail]) {
 		tail++
 	}
-	marker := fmt.Sprintf("\n[LeanProxy: %d bytes omitted here, see payload_bytes, payload_sha256 and match_excerpts]\n", tail-head)
+	marker := fmt.Sprintf("\n[LeanProxy: %d bytes omitted here, see payload_bytes and payload_sha256]\n", tail-head)
 	return payload[:head] + marker + payload[tail:], true
-}
-
-var (
-	excerptClassifierOnce sync.Once
-	excerptClassifier     *Classifier
-)
-
-// quarantineExcerpts returns what matched in payload, each match with a
-// little context, so that a truncated entry still shows why it was
-// quarantined when the match sits in the part that was cut. The excerpts
-// are taken from the normalized text the patterns are matched against
-// (which is not byte for byte the payload: escapes are decoded, case and
-// spacing folded), found again with the built-in patterns: a match of a
-// custom pattern only has no excerpt.
-func quarantineExcerpts(payload string) []string {
-	excerptClassifierOnce.Do(func() { excerptClassifier = NewClassifier() })
-	text := Normalize(payload)
-	spans := excerptClassifier.MatchSpans([]byte(text), nil)
-	var out []string
-	for _, span := range spans {
-		if len(out) == quarantineMaxExcerpts {
-			break
-		}
-		start := max(span[0]-quarantineExcerptContext, 0)
-		end := min(span[1]+quarantineExcerptContext, len(text))
-		if end-start > quarantineMaxExcerptBytes {
-			end = start + quarantineMaxExcerptBytes
-		}
-		out = append(out, strings.ToValidUTF8(text[start:end], ""))
-	}
-	return out
-}
-
-// quarantineFallbackDir is the quarantine directory used when the home
-// directory is unknown: "leanproxy-quarantine-<uid>" under tmp, the shared
-// temporary directory. Never tmp itself: the retention removes files from
-// the quarantine directory, and files are written to it that must not be
-// readable, or replaceable, by other users. So the directory is created
-// with mode 0700, and one that already exists is only accepted when it is
-// a real directory (not a symlink planted there) that belongs to this
-// user; group and world access are removed from it.
-func quarantineFallbackDir(tmp string) (string, error) {
-	name := "leanproxy-quarantine"
-	if uid := os.Getuid(); uid >= 0 {
-		name += "-" + strconv.Itoa(uid)
-	}
-	dir := filepath.Join(tmp, name)
-	err := os.Mkdir(dir, 0o700)
-	if err != nil && !os.IsExist(err) {
-		return "", err
-	}
-	info, err := os.Lstat(dir)
-	if err != nil {
-		return "", err
-	}
-	if !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
-		return "", fmt.Errorf("%s exists and is not a directory", dir)
-	}
-	if !ownedByCurrentUser(info) {
-		return "", fmt.Errorf("%s belongs to another user", dir)
-	}
-	if info.Mode().Perm()&0o077 != 0 {
-		if err := os.Chmod(dir, 0o700); err != nil { // #nosec G302 -- a directory, made private
-			return "", err
-		}
-	}
-	return dir, nil
 }
 
 // quarantineDirState is what this process knows about one quarantine
