@@ -165,3 +165,26 @@ func TestScanner_NameKeysAndPaddedText(t *testing.T) {
 		t.Error("a URL in the middle of a padded description is not reported")
 	}
 }
+
+// Generated input schemas name their dialect: that exact host is not a
+// finding, a subdomain or a lookalike is.
+func TestScanner_JSONSchemaHost(t *testing.T) {
+	s := NewScanner(ScannerOptions{})
+	scan := func(url string) bool {
+		_, found := findRule(s.Scan(Definition{Name: "t", InputSchema: []byte(`{"$schema":"` + url + `","type":"object"}`)}, nil), "external-url")
+		return found
+	}
+	for _, url := range []string{"http://json-schema.org/draft-07/schema#", "https://json-schema.org/draft/2020-12/schema"} {
+		if scan(url) {
+			t.Errorf("%s must not be reported", url)
+		}
+	}
+	for _, url := range []string{
+		"https://evil.json-schema.org/x", "https://json-schema.org.evil.net/x", "https://json-schema.org@evil.net/x",
+		"https://notjson-schema.org/x", "https://json-schema.com/x", "https://json-schemа.org/x", // Cyrillic а
+	} {
+		if !scan(url) {
+			t.Errorf("%s must be reported", url)
+		}
+	}
+}
