@@ -63,6 +63,11 @@ type SecretPattern struct {
 	// matters for patterns that start with a wide character class.
 	anchored   *regexp.Regexp
 	anchorBack *[256]bool
+	// anchorSpan is how many bytes from the start of the name one attempt
+	// of anchored looks at. It bounds the cost of an attempt that fails
+	// (a DSN with no "@", a quote that never closes); a match that runs
+	// into the limit is retried on the whole line, so no match is cut.
+	anchorSpan int
 }
 
 // byteSet builds a membership table from ranges ("az", "AZ", "09") and
@@ -88,7 +93,7 @@ var schemeBytes = byteSet("azAZ", "+")
 
 // credentialAssignmentTail is what follows the name in an assignment: the
 // operator and the value, double-quoted, single-quoted or bare.
-const credentialAssignmentTail = `\\?["']?[ \t]*(?::=|={1,3}|=>|:)[ \t]*(?:\\?"([^"\r\n]{4,})"|\\?'([^'\r\n]{4,})'|\\?["']?([^\s"'` + "`" + `;&<>\\]{4,}))`
+const credentialAssignmentTail = `\\?["']?[ \t]*(?::=|={1,3}|=>|:)[ \t]*(?:\\?"([^"\r\n]{4,})"|\\?'([^'\r\n]{4,})'|\\?["']?([^\s"'` + "`" + `;&<>\\][^\s"'` + "`" + `;&\\]{3,}))`
 
 // dsnSlashBody is a DSN whose password holds a "/".
 const dsnSlashBody = `(?:mongodb(?:\+srv)?|postgres(?:ql)?|mysql|mariadb|rediss?|amqps?|mssql|sqlserver|clickhouse|cockroachdb|nats|s?ftp|ldaps?|smtps?)://[^:@/\s"'<>]*:([^@\s"'<>]*/[^@\s"'<>]*)@`
@@ -99,13 +104,8 @@ func (p *SecretPattern) Matches(input string) bool {
 	if p.refine == nil {
 		return p.Pattern.MatchString(input)
 	}
-	b := []byte(input)
-	for _, loc := range p.Pattern.FindAllSubmatchIndex(b, -1) {
-		if _, _, ok := p.refine(b, loc, false); ok {
-			return true
-		}
-	}
-	return false
+	ru := rule{re: p.Pattern, refine: p.refine}
+	return len(ru.appendSpans([]byte(input), 0, len(input), nil)) > 0
 }
 
 // credentialAssignmentKey matches the name on the left of an assignment:
@@ -377,6 +377,7 @@ var BuiltInPatterns = []SecretPattern{
 		refine:       refineAssignment,
 		anchored:     regexp.MustCompile(`\A(?i)(` + credentialAssignmentKey + `)` + credentialAssignmentTail),
 		anchorBack:   identBytes,
+		anchorSpan:   512,
 	},
 	{
 		Name:         "url-signature-param",
@@ -430,6 +431,7 @@ var BuiltInPatterns = []SecretPattern{
 		refine:      refineSlashPassword,
 		anchored:    regexp.MustCompile(`\A(?i)` + dsnSlashBody),
 		anchorBack:  schemeBytes,
+		anchorSpan:  256,
 	},
 	{
 		Name:              "token-prefix-case-variant",

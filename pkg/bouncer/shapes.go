@@ -52,18 +52,27 @@ var placeholderWords = []string{
 	"xxxx", "dummy", "sample", "insert", "replace", "todo",
 }
 
-// placeholderMarks mark a value as a placeholder wherever they occur.
-var placeholderMarks = []string{"...", "${", "{{", "<"}
+// placeholderMarks mark a value as a placeholder wherever they occur: an
+// elision and the opening of a template expression.
+var placeholderMarks = []string{"...", "${", "{{"}
+
+// yamlTags are the YAML tags that stand for a value resolved elsewhere
+// (CloudFormation intrinsics, Ansible vault, Home Assistant secrets).
+var yamlTags = []string{
+	"!Ref", "!Sub", "!GetAtt", "!ImportValue", "!FindInMap", "!Join",
+	"!Select", "!vault", "!secret", "!env", "!env_var", "!ENV", "!include",
+}
 
 // isPlaceholderValue reports whether v is a template variable, a masked
 // value or a documentation placeholder: <token>, $TOKEN, ${VAR}, {{ x }},
-// %s, [hidden], ****, xxx, your-token-here, !Ref Name.
+// {name}, %s, %(name)s, [hidden], ****, xxx, your-token-here, !Ref.
+//
+// The leading-character forms are deliberately narrow. A password may
+// well start with "$", "!", "#", "%", "[" or "{": only the conventional
+// spellings of a reference count ($UPPER_SNAKE, ${...}, $1, $(command),
+// <words>, a known YAML tag, ...) and anything else is a value.
 func isPlaceholderValue(v []byte) bool {
 	if len(v) == 0 {
-		return true
-	}
-	switch v[0] {
-	case '<', '$', '{', '%', '[', '*', '#', '!':
 		return true
 	}
 	same := true
@@ -79,10 +88,48 @@ func isPlaceholderValue(v []byte) bool {
 	if bytes.Equal(v, redactedMarker) {
 		return true
 	}
+	switch v[0] {
+	case '$':
+		if isVariableReference(v) {
+			return true
+		}
+	case '<':
+		if isAnglePlaceholder(v) {
+			return true
+		}
+	case '{':
+		// {name}, {0}: a format field.
+		if n := len(v); n >= 3 && v[n-1] == '}' && isPlainWords(v[1:n-1]) {
+			return true
+		}
+	case '%':
+		if isPercentPlaceholder(v) {
+			return true
+		}
+	case '[':
+		// [hidden], [REDACTED], [not set]
+		if n := len(v); n >= 3 && v[n-1] == ']' && isPlainWords(v[1:n-1]) {
+			return true
+		}
+	case '*':
+		// ****abcd: a masked value showing its last characters.
+		if bytes.HasPrefix(v, []byte("***")) {
+			return true
+		}
+	case '!':
+		for _, tag := range yamlTags {
+			if string(v) == tag {
+				return true
+			}
+		}
+	}
 	for _, m := range placeholderMarks {
 		if bytes.Contains(v, []byte(m)) {
 			return true
 		}
+	}
+	if containsAnglePlaceholder(v) {
+		return true
 	}
 	for _, w := range placeholderWords {
 		if containsWordFold(v, w) {
@@ -90,6 +137,83 @@ func isPlaceholderValue(v []byte) bool {
 		}
 	}
 	return false
+}
+
+// isPlainWords reports whether v is one or more words of letters and
+// digits separated by single spaces, "_", "-" or ".", starting with a
+// letter or digit: the inside of <your token>, [hidden] or {name}.
+func isPlainWords(v []byte) bool {
+	if len(v) == 0 || len(v) > 48 || !isASCIIAlnum(v[0]) || !isASCIIAlnum(v[len(v)-1]) {
+		return false
+	}
+	sep := false
+	for _, c := range v {
+		switch {
+		case isASCIIAlnum(c):
+			sep = false
+		case c == ' ' || c == '_' || c == '-' || c == '.':
+			if sep {
+				return false
+			}
+			sep = true
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+// isAnglePlaceholder reports whether v is exactly <words>.
+func isAnglePlaceholder(v []byte) bool {
+	n := len(v)
+	return n >= 3 && v[0] == '<' && v[n-1] == '>' && isPlainWords(v[1:n-1]) && isASCIILetter(v[1])
+}
+
+// containsAnglePlaceholder reports whether v holds a <words> placeholder
+// at its start or after a separator (Bearer-<token>, https://<host>/...).
+// "pa<ss>w0rd" is a password, not a placeholder.
+func containsAnglePlaceholder(v []byte) bool {
+	for i := 0; i < len(v); i++ {
+		if v[i] != '<' || (i > 0 && isASCIIAlnum(v[i-1])) {
+			continue
+		}
+		j := bytes.IndexByte(v[i:], '>')
+		if j < 0 {
+			return false
+		}
+		if isAnglePlaceholder(v[i : i+j+1]) {
+			return true
+		}
+	}
+	return false
+}
+
+// isPercentPlaceholder reports whether v is a printf verb (%s, %v, %d,
+// %q), a Python named field (%(name)s) or a Windows variable (%NAME%).
+func isPercentPlaceholder(v []byte) bool {
+	n := len(v)
+	switch {
+	case n == 2:
+		return v[1] == 's' || v[1] == 'v' || v[1] == 'd' || v[1] == 'q'
+	case n >= 5 && v[1] == '(' && v[n-2] == ')' && isASCIILetter(v[n-1]):
+		return isPlainWords(v[2 : n-2])
+	case n >= 3 && v[n-1] == '%':
+		return isUpperSnake(v[1 : n-1])
+	}
+	return false
+}
+
+// isUpperSnake reports whether v is an UPPER_SNAKE_CASE name.
+func isUpperSnake(v []byte) bool {
+	if len(v) == 0 || (v[0] >= '0' && v[0] <= '9') {
+		return false
+	}
+	for _, c := range v {
+		if c != '_' && (c < 'A' || c > 'Z') && (c < '0' || c > '9') {
+			return false
+		}
+	}
+	return true
 }
 
 // containsWordFold reports whether s contains the lowercase ASCII word w,
@@ -355,7 +479,7 @@ func refineAssignment(text []byte, loc []int, atEnd bool) (int, int, bool) {
 		}
 		// A call, an index or a template on the right-hand side is code,
 		// and so is an attribute path.
-		if bytes.ContainsAny(v, "([{") || isDottedPath(v) {
+		if isCodeExpression(v) || isDottedPath(v) {
 			return 0, 0, false
 		}
 		// PWD=/home/alice2 is the shell's working directory.
@@ -492,30 +616,90 @@ func refineEnvFileValue(text []byte, loc []int, _ bool) (int, int, bool) {
 	return loc[2], loc[3], true
 }
 
-// isVariableReference reports whether v is exactly $NAME, ${...}, $(...)
-// or <...>.
+// isVariableReference reports whether v is, in full, a conventional
+// reference to something defined elsewhere:
+//
+//	$UPPER_SNAKE   a shell or CI variable
+//	$1 ... $9      a positional parameter
+//	${...}         braces around a name, with or without a default or
+//	               modifier: ${VAR}, ${VAR:-x}, ${{ secrets.X }}
+//	$(command      a command substitution; the patterns stop at the first
+//	               space, so only the command word is seen: it must look
+//	               like one ("$(cat", "$(pass", "$(</run/secrets/db)")
+//	<words>        a documentation placeholder
+//
+// Anything else that starts with "$" or "<" is a value: "$ecret",
+// "$ummer2024", "$tr0ng!", "<3secret" are passwords, not references.
 func isVariableReference(v []byte) bool {
 	n := len(v)
 	if n < 2 {
 		return false
 	}
 	if v[0] == '<' {
-		return v[n-1] == '>'
+		return isAnglePlaceholder(v)
 	}
 	if v[0] != '$' {
 		return false
 	}
-	switch v[1] {
-	case '{':
-		return v[n-1] == '}'
-	case '(':
-		return true // the pattern stops at the first space: "$(pass" is enough
-	}
-	for i, c := range v[1:] {
-		if c == '_' || isASCIILetter(c) || (i > 0 && c >= '0' && c <= '9') {
-			continue
+	switch c := v[1]; {
+	case c == '{':
+		// The name must start right after the brace(s).
+		i := 2
+		for i < n && (v[i] == '{' || v[i] == ' ') {
+			i++
 		}
+		return v[n-1] == '}' && i < n-1 && (v[i] == '_' || isASCIILetter(v[i]))
+	case c == '(':
+		return isCommandWord(v[2:])
+	case c >= '1' && c <= '9':
+		return n == 2
+	}
+	return isUpperSnake(v[1:])
+}
+
+// isCommandWord reports whether v, what follows "$(" up to the first
+// space, looks like the start of a command: a lower-case program name or a
+// path ("cat", "pass", "/usr/bin/vault", "<file"), optionally closed.
+func isCommandWord(v []byte) bool {
+	v = bytes.TrimSuffix(v, []byte(")"))
+	if len(v) < 2 || len(v) > 64 {
 		return false
 	}
+	if v[0] == '<' {
+		v = v[1:]
+	}
+	if len(v) == 0 || !((v[0] >= 'a' && v[0] <= 'z') || v[0] == '/' || v[0] == '.' || v[0] == '~') {
+		return false
+	}
+	for _, c := range v {
+		if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '/' || c == '.' || c == '_' || c == '-' || c == '~') {
+			return false
+		}
+	}
+	// A program name has no digits in the middle of letters the way a
+	// password does ("$(pa55w0rd"): allow them only after a separator or
+	// at the end ("python3", "/run/secrets/db1").
+	for i := 0; i+1 < len(v); i++ {
+		if v[i] >= '0' && v[i] <= '9' && v[i+1] >= 'a' && v[i+1] <= 'z' {
+			return false
+		}
+	}
 	return true
+}
+
+// isCodeExpression reports whether a bare right-hand side is a call or an
+// index expression: it starts like an identifier and has a "(" or "["
+// right after a name, as in getenv("X"), os.environ["X"],
+// z.string().min(8) or Optional[str]. A value that only contains a
+// bracket ("$(pa55", "[Admin]123", "{s3cret}!") is not code.
+func isCodeExpression(v []byte) bool {
+	if len(v) == 0 || !(v[0] == '_' || isASCIILetter(v[0])) {
+		return false
+	}
+	for i := 1; i < len(v); i++ {
+		if (v[i] == '(' || v[i] == '[' || v[i] == '{') && (isWordByte(v[i-1]) || v[i-1] == ')' || v[i-1] == ']') {
+			return true
+		}
+	}
+	return false
 }

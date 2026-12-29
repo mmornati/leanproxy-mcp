@@ -28,6 +28,7 @@ type rule struct {
 	// anchored and anchorBack: see SecretPattern.anchored.
 	anchored   *regexp.Regexp
 	anchorBack *[256]bool
+	anchorSpan int
 }
 
 // entropyKeywords gate the generic high-entropy detector: a candidate
@@ -326,7 +327,7 @@ func (r *Redactor) compileRules() {
 			ru.group = meta.SecretGroup
 			ru.refine = meta.refine
 			ru.lines = meta.lines
-			ru.anchored, ru.anchorBack = meta.anchored, meta.anchorBack
+			ru.anchored, ru.anchorBack, ru.anchorSpan = meta.anchored, meta.anchorBack, meta.anchorSpan
 			for _, kw := range meta.Keywords {
 				if len(kw) < 2 {
 					// No position for single-byte keywords.
@@ -375,7 +376,9 @@ type scratch struct {
 	hits []kwHit
 	// win is the pending line window of each windowed rule (start < 0:
 	// none).
-	win []span
+	win []winState
+	// aux holds the spans of the second pass of scanSpans.
+	aux []span
 	// norm holds a copy of the text without invisible characters. It can
 	// contain secrets and is zeroed before the scratch is reused.
 	norm []byte
@@ -389,7 +392,7 @@ func (st *scratch) reset(r *Redactor) {
 	st.hits = st.hits[:0]
 	st.win = st.win[:0]
 	for range r.rules {
-		st.win = append(st.win, span{-1, -1})
+		st.win = append(st.win, newWinState)
 	}
 }
 
@@ -426,9 +429,10 @@ func releaseScratch(st *scratch) {
 // key-like JSON key.
 //
 // When s contains invisible characters (zero-width spaces and joiners,
-// bidi marks, a BOM, soft hyphens) the rules run over a copy without them,
-// so a token split by one is still recognized, and the spans are mapped
-// back to s: the output is s with the secret — invisible characters
+// bidi marks, a BOM, soft hyphens) the rules run twice: over s, and over a
+// copy without those characters, so a token split by one is still
+// recognized. The spans of the copy are mapped back to s and merged with
+// the others: the output is s with the secret — invisible characters
 // included — replaced, and every other byte untouched. Text without such
 // characters (nearly all of it) takes the direct path and is never copied.
 func (r *Redactor) scanSpans(st *scratch, s []byte, keyCtx bool, dst []span) []span {
@@ -437,6 +441,12 @@ func (r *Redactor) scanSpans(st *scratch, s []byte, keyCtx bool, dst []span) []s
 	hit := r.kw.scanHits(s, st.mask, &st.hits)
 	iw, ib := r.invisibleIdx>>6, uint64(1)<<(r.invisibleIdx&63)
 	if hit && st.mask[iw]&ib != 0 {
+		// Both texts are scanned. The copy without invisible characters
+		// finds a token that one of them splits; the original finds what
+		// removing them would hide (a token that only ends at a word
+		// boundary because a zero-width space follows it).
+		st.mask[iw] &^= ib
+		dst = r.runRules(st, s, keyCtx, dst)
 		st.norm = stripInvisible(st.norm[:0], s)
 		for i := range st.mask {
 			st.mask[i] = 0
@@ -444,8 +454,11 @@ func (r *Redactor) scanSpans(st *scratch, s []byte, keyCtx bool, dst []span) []s
 		st.hits = st.hits[:0]
 		r.kw.scanHits(st.norm, st.mask, &st.hits)
 		st.mask[iw] &^= ib
-		dst = r.runRules(st, st.norm, keyCtx, dst)
-		return mapSpansToOriginal(s, dst)
+		st.aux = mapSpansToOriginal(s, r.runRules(st, st.norm, keyCtx, st.aux[:0]))
+		if len(st.aux) == 0 {
+			return dst
+		}
+		return mergeSpans(append(dst, st.aux...))
 	}
 	if !hit && len(r.always) == 0 && !(keyCtx && r.entropy) {
 		return dst
@@ -492,6 +505,36 @@ func (r *Redactor) runRules(st *scratch, s []byte, keyCtx bool, dst []span) []sp
 	return mergeSpans(dst)
 }
 
+// winState is the per-rule progress of runWindows over one text. Every
+// field is a position in the text and only ever moves forward, which is what
+// keeps the work linear in the size of the text whatever it contains: no
+// byte is walked more than a constant number of times per rule.
+type winState struct {
+	// start and end delimit the pending line window of a windowed rule
+	// (start < 0: none). For an anchored rule, end is the end of the last
+	// accepted match.
+	start, end int
+	// lineEnd is the end of the line of the most recent hit (-1: none).
+	lineEnd int
+	// keyEnd (anchored rules) is the end of the run of name bytes that was
+	// examined last: the other keywords inside it belong to the same name.
+	keyEnd int
+	// rejEnd and rej (anchored rules) are the end of the outermost match
+	// that refine rejected and how many attempts were made inside it.
+	rejEnd, rej int
+}
+
+var newWinState = winState{start: -1, end: -1, lineEnd: -1, keyEnd: -1, rejEnd: -1}
+
+const (
+	// maxKeyNameLen is the longest configuration key name an anchored rule
+	// considers. A longer run of name bytes is not a key.
+	maxKeyNameLen = 256
+	// maxNestedAttempts bounds how many times a rule is retried inside one
+	// match that its shape check rejected (see appendNested).
+	maxNestedAttempts = 8
+)
+
 // runWindows runs every windowed rule over the lines that hold one of its
 // keywords. A rule's window starts at the beginning of the keyword's line
 // and covers rule.lines lines (blank lines not counted), which is as far as
@@ -499,37 +542,31 @@ func (r *Redactor) runRules(st *scratch, s []byte, keyCtx bool, dst []span) []sp
 // before the pattern runs, so the result is what a scan of the whole text
 // would give at a fraction of the cost: the patterns that need this have no
 // literal prefix and would otherwise walk every byte.
+//
+// Anchored rules (rule.anchored) do not even walk the line: see
+// runAnchored.
 func (r *Redactor) runWindows(st *scratch, s []byte, dst []span) []span {
 	for _, h := range st.hits {
 		ru := &r.rules[h.rule]
 		w := &st.win[h.rule]
 		if ru.anchored != nil && ru.lines == 1 {
-			// w.start is the last name start tried, w.end the end of the
-			// last match: a keyword inside either was already handled.
-			start := h.pos
-			for start > 0 && ru.anchorBack[s[start-1]] {
-				start--
-			}
-			if w.start >= 0 && (start == w.start || start < w.end) {
-				continue
-			}
-			w.start = start
-			line := s[start:lineEnd(s, h.pos)]
-			loc := ru.anchored.FindSubmatchIndex(line)
-			if loc == nil {
-				continue
-			}
-			w.end = start + loc[1]
-			if a, b, ok := ru.refine(line, loc, w.end == len(s)); ok && b > a {
-				dst = append(dst, span{start + a, start + b})
-			}
+			dst = ru.runAnchored(w, s, h.pos, dst)
 			continue
 		}
-		if w.start >= 0 && h.pos < w.end && ru.lines == 1 {
-			continue // same line as the previous hit
+		if h.pos < w.lineEnd {
+			// Same line as the previous hit: the window that hit opened
+			// already covers everything this one could reach.
+			continue
 		}
-		ls := bytes.LastIndexByte(s[:h.pos], '\n') + 1
+		// The line starts after the last newline before the hit; nothing
+		// before the previous hit's line end needs to be looked at again.
+		from := 0
+		if w.lineEnd > 0 {
+			from = w.lineEnd
+		}
+		ls := from + bytes.LastIndexByte(s[from:h.pos], '\n') + 1
 		le := lineEnd(s, h.pos)
+		w.lineEnd = le
 		for k := 1; k < ru.lines; k++ {
 			j := le
 			for j < len(s) && isRegexSpace(s[j]) {
@@ -553,14 +590,82 @@ func (r *Redactor) runWindows(st *scratch, s []byte, dst []span) []span {
 		w.start, w.end = ls, le
 	}
 	for i := range st.win {
-		if w := &st.win[i]; w.start >= 0 {
-			if r.rules[i].anchored == nil {
-				dst = r.rules[i].appendSpans(s[w.start:w.end], w.start, len(s), dst)
-			}
-			w.start, w.end = -1, -1
+		w := &st.win[i]
+		if w.start >= 0 && r.rules[i].anchored == nil {
+			dst = r.rules[i].appendSpans(s[w.start:w.end], w.start, len(s), dst)
 		}
+		*w = newWinState
 	}
 	st.hits = st.hits[:0]
+	return dst
+}
+
+// runAnchored handles one keyword hit of an anchored rule: it steps back
+// from the keyword to the start of the name it is part of and tries the
+// anchored pattern there, on the rest of the line.
+//
+// The name is the whole run of anchorBack bytes around the keyword; it is
+// located once (later keywords inside the same run are skipped) and a run
+// longer than maxKeyNameLen is not tried at all, so megabytes of
+// "tokentokentoken" cost one pass. A keyword inside an accepted match is
+// skipped; one inside a match that refine rejected is tried, since the
+// rejected value can itself hold an assignment ("note=\"x password=...\""),
+// but at most maxNestedAttempts times per rejected match.
+func (ru *rule) runAnchored(w *winState, s []byte, pos int, dst []span) []span {
+	if pos < w.keyEnd || pos < w.end {
+		return dst
+	}
+	if pos < w.rejEnd {
+		if w.rej >= maxNestedAttempts {
+			return dst
+		}
+		w.rej++
+	}
+	start := pos
+	for start > 0 && ru.anchorBack[s[start-1]] {
+		start--
+	}
+	end := pos
+	for end < len(s) && ru.anchorBack[s[end]] {
+		end++
+	}
+	if end <= pos {
+		end = pos + 1
+	}
+	w.keyEnd = end
+	if end-start > maxKeyNameLen {
+		return dst
+	}
+	if pos >= w.lineEnd {
+		w.lineEnd = lineEnd(s, pos)
+	}
+	// First look at a bounded slice: an attempt that fails then costs at
+	// most anchorSpan bytes, however long the line is. A match that
+	// reaches the end of the slice may be longer, so it alone is taken
+	// again on the whole line; it then either consumes what it covers or
+	// counts as a rejected match, whose retries are bounded.
+	line := s[start:w.lineEnd]
+	if ru.anchorSpan > 0 && len(line) > ru.anchorSpan {
+		short := line[:ru.anchorSpan]
+		if loc := ru.anchored.FindSubmatchIndex(short); loc == nil {
+			return dst
+		} else if loc[1] < len(short) {
+			line = short
+		}
+	}
+	loc := ru.anchored.FindSubmatchIndex(line)
+	if loc == nil {
+		return dst
+	}
+	matchEnd := start + loc[1]
+	if a, b, ok := ru.refine(line, loc, matchEnd == len(s)); ok && b > a {
+		dst = append(dst, span{start + a, start + b})
+		w.end = matchEnd
+		return dst
+	}
+	if matchEnd > w.rejEnd {
+		w.rejEnd, w.rej = matchEnd, 0
+	}
 	return dst
 }
 
@@ -589,9 +694,13 @@ type refineFunc func(text []byte, loc []int, atEnd bool) (start, end int, ok boo
 func (ru *rule) appendSpans(s []byte, base, full int, dst []span) []span {
 	if ru.refine != nil {
 		for _, loc := range ru.re.FindAllSubmatchIndex(s, -1) {
-			if a, b, ok := ru.refine(s, loc, base+loc[1] == full); ok && b > a {
-				dst = append(dst, span{base + a, base + b})
+			if a, b, ok := ru.refine(s, loc, base+loc[1] == full); ok {
+				if b > a {
+					dst = append(dst, span{base + a, base + b})
+				}
+				continue
 			}
+			dst = ru.appendNested(s, loc[0], loc[1], base, full, dst)
 		}
 		return dst
 	}
@@ -610,6 +719,47 @@ func (ru *rule) appendSpans(s []byte, base, full int, dst []span) []span {
 		}
 	}
 	return dst
+}
+
+// appendNested looks for matches of the rule inside s[from:to], a match
+// that refine rejected. FindAll does not look there (matches do not
+// overlap), yet a rejected value can hold a real one:
+//
+//	note="see password=hunter2x"   ->  the quoted value is prose, rejected,
+//	                                   and the assignment inside it is real.
+//
+// The search resumes after the first word of the rejected match (so the
+// same match is not found again) and is retried at most maxNestedAttempts
+// times, which bounds the extra work to a constant factor of the match.
+func (ru *rule) appendNested(s []byte, from, to, base, full int, dst []span) []span {
+	for attempt := 0; attempt < maxNestedAttempts; attempt++ {
+		p := from + 1
+		for p < to && isWordByte(s[p]) {
+			p++
+		}
+		if p >= to {
+			return dst
+		}
+		sub := s[p:to]
+		loc := ru.re.FindSubmatchIndex(sub)
+		if loc == nil {
+			return dst
+		}
+		if a, b, ok := ru.refine(sub, loc, base+p+loc[1] == full); ok {
+			if b > a {
+				dst = append(dst, span{base + p + a, base + p + b})
+			}
+			from = p + loc[1] - 1
+			continue
+		}
+		from = p + loc[0]
+	}
+	return dst
+}
+
+// isWordByte reports whether c is matched by \w.
+func isWordByte(c byte) bool {
+	return c == '_' || (c >= '0' && c <= '9') || isASCIILetter(c)
 }
 
 // isEntropyChar reports whether c belongs to the token alphabet of the
