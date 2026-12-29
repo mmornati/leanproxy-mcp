@@ -658,11 +658,11 @@ func (s *StdioServerV2) waitForExit(ctx context.Context, cmd *exec.Cmd, conn *st
 	// and the idle loop exit and never serve a dead process.
 	stopOnce.Do(func() { close(stopCh) })
 
-	// Nothing of this generation is left for a later proxy to clean up,
-	// unless part of its group survived even SIGKILL.
-	if !processGroupAlive(pgid) {
-		s.registry.remove(registryKey)
-	}
+	// The leader is reaped, so a later proxy could not verify this group and
+	// would never signal it (SweepOrphans): the record has no use any more,
+	// even if a killed descendant still shows in the group for a moment, as
+	// a zombie its new parent has not reaped yet.
+	s.registry.remove(registryKey)
 
 	s.mu.Lock()
 	// The child is reaped: its pid, and once its group is empty its group
