@@ -210,26 +210,52 @@ func TestToolPinning_RugPull_WarnMode(t *testing.T) {
 		t.Fatalf("pin file mode %v, want 0600", fi.Mode().Perm())
 	}
 
-	// Rug pull while the proxy is down.
+	// Rug pull while the proxy is down. Warn mode (the default) withholds
+	// a tool whose definition changed after approval.
 	e.setUpstream("pinmcp", "add", pinAddPoisoned, "echo", pinEchoDesc)
 	s = e.start("warn")
-	text = waitText(t, s, &id, "list_tools", map[string]string{"server_name": e.server}, "WARNING (tool pinning)")
-	if !strings.Contains(text, "add (changed, high-severity scanner finding)") || !strings.Contains(text, "tools pins diff "+e.server) {
-		t.Fatalf("warning line: %s", text)
+	text = waitText(t, s, &id, "list_tools", map[string]string{"server_name": e.server}, pinHiddenMarker)
+	if strings.Contains(text, "\nadd:") || !strings.Contains(text, "\necho") || !strings.Contains(text, "tools pins diff "+e.server) {
+		t.Fatalf("list_tools after the rug pull: %s", text)
 	}
 	id++
 	search := pinToolText(t, s.toolCall(id, "search_tools", map[string]interface{}{"query": "add two numbers"}))
-	if !strings.Contains(search, "WARNING (tool pinning)") || !strings.Contains(search, e.server+"_add (changed)") {
-		t.Fatalf("search_tools warning: %s", search)
+	if strings.Contains(search, "add (server: ") {
+		t.Fatalf("search_tools ranks the withheld tool: %s", search)
 	}
 	id++
-	if r := s.toolCall(id, "invoke_tool", map[string]interface{}{"server": e.server, "tool": "add", "arguments": map[string]string{}}); r.Error != nil {
-		t.Fatalf("warn mode must not refuse the call: %s", r.raw)
+	r := s.toolCall(id, "invoke_tool", map[string]interface{}{"server": e.server, "tool": "add", "arguments": map[string]string{}})
+	if r.Error == nil || !strings.Contains(r.Error.Message, "blocked by tool pinning") || !strings.Contains(r.Error.Message, pinApproveHint+e.server+" add") {
+		t.Fatalf("warn mode must refuse the changed tool and name the approve command: %s", r.raw)
+	}
+	id++
+	if r := s.toolCall(id, "invoke_tool", map[string]interface{}{"server": e.server, "tool": "echo"}); r.Error != nil {
+		t.Fatalf("an unchanged tool must still work: %s", r.raw)
 	}
 	e.stop(s)
 	if !strings.Contains(s.stderr.String(), "tool definition changed since it was approved") {
 		t.Fatalf("no drift log line:\n%s", s.stderr.String())
 	}
+	if calls := e.upstreamCalls(); strings.Contains(calls, "add") {
+		t.Fatalf("upstream calls: %q (the withheld tool must never be called)", calls)
+	}
+
+	// Audit mode is the opt-out: it warns and lets the call through.
+	s = e.start("audit")
+	text = waitText(t, s, &id, "list_tools", map[string]string{"server_name": e.server}, "WARNING (tool pinning)")
+	if !strings.Contains(text, "add (changed, high-severity scanner finding)") || !strings.Contains(text, "tools pins diff "+e.server) {
+		t.Fatalf("warning line: %s", text)
+	}
+	id++
+	search = pinToolText(t, s.toolCall(id, "search_tools", map[string]interface{}{"query": "add two numbers"}))
+	if !strings.Contains(search, "WARNING (tool pinning)") || !strings.Contains(search, e.server+"_add (changed)") {
+		t.Fatalf("search_tools warning: %s", search)
+	}
+	id++
+	if r := s.toolCall(id, "invoke_tool", map[string]interface{}{"server": e.server, "tool": "add", "arguments": map[string]string{}}); r.Error != nil {
+		t.Fatalf("audit mode must not refuse the call: %s", r.raw)
+	}
+	e.stop(s)
 
 	out, err := e.cli("diff", e.server)
 	if err != nil {
@@ -317,8 +343,17 @@ func TestToolPinning_PoisonedAndInvisibleUnicode(t *testing.T) {
 		"echo", "Echoes\u200b the text\u202e back.")
 	id := 1
 
+	// Warn mode withholds both: a high-severity finding on first use.
 	s := e.start("warn")
-	text := waitText(t, s, &id, "list_tools", map[string]string{"server_name": e.server}, "WARNING (tool pinning)")
+	text := waitText(t, s, &id, "list_tools", map[string]string{"server_name": e.server}, pinHiddenMarker)
+	if strings.Contains(text, "\nadd:") || strings.Contains(text, "\necho:") {
+		t.Fatalf("flagged tools listed in warn mode: %s", text)
+	}
+	e.stop(s)
+
+	// Audit mode shows them, flagged and sanitized.
+	s = e.start("audit")
+	text = waitText(t, s, &id, "list_tools", map[string]string{"server_name": e.server}, "WARNING (tool pinning)")
 	if !strings.Contains(text, "add (new, high-severity scanner finding)") {
 		t.Fatalf("poisoned tool not flagged on first use: %s", text)
 	}
@@ -348,7 +383,7 @@ func TestToolPinning_PoisonedAndInvisibleUnicode(t *testing.T) {
 	for _, tool := range []string{"add", "echo"} {
 		id++
 		r := s.toolCall(id, "invoke_tool", map[string]interface{}{"server": e.server, "tool": tool})
-		if r.Error == nil || !strings.Contains(r.Error.Message, "it is new and has not been approved") {
+		if r.Error == nil || !strings.Contains(r.Error.Message, "it is new and the scanner found a high-severity issue") {
 			t.Fatalf("flagged tool %s: %s", tool, r.raw)
 		}
 	}
