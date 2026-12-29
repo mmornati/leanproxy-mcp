@@ -11,7 +11,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
-	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -112,25 +112,12 @@ func runServerAdd(cmd *cobra.Command, args []string) error {
 		return err
 	}
 
-	cfg, err := migrate.LoadConfig(context.Background(), userConfigPath())
-	if err != nil {
-		if !errors.Is(err, migrate.ErrConfigNotFound) {
-			return fmt.Errorf("failed to load config: %w", err)
-		}
-		cfg = nil
-	}
-	if cfg == nil {
-		cfg = &migrate.Config{
-			Version: "1.0",
-			Servers: []*migrate.ServerConfig{},
-		}
-	}
-	if err := appendServer(cfg, newServer); err != nil {
+	ctx := context.Background()
+	if _, err := loadUserConfig(ctx); err != nil {
 		return err
 	}
-
-	if err := saveConfig(userConfigPath(), cfg); err != nil {
-		return fmt.Errorf("failed to save config: %w", err)
+	if err := migrate.EditServers(ctx, userConfigPath(), func(l *migrate.ServerList) error { return l.Add(newServer) }); err != nil {
+		return err
 	}
 
 	fmt.Printf("Server %q added successfully\n", spec.Name)
@@ -151,26 +138,17 @@ func init() {
 func runServerRemove(cmd *cobra.Command, args []string) error {
 	name := args[0]
 
-	cfg, err := migrate.LoadConfig(context.Background(), userConfigPath())
+	ctx := context.Background()
+	cfg, err := loadUserConfig(ctx)
 	if err != nil {
-		if !errors.Is(err, migrate.ErrConfigNotFound) {
-			return fmt.Errorf("failed to load config: %w", err)
-		}
-		cfg = nil
+		return err
 	}
 	if cfg == nil || len(cfg.Servers) == 0 {
 		return fmt.Errorf("no servers configured")
 	}
 
-	found := -1
-	for i, srv := range cfg.Servers {
-		if srv.Name == name {
-			found = i
-			break
-		}
-	}
-
-	if found == -1 {
+	found := slices.ContainsFunc(cfg.Servers, func(s *migrate.ServerConfig) bool { return s.Name == name })
+	if !found {
 		return fmt.Errorf("server %q not found", name)
 	}
 
@@ -182,10 +160,8 @@ func runServerRemove(cmd *cobra.Command, args []string) error {
 		return nil
 	}
 
-	cfg.Servers = append(cfg.Servers[:found], cfg.Servers[found+1:]...)
-
-	if err := saveConfig(userConfigPath(), cfg); err != nil {
-		return fmt.Errorf("failed to save config: %w", err)
+	if err := migrate.EditServers(ctx, userConfigPath(), func(l *migrate.ServerList) error { return l.Remove(name) }); err != nil {
+		return err
 	}
 
 	fmt.Printf("Server %q removed successfully\n", name)
@@ -208,12 +184,9 @@ func init() {
 }
 
 func runServerList(cmd *cobra.Command, args []string) error {
-	cfg, err := migrate.LoadConfig(context.Background(), userConfigPath())
+	cfg, err := loadUserConfig(context.Background())
 	if err != nil {
-		if !errors.Is(err, migrate.ErrConfigNotFound) {
-			return fmt.Errorf("failed to load config: %w", err)
-		}
-		cfg = nil
+		return err
 	}
 	if cfg == nil || len(cfg.Servers) == 0 {
 		fmt.Println("No servers configured.")
@@ -258,39 +231,7 @@ func init() {
 }
 
 func runServerEnable(cmd *cobra.Command, args []string) error {
-	name := args[0]
-
-	cfg, err := migrate.LoadConfig(context.Background(), userConfigPath())
-	if err != nil {
-		if !errors.Is(err, migrate.ErrConfigNotFound) {
-			return fmt.Errorf("failed to load config: %w", err)
-		}
-		cfg = nil
-	}
-	if cfg == nil {
-		return fmt.Errorf("no servers configured")
-	}
-
-	found := false
-	for _, srv := range cfg.Servers {
-		if srv.Name == name {
-			enabled := true
-			srv.Enabled = &enabled
-			found = true
-			break
-		}
-	}
-
-	if !found {
-		return fmt.Errorf("server %q not found", name)
-	}
-
-	if err := saveConfig(userConfigPath(), cfg); err != nil {
-		return fmt.Errorf("failed to save config: %w", err)
-	}
-
-	fmt.Printf("Server %q enabled\n", name)
-	return nil
+	return setServerEnabled(args[0], true)
 }
 
 var disableCmd = &cobra.Command{
@@ -923,53 +864,40 @@ func updateStdioServerStatusOnce(statusStore *statusfile.FileStatusStore, stdioP
 }
 
 func runServerDisable(cmd *cobra.Command, args []string) error {
-	name := args[0]
+	return setServerEnabled(args[0], false)
+}
 
-	cfg, err := migrate.LoadConfig(context.Background(), userConfigPath())
+// setServerEnabled is `server enable` and `server disable`.
+func setServerEnabled(name string, enabled bool) error {
+	ctx := context.Background()
+	cfg, err := loadUserConfig(ctx)
 	if err != nil {
-		if !errors.Is(err, migrate.ErrConfigNotFound) {
-			return fmt.Errorf("failed to load config: %w", err)
-		}
-		cfg = nil
+		return err
 	}
 	if cfg == nil {
 		return fmt.Errorf("no servers configured")
 	}
-
-	found := false
-	for _, srv := range cfg.Servers {
-		if srv.Name == name {
-			enabled := false
-			srv.Enabled = &enabled
-			found = true
-			break
-		}
+	if err := migrate.EditServers(ctx, userConfigPath(), func(l *migrate.ServerList) error { return l.SetEnabled(name, enabled) }); err != nil {
+		return err
 	}
-
-	if !found {
-		return fmt.Errorf("server %q not found", name)
+	state := "disabled"
+	if enabled {
+		state = "enabled"
 	}
-
-	if err := saveConfig(userConfigPath(), cfg); err != nil {
-		return fmt.Errorf("failed to save config: %w", err)
-	}
-
-	fmt.Printf("Server %q disabled\n", name)
+	fmt.Printf("Server %q %s\n", name, state)
 	return nil
 }
 
-func saveConfig(path string, cfg *migrate.Config) error {
-	dir := filepath.Dir(path)
-	if err := os.MkdirAll(dir, 0700); err != nil {
-		return err
+// loadUserConfig loads the user's config file; nil when there is none.
+func loadUserConfig(ctx context.Context) (*migrate.Config, error) {
+	cfg, err := migrate.LoadConfig(ctx, userConfigPath())
+	if errors.Is(err, migrate.ErrConfigNotFound) {
+		return nil, nil
 	}
-
-	data, err := migrate.MarshalConfig(cfg)
 	if err != nil {
-		return err
+		return nil, fmt.Errorf("failed to load config: %w", err)
 	}
-
-	return os.WriteFile(path, data, 0600)
+	return cfg, nil
 }
 
 func joinStrings(strs []string) string {

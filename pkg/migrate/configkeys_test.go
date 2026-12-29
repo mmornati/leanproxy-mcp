@@ -10,6 +10,7 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"gopkg.in/yaml.v3"
 )
 
 func TestUnknownConfigKeys(t *testing.T) {
@@ -110,7 +111,7 @@ func fill(v reflect.Value) {
 func TestUnknownConfigKeys_NoneInAFullConfig(t *testing.T) {
 	var cfg Config
 	fill(reflect.ValueOf(&cfg).Elem())
-	data, err := MarshalConfig(&cfg)
+	data, err := yaml.Marshal(&cfg)
 	require.NoError(t, err)
 	require.Greater(t, strings.Count(string(data), "\n"), 100, "the config was not filled")
 	assert.Empty(t, unknownConfigKeys(data))

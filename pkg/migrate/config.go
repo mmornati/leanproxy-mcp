@@ -934,7 +934,3 @@ func warnDeprecatedConfigKeys(data []byte) {
 }
 
 func ptr(b bool) *bool { return &b }
-
-func MarshalConfig(cfg *Config) ([]byte, error) {
-	return yaml.Marshal(cfg)
-}

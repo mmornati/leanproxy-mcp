@@ -447,8 +447,8 @@ func TestLevenshtein_KnownPairs(t *testing.T) {
 	}
 }
 
-func TestSaveConfig_EmptyPath(t *testing.T) {
-	if err := SaveConfig("", &Config{}); err == nil {
+func TestEditServers_EmptyPath(t *testing.T) {
+	if err := EditServers(context.Background(), "", func(*ServerList) error { return nil }); err == nil {
 		t.Error("expected error for empty path")
 	}
 }
