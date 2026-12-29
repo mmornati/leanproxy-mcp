@@ -8,6 +8,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/mmornati/leanproxy-mcp/internal/logx"
 )
 
 // Server-to-client requests on a client session (issue #308). The relay
@@ -95,11 +97,18 @@ func (s *ClientSession) drainQueue() {
 				close(n.flushed)
 				continue
 			}
-			s.send(n.method, n.params)
+			s.sendSafely(n)
 		case <-s.queueDone:
 			return
 		}
 	}
+}
+
+// sendSafely writes one queued notification. A panic while writing it drops
+// that notification and keeps the session's queue (and the process) alive.
+func (s *ClientSession) sendSafely(n queuedNotification) {
+	defer logx.Recover(nil, "relay of "+n.method+" to a client")
+	s.send(n.method, n.params)
 }
 
 // flushQueued waits (at most flushQueueWait) until every notification

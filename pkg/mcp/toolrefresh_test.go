@@ -3,6 +3,7 @@ package mcp
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"log/slog"
 	"strings"
 	"sync"
@@ -106,4 +107,54 @@ func TestToolRefreshBackoffAndStatus(t *testing.T) {
 	assert.Equal(t, 1, st.Failures)
 	assert.Equal(t, base, st.NextRetryAt.Sub(st.LastErrorAt))
 	assert.Equal(t, 2, logged("WARN"))
+}
+
+// A server that offers no tool (resources or prompts only) has a known,
+// empty tool list: the periodic retry leaves it alone. A server whose list
+// was never fetched is still retried.
+func TestRetryLoopLeavesAServerWithNoToolsAlone(t *testing.T) {
+	p := newLifecyclePool("resources-only", "unknown")
+	p.setTools("resources-only") // answers tools/list with an empty list
+	p.hung["unknown"] = true
+	h := NewHandler(p, slog.New(slog.NewTextHandler(&bytes.Buffer{}, nil)))
+	h.SetTimeout("unknown", 10*time.Millisecond)
+	h.SetToolRefreshRetryInterval(20 * time.Millisecond)
+
+	assert.True(t, h.needsRetry("resources-only"), "not fetched yet")
+	require.NoError(t, h.RefreshServerTools(context.Background(), "resources-only"))
+	n, known := h.ToolCount("resources-only")
+	require.True(t, known)
+	require.Zero(t, n)
+	assert.False(t, h.needsRetry("resources-only"), "an empty list is a known list")
+	assert.True(t, h.needsRetry("unknown"))
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	h.StartBackgroundRefresh(ctx) // refreshes both once, then retries
+	require.Eventually(t, func() bool { return p.count("unknown", MethodToolsList) >= 3 }, 5*time.Second, 10*time.Millisecond,
+		"a server with an unknown list is retried")
+	// The initial explicit refresh plus the one of StartBackgroundRefresh,
+	// and no periodic retry after them.
+	assert.Equal(t, 2, p.count("resources-only", MethodToolsList))
+}
+
+// A panic while processing a server's tool list fails that refresh; it
+// does not take the process down and the waiters are released.
+func TestRefreshPanicIsContained(t *testing.T) {
+	p := newLifecyclePool("s")
+	p.setTools("s", "a")
+	h := NewHandler(p, slog.New(slog.NewTextHandler(&bytes.Buffer{}, nil)))
+	h.OnToolsChanged(func(string, []Tool) { panic("listener bug") })
+
+	err := h.RefreshServerTools(context.Background(), "s")
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "internal error")
+	assert.Equal(t, 1, h.ToolRefreshStatus("s").Failures)
+
+	// The session notification queue survives a panicking writer too.
+	called := false
+	sess := &ClientSession{initialized: true}
+	sess.notify = func(string, json.RawMessage) { called = true; panic("writer bug") }
+	sess.sendSafely(queuedNotification{method: "notifications/progress"})
+	assert.True(t, called)
 }

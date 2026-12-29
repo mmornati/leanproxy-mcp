@@ -8,6 +8,7 @@ import (
 	"reflect"
 	"time"
 
+	"github.com/mmornati/leanproxy-mcp/internal/logx"
 	"github.com/mmornati/leanproxy-mcp/pkg/pool"
 )
 
@@ -265,12 +266,17 @@ func (h *Handler) retryLoop(ctx context.Context, interval time.Duration) {
 }
 
 // needsRetry reports whether a server's tool list is unknown or its last
-// refresh failed.
+// refresh failed. A list that is known to be empty is not unknown: a
+// server that only offers resources or prompts answers tools/list with no
+// tool, and asking it again every interval (a request, a log line, a cache
+// file rewritten, and its idle clock reset so idle_timeout never fires)
+// would never end.
 func (h *Handler) needsRetry(name string) bool {
 	h.refreshMu.Lock()
 	failed := h.refreshErrs[name] != nil
 	h.refreshMu.Unlock()
-	return failed || h.toolCountFor(name) == 0
+	_, known := h.ToolCount(name)
+	return failed || !known
 }
 
 func (h *Handler) backgroundContext() context.Context {
@@ -372,7 +378,7 @@ func (h *Handler) startRefreshWith(name string, force, explicit bool) *refreshCa
 
 func (h *Handler) runRefresh(name string, call *refreshCall) {
 	for {
-		err := h.fetchServerTools(name)
+		err := h.fetchServerToolsSafely(name)
 
 		h.refreshMu.Lock()
 		if call.again && h.bgContextLocked().Err() == nil {
@@ -398,6 +404,20 @@ func (h *Handler) runRefresh(name string, call *refreshCall) {
 		close(call.done)
 		return
 	}
+}
+
+// fetchServerToolsSafely is fetchServerTools with a panic (a tool list this
+// proxy cannot digest) turned into the refresh's error: the refresh is
+// recorded as failed and whoever waits for it is released, instead of the
+// whole proxy going down.
+func (h *Handler) fetchServerToolsSafely(name string) (err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			logx.LogPanic(h.logger, "tool refresh of "+name, r)
+			err = fmt.Errorf("internal error while refreshing the tools of %s", name)
+		}
+	}()
+	return h.fetchServerTools(name)
 }
 
 // fetchServerTools sends tools/list to one server (every page, following
