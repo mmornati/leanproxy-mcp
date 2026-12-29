@@ -220,10 +220,8 @@ func callTarget(req *Request, servers func() []string) (server, tool string, arg
 func (h *Handler) trustedHints(server string, t Tool) (policy.Hints, bool) {
 	hints := toolHints(t)
 	p := h.pinner()
-	if p != nil {
-		if st, _ := p.Check(server, t.Name); st == toolpin.StatusApproved && p.Observed(server) {
-			return hints, true
-		}
+	if p.Trusted(server, t.Name) {
+		return hints, true
 	}
 	pol := h.policy.Load()
 	if e := pol.Engine(); e == nil || !e.UsesAnnotations() {

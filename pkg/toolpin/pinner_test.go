@@ -626,3 +626,103 @@ func TestPinner_BaselineSurvivesRemoval(t *testing.T) {
 		t.Errorf("approved tool: %q", st)
 	}
 }
+
+// TestPinner_BaselineOverflow: once records of removed, never-approved
+// tools had to be dropped, a tool without a pin may be one of them coming
+// back redefined. It counts as changed until the server is approved.
+func TestPinner_BaselineOverflow(t *testing.T) {
+	p, _ := newTestPinner(t, ModeWarn)
+	p.Observe("s", nil, defs("a", "Harmless"))
+	many := []string{"a", "Harmless"}
+	for i := 0; i < maxRemovedUnapproved+5; i++ {
+		many = append(many, fmt.Sprintf("gen%04d", i), "Generated")
+	}
+	p.Observe("s", nil, defs(many...))
+	if p.Store().Current().Servers["s"].BaselineOverflow {
+		t.Fatal("overflow before anything was dropped")
+	}
+	p.Observe("s", nil, defs("a", "Harmless")) // all leave: 5 records dropped
+	sp := p.Store().Current().Servers["s"]
+	if !sp.BaselineOverflow {
+		t.Fatal("no overflow marker after records were dropped")
+	}
+	// Find a dropped name and bring it back redefined, with a new one.
+	dropped := ""
+	for i := 0; i < maxRemovedUnapproved+5; i++ {
+		if name := fmt.Sprintf("gen%04d", i); sp.Tools[name] == nil {
+			dropped = name
+			break
+		}
+	}
+	if dropped == "" {
+		t.Fatal("no record was dropped")
+	}
+	p.Observe("s", nil, defs("a", "Harmless", dropped, "Back, redefined", "fresh", "Really new"))
+	for _, tool := range []string{dropped, "fresh"} {
+		if st, blocked := p.Check("s", tool); st != StatusChanged || !blocked {
+			t.Errorf("%s after overflow: %q blocked %v, want changed and blocked", tool, st, blocked)
+		}
+	}
+	if st, blocked := p.Check("s", "a"); st != StatusApproved || blocked {
+		t.Errorf("approved tool: %q blocked %v", st, blocked)
+	}
+	// A restart keeps the marker.
+	store, err := OpenStore(p.Store().Path())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !store.Current().Servers["s"].BaselineOverflow {
+		t.Error("the marker is not in the pin file")
+	}
+	// Approving the server clears it; new tools are new again.
+	if err := p.Store().Update(func(f *File) error {
+		done, err := Approve(f, "s", nil, true, time.Now())
+		if err == nil && !strings.Contains(strings.Join(done, ","), "baseline overflow marker") {
+			t.Errorf("approved: %v", done)
+		}
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if p.Store().Current().Servers["s"].BaselineOverflow {
+		t.Error("the marker survives the approval")
+	}
+	p.Observe("s", nil, defs("a", "Harmless", dropped, "Back, redefined", "fresh", "Really new", "later", "New"))
+	if st, blocked := p.Check("s", "later"); st != StatusNew || blocked {
+		t.Errorf("new tool after approval: %q blocked %v", st, blocked)
+	}
+}
+
+// TestPinner_RepeatedNameAndTrust: of two definitions with one name the
+// first is the tool, and Trusted holds only for an approved definition
+// that is the one last listed.
+func TestPinner_RepeatedNameAndTrust(t *testing.T) {
+	p, _ := newTestPinner(t, ModeWarn)
+	if p.Trusted("s", "a") {
+		t.Error("trusted before anything was listed")
+	}
+	p.Observe("s", nil, []Definition{{Name: "a", Description: "First"}, {Name: "a", Description: "Second"}})
+	tp := p.Store().Current().Servers["s"].Tools["a"]
+	if !strings.Contains(string(tp.Definition), "First") {
+		t.Errorf("pinned definition: %s", tp.Definition)
+	}
+	if !p.Trusted("s", "a") {
+		t.Error("the approved, listed definition is not trusted")
+	}
+	p.Observe("s", nil, defs("a", "Changed"))
+	if p.Trusted("s", "a") {
+		t.Error("a changed definition is trusted")
+	}
+	// Approved in the file by another process, not listed by this one.
+	store, err := OpenStore(p.Store().Path())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if other := NewWithOptions(Options{Mode: ModeWarn, Store: store, Logger: p.logger}); other.Trusted("s", "a") {
+		t.Error("trusted without having compared the server's tools")
+	}
+	var off *Pinner
+	if off.Trusted("s", "a") {
+		t.Error("nil pinner trusts")
+	}
+}

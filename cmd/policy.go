@@ -157,6 +157,9 @@ type policyCheckStep struct {
 	Glob        bool   `json:"glob_matches"`
 	Annotations bool   `json:"annotations_match"`
 	Action      string `json:"action"`
+	// Floor: a confirm rule applied because the tool's annotations are not
+	// trusted; the evaluation continued below it.
+	Floor bool `json:"floor,omitempty"`
 }
 
 func runPolicyCheck(w io.Writer, cfg *migrate.Config, e *policy.Engine, ref string, overrides []string, jsonOut bool) error {
@@ -236,7 +239,7 @@ func runPolicyCheck(w io.Writer, cfg *migrate.Config, e *policy.Engine, ref stri
 		Decision: string(ex.Decision.Action), Rule: ex.Decision.Label,
 	}
 	for _, st := range ex.Steps {
-		res.Steps = append(res.Steps, policyCheckStep{Rule: st.Label, Glob: st.Glob, Annotations: st.Hints, Action: string(st.Action)})
+		res.Steps = append(res.Steps, policyCheckStep{Rule: st.Label, Glob: st.Glob, Annotations: st.Hints, Action: string(st.Action), Floor: st.Floor})
 	}
 	if jsonOut {
 		enc := json.NewEncoder(w)
@@ -273,7 +276,10 @@ func runPolicyCheck(w io.Writer, cfg *migrate.Config, e *policy.Engine, ref stri
 		fmt.Fprintln(tw, "  RULE\tGLOB\tANNOTATIONS\tACTION\t")
 		for _, st := range ex.Steps {
 			mark := ""
-			if st.Glob && st.Hints {
+			switch {
+			case st.Floor:
+				mark = "<- applies (annotations not trusted): at least " + string(st.Action) + ", evaluation continues"
+			case st.Glob && st.Hints:
 				mark = "<- first match"
 			}
 			fmt.Fprintf(tw, "  %s\t%s\t%s\t%s\t%s\n", st.Label, yesNo(st.Glob), yesNo(st.Hints), st.Action, mark)

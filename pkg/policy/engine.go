@@ -66,6 +66,7 @@ type Engine struct {
 	// only walks the wildcard rules above the first exact match.
 	exact       map[string][]int
 	globs       []int
+	usesHints   bool
 	defDecision Decision
 	unkDecision Decision
 	src         Config
@@ -142,6 +143,7 @@ func Compile(cfg *Config) (*Engine, error) {
 		} else {
 			e.globs = append(e.globs, i)
 		}
+		e.usesHints = e.usesHints || cr.hasHints
 		e.rules = append(e.rules, cr)
 	}
 	return e, nil
@@ -270,11 +272,14 @@ func (r *compiledRule) matchesCall(server, tool, id string) bool {
 // whether h can be relied on (see Hints).
 func (e *Engine) Evaluate(server, tool string, h Hints, trusted bool) Decision {
 	id := server + "." + tool
+	if !trusted && e.usesHints {
+		return e.evaluateUntrusted(server, tool, id, nil)
+	}
 	// The first exact rule for id whose annotations match bounds the
 	// wildcard rules that can still win (first match wins).
 	first := len(e.rules)
 	for _, i := range e.exact[id] {
-		if r := &e.rules[i]; r.matchesCall(server, tool, id) && r.hintsMatch(h, trusted) {
+		if r := &e.rules[i]; r.matchesCall(server, tool, id) && r.hintsMatch(h) {
 			first = i
 			break
 		}
@@ -283,7 +288,7 @@ func (e *Engine) Evaluate(server, tool string, h Hints, trusted bool) Decision {
 		if i > first {
 			break
 		}
-		if r := &e.rules[i]; r.matchesCall(server, tool, id) && r.hintsMatch(h, trusted) {
+		if r := &e.rules[i]; r.matchesCall(server, tool, id) && r.hintsMatch(h) {
 			return r.decision
 		}
 	}
@@ -294,15 +299,10 @@ func (e *Engine) Evaluate(server, tool string, h Hints, trusted bool) Decision {
 }
 
 // hintsMatch reports whether h satisfies every annotation the rule
-// requires (true when it requires none). Hints that are not trusted never
-// satisfy a rule that allows and always satisfy one that restricts (see
-// Hints).
-func (r *compiledRule) hintsMatch(h Hints, trusted bool) bool {
+// requires (true when it requires none).
+func (r *compiledRule) hintsMatch(h Hints) bool {
 	if !r.hasHints {
 		return true
-	}
-	if !trusted {
-		return r.decision.Action != ActionAllow
 	}
 	for i, want := range r.hints {
 		if want < 0 {
@@ -316,15 +316,66 @@ func (r *compiledRule) hintsMatch(h Hints, trusted bool) bool {
 	return true
 }
 
-// UsesAnnotations reports whether some rule has annotations.
-func (e *Engine) UsesAnnotations() bool {
+// evaluateUntrusted decides a call whose hints cannot be relied on (see
+// Hints), walking the rules top to bottom:
+//
+//   - a rule with annotations that allows is skipped;
+//   - a rule with annotations that denies decides: nothing is stricter;
+//   - a rule with annotations that asks for confirmation might not have
+//     matched with honest hints, so it must not hide a deny further down:
+//     it is kept as a floor and the walk goes on as if it had not matched;
+//   - a rule without annotations decides as usual.
+//
+// The result is the stricter of the floor and the deciding rule (deny over
+// confirm over allow). steps, when not nil, records the walk.
+func (e *Engine) evaluateUntrusted(server, tool, id string, steps *[]Step) Decision {
+	var floor *Decision
+	final := e.defDecision
 	for i := range e.rules {
-		if e.rules[i].hasHints {
-			return true
+		r := &e.rules[i]
+		if !r.matchesCall(server, tool, id) {
+			if steps != nil {
+				*steps = append(*steps, Step{Label: r.decision.Label, Action: r.decision.Action, Hints: !r.hasHints})
+			}
+			continue
+		}
+		st := Step{Label: r.decision.Label, Glob: true, Action: r.decision.Action}
+		decided := false
+		switch {
+		case !r.hasHints, r.decision.Action == ActionDeny:
+			st.Hints, decided = true, true
+		case r.decision.Action == ActionConfirm:
+			st.Hints, st.Floor = true, true
+			if floor == nil {
+				floor = &r.decision
+			}
+		}
+		if steps != nil {
+			*steps = append(*steps, st)
+		}
+		if decided {
+			final = r.decision
+			break
 		}
 	}
-	return false
+	if floor != nil && strictness(floor.Action) >= strictness(final.Action) {
+		return *floor
+	}
+	return final
 }
+
+func strictness(a Action) int {
+	switch a {
+	case ActionDeny:
+		return 2
+	case ActionConfirm:
+		return 1
+	}
+	return 0
+}
+
+// UsesAnnotations reports whether some rule has annotations.
+func (e *Engine) UsesAnnotations() bool { return e.usesHints }
 
 // Step is one line of an explanation: how one rule (or the default)
 // compared with the call.
@@ -334,6 +385,10 @@ type Step struct {
 	// matched (Hints is true when the rule requires none).
 	Glob, Hints bool
 	Action      Action
+	// Floor: a confirm rule with annotations applied to a tool whose
+	// annotations are not trusted. It does not end the evaluation; the
+	// decision is at least confirm.
+	Floor bool
 }
 
 // Explanation is the decision for a call and how every rule compared with
@@ -356,9 +411,13 @@ func (e *Engine) Explain(server, tool string, h Hints, trusted, listed bool) Exp
 		return ex
 	}
 	id := server + "." + tool
+	if !trusted && e.usesHints {
+		ex.Decision = e.evaluateUntrusted(server, tool, id, &ex.Steps)
+		return ex
+	}
 	for i := range e.rules {
 		r := &e.rules[i]
-		st := Step{Label: r.decision.Label, Glob: r.matchesCall(server, tool, id), Hints: r.hintsMatch(h, trusted), Action: r.decision.Action}
+		st := Step{Label: r.decision.Label, Glob: r.matchesCall(server, tool, id), Hints: r.hintsMatch(h), Action: r.decision.Action}
 		ex.Steps = append(ex.Steps, st)
 		if st.Glob && st.Hints {
 			ex.Decision = r.decision

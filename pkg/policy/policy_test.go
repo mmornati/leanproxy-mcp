@@ -466,6 +466,49 @@ func TestUntrustedHints(t *testing.T) {
 		t.Errorf("untrusted: decided by %s", d.Label)
 	}
 
+	// A confirm rule that applies only because the hints are untrusted is
+	// a floor: it does not hide a deny below it, and it is not weakened by
+	// an allow below it.
+	floor := MustCompile(&Config{Rules: []Rule{
+		{Match: "*", Annotations: map[string]bool{"destructiveHint": true}, Action: "confirm"},
+		{Match: "s.danger*", Action: "deny"},
+		{Match: "s.ask*", Action: "confirm"},
+		{Match: "s.*", Action: "allow"},
+	}})
+	for tool, want := range map[string]struct {
+		action Action
+		rule   int
+	}{
+		"danger_drop": {ActionDeny, 1},    // the later deny wins over the floor
+		"ask_first":   {ActionConfirm, 0}, // equal: the floor, which came first
+		"list":        {ActionConfirm, 0}, // the later allow does not weaken it
+	} {
+		for name, h := range map[string]Hints{"declares the hint": {Destructive: yes}, "omits it": {}} {
+			d := floor.Evaluate("s", tool, h, false)
+			if d.Action != want.action || d.Rule != want.rule {
+				t.Errorf("%s, %s: %s by %s, want %s by rules[%d]", tool, name, d.Action, d.Label, want.action, want.rule)
+			}
+			ex := floor.Explain("s", tool, h, false, true)
+			if ex.Decision.Rule != d.Rule || !ex.Steps[0].Floor {
+				t.Errorf("%s, %s: Explain says %s, steps %+v", tool, name, ex.Decision.Label, ex.Steps)
+			}
+		}
+	}
+	// With trusted hints the first match still ends the evaluation.
+	if d := floor.Evaluate("s", "danger_drop", Hints{Destructive: yes}, true); d.Rule != 0 {
+		t.Errorf("trusted: decided by %s", d.Label)
+	}
+	if d := floor.Evaluate("s", "danger_drop", Hints{}, true); d.Rule != 1 {
+		t.Errorf("trusted, no hint: decided by %s", d.Label)
+	}
+	// An untrusted deny rule decides at once; default applies after a floor.
+	onlyFloor := MustCompile(&Config{Default: "deny", Rules: []Rule{
+		{Match: "*", Annotations: map[string]bool{"destructiveHint": true}, Action: "confirm"},
+	}})
+	if d := onlyFloor.Evaluate("s", "t", Hints{}, false); d.Action != ActionDeny || d.Rule != RuleDefault {
+		t.Errorf("floor then default deny: %s by %s", d.Action, d.Label)
+	}
+
 	// Without annotation rules trust changes nothing.
 	plain := MustCompile(&Config{Default: "deny", Rules: []Rule{{Match: "s.t", Action: "allow"}, {Match: "s.*", Action: "confirm"}}})
 	if plain.UsesAnnotations() || !allowRO.UsesAnnotations() {

@@ -445,11 +445,37 @@ func (h *Handler) fetchServerTools(name string) error {
 		return err
 	}
 
+	// A name listed twice would let pinning, the policy and the client
+	// each pick a different definition: the first one is the tool.
+	tools = h.dropRepeatedTools(name, tools)
+
 	// Tool pinning (#310) sees the definitions exactly as the upstream sent
 	// them; clients only ever see them with invisible characters stripped.
 	h.observePins(name, tools)
 	h.setServerTools(name, sanitizeTools(tools))
 	return nil
+}
+
+// dropRepeatedTools keeps the first tool of each name in a server's
+// tools/list answer, and warns once per refresh when it dropped any.
+func (h *Handler) dropRepeatedTools(server string, tools []Tool) []Tool {
+	seen := make(map[string]bool, len(tools))
+	out := tools[:0:0]
+	dropped := 0
+	for _, t := range tools {
+		if seen[t.Name] {
+			dropped++
+			continue
+		}
+		seen[t.Name] = true
+		out = append(out, t)
+	}
+	if dropped == 0 {
+		return tools
+	}
+	h.logger.Warn("tools/list names the same tool more than once; keeping the first definition of each",
+		"server", server, "dropped", dropped)
+	return out
 }
 
 // setServerTools stores a server's tool list, persists it and notifies the

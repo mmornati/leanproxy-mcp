@@ -171,9 +171,10 @@ func (p *Pinner) Observe(server string, info *ServerInfo, defs []Definition) []E
 			canon, _ = json.Marshal(d)
 		}
 		sum := sha256.Sum256(canon)
-		if _, dup := observed[d.Name]; !dup {
-			order = append(order, d.Name)
+		if _, dup := observed[d.Name]; dup {
+			continue // a repeated name: the first definition is the tool
 		}
+		order = append(order, d.Name)
 		observed[d.Name] = observedTool{def: d, hash: HashPrefix + hex.EncodeToString(sum[:]), canon: canon}
 	}
 	sort.Strings(order)
@@ -200,7 +201,11 @@ func (p *Pinner) Observe(server string, info *ServerInfo, defs []Definition) []E
 	if err != nil && !errors.Is(err, errNoChange) {
 		p.logger.Warn("tool pinning: cannot write the pin file; pins are kept in memory", "path", p.store.Path(), "error", err)
 	}
-	p.observed.Store(server, true)
+	hashes := make(map[string]string, len(observed))
+	for name, o := range observed {
+		hashes[name] = o.hash
+	}
+	p.observed.Store(server, hashes)
 	events = append(events, p.shadowing(server)...)
 	for _, ev := range events {
 		p.emit(ev)
@@ -349,8 +354,14 @@ func (p *Pinner) compare(sp *ServerPins, server string, info *ServerInfo, order 
 		if tp == nil {
 			findings := p.scan(server, o.def)
 			tp = &ToolPin{FirstSeen: now, Baseline: o.hash, Pending: &Observed{Hash: o.hash, Definition: o.canon, Findings: findings, SeenAt: now}}
+			kind := EventToolAdded
+			if sp.BaselineOverflow {
+				// Possibly a dropped record coming back: not known to
+				// be new.
+				tp.Baseline, kind = BaselineLost, EventToolChanged
+			}
 			sp.Tools[name] = tp
-			events = append(events, Event{Time: now, Kind: EventToolAdded, Server: server, Tool: name, Severity: MaxSeverity(findings),
+			events = append(events, Event{Time: now, Kind: kind, Server: server, Tool: name, Severity: MaxSeverity(findings),
 				Detail: findingsDetail(findings), Diff: tp.Diff(server, name)})
 			continue
 		}
@@ -429,6 +440,7 @@ func pruneRemovedUnapproved(sp *ServerPins) {
 	for _, name := range names[maxRemovedUnapproved:] {
 		delete(sp.Tools, name)
 	}
+	sp.BaselineOverflow = true
 }
 
 func findingsDetail(fs []Finding) string {
@@ -695,6 +707,26 @@ func (p *Pinner) Observed(server string) bool {
 	return ok
 }
 
+// Trusted reports whether the definition server last listed for tool, in
+// this process, is the approved one: same hash as the pin, nothing
+// pending. The annotations of such a tool can be relied on.
+func (p *Pinner) Trusted(server, tool string) bool {
+	if p == nil || p.mode == ModeOff {
+		return false
+	}
+	v, ok := p.observed.Load(server)
+	if !ok {
+		return false
+	}
+	hash := v.(map[string]string)[tool]
+	sp := p.store.Current().Servers[server]
+	if hash == "" || sp == nil {
+		return false
+	}
+	tp := sp.Tools[tool]
+	return tp != nil && tp.Status() == StatusApproved && tp.Hash == hash
+}
+
 // Enforcing reports whether the mode can withhold tools (warn, block).
 func (p *Pinner) Enforcing() bool {
 	return p != nil && (p.mode == ModeWarn || p.mode == ModeBlock)
@@ -870,14 +902,22 @@ func Approve(f *File, server string, tools []string, all bool, now time.Time) ([
 		}
 		return true
 	}
+	clearOverflow := func() {
+		if sp.BaselineOverflow {
+			sp.BaselineOverflow = false
+			done = append(done, "baseline overflow marker")
+		}
+	}
 	switch {
 	case all:
 		approveIdentity()
 		for _, name := range sp.SortedToolNames() {
 			approveTool(name, sp.Tools[name])
 		}
+		clearOverflow()
 	case len(tools) == 0:
 		approveIdentity()
+		clearOverflow()
 		if len(done) == 0 {
 			return nil, fmt.Errorf("server %q has no pending identity change; name the tools to approve or pass --all", server)
 		}
