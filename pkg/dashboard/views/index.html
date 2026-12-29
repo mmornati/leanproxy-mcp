@@ -10,7 +10,7 @@
 <script src="/static/htmx.min.js" defer></script>
 <script src="/static/app.js" defer></script>
 </head>
-<body hx-headers='{"X-LeanProxy-Admin": "1"}'>
+<body hx-headers='{"X-LeanProxy-Admin": "1"}' data-auth="{{if .AuthRequired}}required{{else}}none{{end}}">
 <header class="top">
   <div class="brand">LeanProxy <span class="brand-sub">admin</span></div>
   <nav class="tabs" aria-label="Sections">
@@ -19,30 +19,32 @@
     <a href="#usage-section">Usage</a>
     <a href="#pins-section">Tool pinning</a>
   </nav>
+  {{if .AuthRequired}}<button type="button" class="btn" id="sign-out" hidden>Sign out</button>{{end}}
 </header>
-<main class="container">
+{{if .AuthRequired}}
+<div class="container" id="signed-out" role="alert" hidden>
+  <div class="signed-out">
+    <h2>Signed out</h2>
+    <p>This tab has no dashboard session, or it ended. Open the dashboard again with <code>leanproxy-mcp daemon open</code>.</p>
+  </div>
+</div>
+{{end}}
+<main class="container" id="app"{{if .AuthRequired}} hidden{{end}}>
 {{if .HasAdmin}}
   <section id="servers-section">
     <div class="section-head">
       <h2>Servers</h2>
-      <p class="meta">
-        <span title="Proxy process id">pid {{.Admin.Overview.PID}}</span>
-        <span>{{.Admin.Overview.Frontend}}</span>
-        <span>{{.Admin.Overview.Version}}</span>
-        <span title="{{.Admin.Overview.ConfigPath}}">config: {{.Admin.Overview.ConfigPath}}</span>
-      </p>
+      <p class="meta" id="overview" hx-get="/admin/overview" hx-trigger="load, every 30s" hx-swap="innerHTML"></p>
     </div>
     <div id="flash" role="status" aria-live="polite"></div>
-    <div id="servers" hx-get="/admin/servers" hx-trigger="every 3s" hx-swap="innerHTML">
-      {{template "adminServers" .Admin}}
-    </div>
-    {{if .Admin.Writable}}
+    <div id="servers" hx-get="/admin/servers" hx-trigger="load, every 3s" hx-swap="innerHTML"></div>
+    {{if .Writable}}
     <details class="add-server">
       <summary>Add a server</summary>
       <form hx-post="/admin/servers" hx-target="#servers" hx-swap="innerHTML" class="form" autocomplete="off">
         <div class="field">
           <label for="f-name">Name</label>
-          <input id="f-name" name="name" required pattern="[A-Za-z0-9._-]+" placeholder="github">
+          <input id="f-name" name="name" required pattern="[A-Za-z0-9._\-]+" placeholder="github">
         </div>
         <div class="field">
           <label for="f-transport">Transport</label>
@@ -94,19 +96,12 @@
   <section id="usage-section">
     <div class="section-head">
       <h2>Token usage</h2>
-      <p class="meta"><span>Measured by the proxy ({{or .Estimator "chars/4"}}), from the usage store every front end on this machine writes to.
+      <p class="meta"><span>Measured by the proxy, from the usage store every front end on this machine writes to.
         Today is since 00:00 UTC; the week starts Monday 00:00 UTC.</span></p>
     </div>
-    <div id="dashboard-cards" hx-get="/api/dashboard" hx-trigger="every 5s" hx-swap="innerHTML">
-      {{template "cards" .}}
-    </div>
-    <p class="meta">
-      <span>{{.ServerCount}} servers today</span>
-      <span>{{.ToolCount}} tools today</span>
-    </p>
-    <div id="server-table" hx-get="/api/dashboard/servers" hx-trigger="every 5s" hx-swap="innerHTML">
-      {{template "serverRows" .}}
-    </div>
+    <div id="dashboard-cards" hx-get="/api/dashboard" hx-trigger="load, every 5s" hx-swap="innerHTML"></div>
+    <p class="meta" id="usage-meta" hx-get="/api/dashboard/meta" hx-trigger="load, every 5s" hx-swap="innerHTML"></p>
+    <div id="server-table" hx-get="/api/dashboard/servers" hx-trigger="load, every 5s" hx-swap="innerHTML"></div>
     <div id="drilldown-content"></div>
   </section>
 
@@ -146,4 +141,35 @@
 {{else}}
 <div class="error-card"><div class="value">Usage data unavailable: the usage store (~/.leanproxy/usage) could not be read. See the proxy's log.</div></div>
 {{end}}
+{{end}}
+
+{{define "usageMeta"}}
+{{if .Available}}<span>estimator: {{or .Estimator "chars/4"}}</span>
+<span>{{.ServerCount}} servers today</span>
+<span>{{.ToolCount}} tools today</span>{{end}}
+{{end}}
+
+{{define "login"}}<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>LeanProxy: signing in</title>
+<link rel="stylesheet" href="/static/app.css">
+<script src="/static/login.js" defer></script>
+</head>
+<body>
+<header class="top">
+  <div class="brand">LeanProxy <span class="brand-sub">admin</span></div>
+</header>
+<main class="container">
+  <div class="signed-out">
+    <h2>Signing in</h2>
+    <p id="login-status" role="status" aria-live="polite">Signing in to the dashboard...</p>
+    <noscript><p>The dashboard needs JavaScript to sign in.</p></noscript>
+  </div>
+</main>
+</body>
+</html>
 {{end}}

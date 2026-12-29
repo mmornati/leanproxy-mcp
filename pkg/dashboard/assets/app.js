@@ -1,6 +1,63 @@
-// LeanProxy admin: the two things htmx does not do by itself.
+// LeanProxy admin: the things htmx does not do by itself.
 (function () {
   "use strict";
+
+  // 0. The session. A dashboard with a token (data-auth="required") answers
+  //    only requests carrying "Authorization: Bearer <session>". The session
+  //    id comes from the sign-in page (login.js) and lives in sessionStorage:
+  //    this origin (host and port) and this tab only. It is never a cookie,
+  //    which the browser would also send to every other service on the host.
+  var SESSION_KEY = "leanproxy.dashboard.session";
+  var authRequired = document.body.getAttribute("data-auth") === "required";
+
+  function session() {
+    try { return window.sessionStorage.getItem(SESSION_KEY) || ""; } catch (e) { return ""; }
+  }
+  function forget() {
+    try { window.sessionStorage.removeItem(SESSION_KEY); } catch (e) { /* nothing to forget */ }
+  }
+  function show(id, on) {
+    var el = document.getElementById(id);
+    if (el) el.hidden = !on;
+  }
+  function render() {
+    if (!authRequired) return;
+    var signedIn = session() !== "";
+    show("app", signedIn);
+    show("sign-out", signedIn);
+    show("signed-out", !signedIn);
+  }
+  function signedOut() {
+    forget();
+    render();
+  }
+  render();
+
+  // Without a session there is nothing to ask for: the polls stop.
+  document.addEventListener("htmx:beforeRequest", function (ev) {
+    if (authRequired && session() === "") ev.preventDefault();
+  });
+  document.addEventListener("htmx:configRequest", function (ev) {
+    var s = session();
+    if (authRequired && s !== "") ev.detail.headers["Authorization"] = "Bearer " + s;
+  });
+  // 401: the session expired, was signed out, or the proxy restarted.
+  document.addEventListener("htmx:afterRequest", function (ev) {
+    if (authRequired && ev.detail.xhr && ev.detail.xhr.status === 401) signedOut();
+  });
+  document.addEventListener("click", function (ev) {
+    if (!ev.target || ev.target.id !== "sign-out") return;
+    var s = session();
+    signedOut();
+    if (s === "") return;
+    // Ends the session in the proxy too; the tab is signed out either way.
+    window.fetch("/logout", {
+      method: "POST",
+      headers: { "Authorization": "Bearer " + s },
+      credentials: "omit",
+      cache: "no-store"
+    }).catch(function () { /* the session still expires by itself */ });
+  });
 
   // 1. A polled fragment replaces its <details> elements, which would
   //    close whatever the reader had opened. Remember the open ones before

@@ -4,7 +4,9 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"testing"
+	"time"
 )
 
 func TestRequireBearerTokenNoToken(t *testing.T) {
@@ -67,102 +69,100 @@ func TestRequireBearerTokenLoopbackWithValidToken(t *testing.T) {
 	}
 }
 
-func TestRequireBearerTokenCookie(t *testing.T) {
-	called := false
-	handler := requireBearerToken("secret", slog.Default())(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		called = true
-		w.WriteHeader(http.StatusOK)
+// A cookie never authenticates, whatever it holds: cookies are scoped to a
+// host and not to a port, so every other local web service the browser
+// visits receives them and could replay them here.
+func TestRequireBearerTokenIgnoresCookies(t *testing.T) {
+	sessions := newBrowserSessions()
+	id, err := sessions.create()
+	if err != nil {
+		t.Fatal(err)
+	}
+	handler := requireBearerToken("secret", slog.Default(), sessions)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Error("handler should not be called for a cookie")
 	}))
-
-	req := httptest.NewRequest("GET", "/", nil)
-	req.RemoteAddr = "10.0.0.1:12345"
-	req.AddCookie(&http.Cookie{Name: dashboardCookieName, Value: "secret"})
-	w := httptest.NewRecorder()
-	handler.ServeHTTP(w, req)
-
-	if !called {
-		t.Error("expected handler to be called with a valid cookie")
-	}
-	if w.Code != http.StatusOK {
-		t.Errorf("status = %d, want 200", w.Code)
-	}
-}
-
-func TestRequireBearerTokenWrongCookie(t *testing.T) {
-	handler := requireBearerToken("secret", slog.Default())(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		t.Error("handler should not be called with a wrong cookie")
-	}))
-
-	req := httptest.NewRequest("GET", "/", nil)
-	req.RemoteAddr = "10.0.0.1:12345"
-	req.AddCookie(&http.Cookie{Name: dashboardCookieName, Value: "wrong"})
-	w := httptest.NewRecorder()
-	handler.ServeHTTP(w, req)
-
-	if w.Code != http.StatusUnauthorized {
-		t.Errorf("status = %d, want 401", w.Code)
-	}
-}
-
-func TestHandleLoginSetsCookie(t *testing.T) {
-	handler := handleLogin("secret", nil)
-
-	req := httptest.NewRequest("GET", "/login?token=secret", nil)
-	w := httptest.NewRecorder()
-	handler(w, req)
-
-	if w.Code != http.StatusOK {
-		t.Fatalf("status = %d, want 200", w.Code)
-	}
-	resp := w.Result()
-	defer resp.Body.Close()
-	var found *http.Cookie
-	for _, c := range resp.Cookies() {
-		if c.Name == dashboardCookieName {
-			found = c
+	for _, value := range []string{"secret", id, "wrong"} {
+		for _, name := range []string{"leanproxy_dashboard_token", "session"} {
+			req := httptest.NewRequest("GET", "/", nil)
+			req.AddCookie(&http.Cookie{Name: name, Value: value})
+			w := httptest.NewRecorder()
+			handler.ServeHTTP(w, req)
+			if w.Code != http.StatusUnauthorized {
+				t.Errorf("cookie %s=%s: status = %d, want 401", name, value, w.Code)
+			}
 		}
 	}
-	if found == nil {
-		t.Fatal("expected dashboard cookie to be set")
-	}
-	if found.Value != "secret" {
-		t.Errorf("cookie value = %q, want %q", found.Value, "secret")
-	}
-	if !found.HttpOnly {
-		t.Error("expected cookie to be HttpOnly")
-	}
-	if found.SameSite != http.SameSiteStrictMode {
-		t.Errorf("SameSite = %v, want Strict", found.SameSite)
-	}
-	if found.Secure {
-		t.Error("expected cookie to not be Secure over plain HTTP")
-	}
 }
 
-func TestHandleLoginWrongToken(t *testing.T) {
-	handler := handleLogin("secret", nil)
-
-	req := httptest.NewRequest("GET", "/login?token=wrong", nil)
+// The token in the URL is not a way in any more: it would stay in the
+// browser's history.
+func TestRequireBearerTokenIgnoresQueryToken(t *testing.T) {
+	handler := requireBearerToken("secret", slog.Default(), newBrowserSessions())(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Error("handler should not be called for a token in the query string")
+	}))
 	w := httptest.NewRecorder()
-	handler(w, req)
-
+	handler.ServeHTTP(w, httptest.NewRequest("GET", "/api/dashboard?token=secret", nil))
 	if w.Code != http.StatusUnauthorized {
 		t.Errorf("status = %d, want 401", w.Code)
 	}
-	if len(w.Result().Cookies()) != 0 {
-		t.Error("expected no cookie to be set for a wrong token")
+}
+
+func TestRequireTokenRefusesSessions(t *testing.T) {
+	sessions := newBrowserSessions()
+	id, _ := sessions.create()
+	reached := 0
+	h := requireToken("secret", http.HandlerFunc(func(http.ResponseWriter, *http.Request) { reached++ }))
+	for bearer, want := range map[string]int{"secret": http.StatusOK, id: http.StatusUnauthorized, "": http.StatusUnauthorized} {
+		req := httptest.NewRequest("POST", "/login/code", nil)
+		if bearer != "" {
+			req.Header.Set("Authorization", "Bearer "+bearer)
+		}
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, req)
+		if w.Code != want {
+			t.Errorf("bearer %q: status = %d, want %d", bearer, w.Code, want)
+		}
+	}
+	if reached != 1 {
+		t.Errorf("handler reached %d times, want once (the token only)", reached)
+	}
+	w := httptest.NewRecorder()
+	requireToken("", http.HandlerFunc(func(http.ResponseWriter, *http.Request) { t.Error("no token: must not be reached") })).
+		ServeHTTP(w, httptest.NewRequest("POST", "/login/code", nil))
+	if w.Code != http.StatusNotFound {
+		t.Errorf("no token configured: status = %d, want 404", w.Code)
 	}
 }
 
-func TestHandleLoginNoTokenConfigured(t *testing.T) {
-	handler := handleLogin("", nil)
-
-	req := httptest.NewRequest("GET", "/login?token=anything", nil)
-	w := httptest.NewRecorder()
-	handler(w, req)
-
-	if w.Code != http.StatusNotFound {
-		t.Errorf("status = %d, want 404 when no token is configured", w.Code)
+func TestAttemptLimiter(t *testing.T) {
+	now := time.Unix(1000, 0)
+	l := newAttemptLimiter(3, time.Minute)
+	l.now = func() time.Time { return now }
+	for i := 0; i < 3; i++ {
+		if l.blockedFor("a") != 0 {
+			t.Fatalf("blocked after %d failures, want after 3", i)
+		}
+		l.fail("a")
+	}
+	if got := l.blockedFor("a"); got != time.Minute {
+		t.Fatalf("blockedFor = %s, want 1m", got)
+	}
+	if l.blockedFor("b") != 0 {
+		t.Fatal("another address must not be blocked")
+	}
+	now = now.Add(61 * time.Second)
+	if l.blockedFor("a") != 0 {
+		t.Fatal("still blocked after the window")
+	}
+	// Bounded memory: addresses beyond the table share one window.
+	for i := 0; i < loginLimiterKeys+50; i++ {
+		l.fail(strconv.Itoa(i))
+	}
+	if n := len(l.windows); n > loginLimiterKeys+1 {
+		t.Fatalf("limiter tracks %d keys, want at most %d", n, loginLimiterKeys+1)
+	}
+	if l.blockedFor("never-seen") == 0 {
+		t.Fatal("the shared overflow window must block once it is full of failures")
 	}
 }
 

@@ -1,3 +1,10 @@
+{{define "adminOverview"}}
+<span title="Proxy process id">pid {{.Overview.PID}}</span>
+<span>{{.Overview.Frontend}}</span>
+<span>{{.Overview.Version}}</span>
+<span title="{{.Overview.ConfigPath}}">config: {{.Overview.ConfigPath}}</span>
+{{end}}
+
 {{define "adminServers"}}
 {{if or .Notice .Failure}}
 <div id="flash" hx-swap-oob="true" role="status" aria-live="polite">

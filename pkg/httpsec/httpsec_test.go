@@ -178,7 +178,7 @@ func TestSecurityHeaders(t *testing.T) {
 	handler.ServeHTTP(w, req)
 
 	tests := map[string]string{
-		"Content-Security-Policy": "default-src 'self'; script-src 'self'",
+		"Content-Security-Policy": "default-src 'self'; script-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'",
 		"X-Frame-Options":         "DENY",
 		"Referrer-Policy":         "no-referrer",
 		"X-Content-Type-Options":  "nosniff",

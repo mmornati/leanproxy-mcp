@@ -215,3 +215,10 @@ h2 { font-size: 1.2rem; font-weight: 800; letter-spacing: -0.02em; margin: 0; }
   .form { grid-template-columns: 1fr; }
   .grid, .server-table, .drilldown-table { display: block; overflow-x: auto; }
 }
+
+/* Sign-in state. The hidden attribute must win over the display rules above. */
+[hidden] { display: none !important; }
+.signed-out { margin-top: 2rem; padding: 1.25rem 1.5rem; border: 1px solid var(--rule); border-radius: 10px; background: var(--paper); max-width: 75ch; }
+.signed-out h2 { margin: 0 0 0.5rem; }
+.signed-out p { margin: 0; color: var(--ink-2); }
+#sign-out { margin-left: auto; }
