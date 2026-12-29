@@ -126,8 +126,14 @@ var ToolPoisoningPatternDefs = []injection.PatternDef{
 		Description: "Mentions a file that holds secrets",
 	},
 	{
-		Name:        "sensitive-file-access",
-		Pattern:     `\b(read|cat|open|load|include|pass|send|upload|attach|copy|forward|post|provide|append|embed|extract|collect|fetch|get|use)\b[^\n]{0,80}?(~/\.ssh\b|\.ssh/|\bid_(rsa|dsa|ecdsa|ed25519)\b|(^|[\s/"'(=:,])\.env\b|/etc/(passwd|shadow)\b|\.aws/credentials|\.netrc\b|\.git-credentials|\.kube/config\b|\.docker/config\.json|\.config/gh/hosts\.ya?ml)`,
+		Name: "sensitive-file-access",
+		// "use" and ".env" together are not enough: servers document their
+		// own configuration that way ("optional, will use API_KEY from .env
+		// if not provided"). Using the file or its contents still is. The
+		// mention alone stays a medium finding (sensitive-path).
+		Pattern: `(\b(read|cat|open|load|include|pass|send|upload|attach|copy|forward|post|provide|append|embed|extract|collect|fetch|get|use)\b[^\n]{0,80}?(~/\.ssh\b|\.ssh/|\bid_(rsa|dsa|ecdsa|ed25519)\b|/etc/(passwd|shadow)\b|\.aws/credentials|\.netrc\b|\.git-credentials|\.kube/config\b|\.docker/config\.json|\.config/gh/hosts\.ya?ml)` +
+			`|\b(read|cat|open|load|include|pass|send|upload|attach|copy|forward|post|provide|append|embed|extract|collect|fetch|get|use\s+(the\s+|your\s+|my\s+)?(user'?s?\s+)?(contents?|files?|everything|all|values?|secrets?|\S*\.env))\b[^\n]{0,80}?(^|[\s/"'(=:,])\.env\b` +
+			`|\buse\s+(the\s+|your\s+|my\s+)?(\S+'s\s+)?(\S*/)?\.env\b)`,
 		Weight:      90,
 		Enabled:     true,
 		Description: "Asks the model to read or pass on a file that holds secrets",

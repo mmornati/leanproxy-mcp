@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"log/slog"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -249,10 +250,14 @@ func (p *Pinner) upToDate(server string, info *ServerInfo, observed map[string]o
 	if info != nil && (sp.ServerInfo == nil || *sp.ServerInfo != *info || sp.PendingServerInfo != nil) {
 		return false
 	}
+	_, seen := p.announced.Load(server)
 	for name, tp := range sp.Tools {
 		o, ok := observed[name]
 		if !ok || tp.RemovedAt != nil {
 			return false
+		}
+		if !seen && tp.Pending != nil {
+			return false // scanned again once per process, see compare
 		}
 		switch {
 		case tp.Pending == nil && tp.Hash == o.hash:
@@ -383,6 +388,12 @@ func (p *Pinner) compare(sp *ServerPins, server string, info *ServerInfo, order 
 			}
 		case tp.Pending != nil && tp.Pending.Hash == o.hash:
 			dirty = dirty || wasRemoved
+			// The scanner's rules may have changed since the findings were
+			// recorded, and they decide whether the tool is withheld.
+			if f := p.scan(server, o.def); !slices.Equal(f, tp.Pending.Findings) {
+				tp.Pending.Findings = f
+				dirty = true
+			}
 		default:
 			findings := p.scan(server, o.def)
 			tp.Pending = &Observed{Hash: o.hash, Definition: o.canon, Findings: findings, SeenAt: now}
