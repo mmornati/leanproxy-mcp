@@ -108,14 +108,16 @@ func (s *Server) serveEndpoint(w http.ResponseWriter, r *http.Request) {
 // the network. Behind a reverse proxy on this machine every connection
 // looks local, so a request that carries a forwarding header, or whose
 // Host is not a loopback name with the listener's own port, gets 404 as
-// well (a proxy should not expose this path in the first place). A server
-// without a token has nothing to prove: 404 too.
+// well, and so does every request to a server configured with extra
+// allowed hosts, which is how a gateway behind a proxy is set up (a proxy
+// should not expose this path in the first place). A server without a
+// token has nothing to prove: 404 too.
 func (s *Server) handleChallenge(w http.ResponseWriter, r *http.Request) {
 	local, _ := r.Context().Value(http.LocalAddrContextKey).(net.Addr)
 	addr, localLoopback, ok := CanonicalAddr(local)
 	peer, err := netip.ParseAddrPort(r.RemoteAddr)
 	if s.opts.Token == "" || !ok || !localLoopback || err != nil || !peer.Addr().Unmap().IsLoopback() ||
-		forwarded(r.Header) || !s.loopbackHostHeader(r.Host) {
+		len(s.opts.AllowedHosts) > 0 || forwarded(r.Header) || !s.loopbackHostHeader(r.Host) {
 		writeError(w, http.StatusNotFound, mcp.ErrCodeInvalidRequest, "Not Found")
 		return
 	}
@@ -419,23 +421,44 @@ func (s *Server) handlePost(w http.ResponseWriter, r *http.Request) {
 	sess.markUsed()
 
 	ctx := mcp.WithClientSession(r.Context(), sess.cs)
-	var requests, notifications []*envelope
+	var requests, notifications, immediate []*envelope
 	for i := range msgs {
 		m := &msgs[i]
 		switch {
-		case m.isResponse():
-			if !sess.deliverResponse(m.ID, m.Result, m.Error) {
-				s.logger.Debug("streamable HTTP: dropping an answer to an unknown or canceled server-to-client request")
-			}
-		case m.Method == mcp.NotificationCancelled && m.isNotification():
-			// Cancellations and answers never wait behind a handler: they
-			// are applied here, before any other notification runs.
-			s.handleNotification(ctx, sess, m)
-		case m.isNotification():
+		case m.isResponse(), m.isNotification() && m.Method == mcp.NotificationCancelled:
+			immediate = append(immediate, m)
+		case m.isNotification() && strings.HasPrefix(m.Method, "notifications/"):
 			notifications = append(notifications, m)
+		case m.isNotification():
+			// A request sent without an id (tools/call, ...) is not a
+			// notification: it must not run with nobody to answer.
+			s.logger.Debug("streamable HTTP: dropping a message without id that is not a notification", "method", m.Method)
 		default:
 			requests = append(requests, m)
 		}
+	}
+	// Requests beyond the concurrency cap wait for a slot, each holding
+	// its decoded message: only so many may. Decided before anything of
+	// this POST is applied, so a refusal has no effect at all. A POST of
+	// answers, cancellations and notifications only is never refused.
+	if len(requests) > 0 {
+		if !s.admit(len(requests)) {
+			w.Header().Set("Retry-After", "5")
+			writeError(w, http.StatusServiceUnavailable, mcp.ErrCodeServerError, "Service Unavailable: too many requests waiting")
+			return
+		}
+		defer s.admitted.Add(-int64(len(requests)))
+	}
+	// Answers and cancellations never wait behind a handler: they are
+	// applied before any other notification runs.
+	for _, m := range immediate {
+		if m.isResponse() {
+			if !sess.deliverResponse(m.ID, m.Result, m.Error) {
+				s.logger.Debug("streamable HTTP: dropping an answer to an unknown or canceled server-to-client request")
+			}
+			continue
+		}
+		s.handleNotification(ctx, sess, m)
 	}
 	for _, m := range notifications {
 		s.handleNotification(ctx, sess, m)
@@ -444,15 +467,6 @@ func (s *Server) handlePost(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusAccepted)
 		return
 	}
-	// Requests beyond the concurrency cap wait for a slot, each holding
-	// its decoded message: only so many may. Answers and cancellations
-	// were applied above and are never refused here.
-	if !s.admit(len(requests)) {
-		w.Header().Set("Retry-After", "5")
-		writeError(w, http.StatusServiceUnavailable, mcp.ErrCodeServerError, "Service Unavailable: too many requests waiting")
-		return
-	}
-	defer s.admitted.Add(-int64(len(requests)))
 
 	st := newStream(sess, w, canSSE, jsonOK, s.opts.WriteTimeout)
 	responses := make([][]byte, len(requests))

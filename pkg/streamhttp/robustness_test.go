@@ -167,18 +167,55 @@ func TestChallengeIsLoopbackOnly(t *testing.T) {
 // A reverse proxy on this machine makes every client look local: its marks
 // and a Host that is not this listener's loopback address give 404.
 func TestChallengeIsNotServedThroughAProxy(t *testing.T) {
-	ts := startServer(t, func(o *Options) { o.AllowedHosts = []string{"mcp.example.com"} })
+	ts := startServer(t, nil)
 	_, port, _ := net.SplitHostPort(ts.srv.Addr())
 	body := `{"nonce":"` + base64.RawURLEncoding.EncodeToString(make([]byte, ChallengeNonceBytes)) + `"}`
 	for _, name := range []string{"Forwarded", "X-Forwarded-For", "X-Forwarded-Host", "X-Forwarded-Proto", "X-Real-IP", "Via"} {
 		expectStatus(t, ts.challenge(t, http.MethodPost, body, map[string]string{name: "x"}), http.StatusNotFound)
 	}
-	// An allowed, but not loopback, Host reaches the MCP endpoint, not
-	// the challenge.
-	expectStatus(t, ts.challenge(t, http.MethodPost, body, map[string]string{"Host": "mcp.example.com:" + port}), http.StatusNotFound)
 	expectStatus(t, ts.challenge(t, http.MethodPost, body, map[string]string{"Host": "localhost:" + port}), http.StatusOK)
 	expectStatus(t, ts.challenge(t, http.MethodPost, body, map[string]string{"Host": "[::1]:" + port}), http.StatusOK)
 	expectStatus(t, ts.challenge(t, http.MethodPost, body, nil), http.StatusOK)
+	// A Host that passes the Host check without being a loopback name
+	// with the listener's port.
+	for _, host := range []string{"mcp.example.com:" + port, "localhost:1", "localhost"} {
+		req := httptest.NewRequest(http.MethodPost, ChallengePath, strings.NewReader(body))
+		req.RemoteAddr = "127.0.0.1:50000"
+		req.Host = host
+		req = req.WithContext(context.WithValue(req.Context(), http.LocalAddrContextKey, net.Addr(&net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 8765})))
+		rec := httptest.NewRecorder()
+		ts.srv.handleChallenge(rec, req)
+		if rec.Code != http.StatusNotFound {
+			t.Errorf("Host %q: status %d, want 404", host, rec.Code)
+		}
+	}
+}
+
+// With extra allowed hosts the gateway is set up to be reached through
+// something else: no challenge at all.
+func TestChallengeIsOffWithAllowedHosts(t *testing.T) {
+	ts := startServer(t, func(o *Options) { o.AllowedHosts = []string{"mcp.example.com"} })
+	body := `{"nonce":"` + base64.RawURLEncoding.EncodeToString(make([]byte, ChallengeNonceBytes)) + `"}`
+	expectStatus(t, ts.challenge(t, http.MethodPost, body, nil), http.StatusNotFound)
+}
+
+// A request sent without an id is not run as a notification.
+func TestIDLessRequestIsNotRun(t *testing.T) {
+	ts := startServer(t, nil)
+	sid := ts.initialize("2025-11-25", `{}`)
+	before := ts.h.n.Load()
+	expectStatus(t, ts.request(http.MethodPost, sid, `{"jsonrpc":"2.0","method":"tools/call","params":{"name":"invoke_tool","arguments":{"server":"docs","tool":"echo"}}}`, nil), http.StatusAccepted)
+	if got := ts.h.n.Load(); got != before {
+		t.Fatalf("the handler ran %d time(s) for a request without id", got-before)
+	}
+	if ts.up.calls.Load() != 0 {
+		t.Fatal("a tool was called by a message without id")
+	}
+	// A real notification still reaches the handler.
+	expectStatus(t, ts.request(http.MethodPost, sid, `{"jsonrpc":"2.0","method":"notifications/roots/list_changed"}`, nil), http.StatusAccepted)
+	if got := ts.h.n.Load(); got != before+1 {
+		t.Fatalf("a notification reached the handler %d time(s), want 1", got-before)
+	}
 }
 
 // Only so many requests wait for a slot; answers and cancellations are
@@ -310,7 +347,7 @@ func TestHandlerPanicIsReportedAndReleasesItsSlot(t *testing.T) {
 	})
 	sid := ts.initialize("2025-03-26", `{}`)
 	boom := func(_ context.Context, req *mcp.Request) {
-		if req.Method == "boom" {
+		if req.Method == "boom" || req.Method == "notifications/boom" {
 			panic("kaboom")
 		}
 	}
@@ -329,7 +366,7 @@ func TestHandlerPanicIsReportedAndReleasesItsSlot(t *testing.T) {
 		t.Fatalf("batch = %s", body)
 	}
 	// A panicking notification does not take the POST down either.
-	expectStatus(t, ts.request(http.MethodPost, sid, `{"jsonrpc":"2.0","method":"boom"}`, nil), http.StatusAccepted)
+	expectStatus(t, ts.request(http.MethodPost, sid, `{"jsonrpc":"2.0","method":"notifications/boom"}`, nil), http.StatusAccepted)
 	out := logs.String()
 	if !strings.Contains(out, "level=ERROR") || !strings.Contains(out, "kaboom") || !strings.Contains(out, "robustness_test.go") {
 		t.Fatalf("the panic was not logged at Error with its stack:\n%s", out)
