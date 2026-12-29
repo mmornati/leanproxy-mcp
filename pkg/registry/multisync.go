@@ -23,7 +23,7 @@ func (f *FeedFetcher) SyncSources(ctx context.Context) error {
 	if f.official != nil {
 		servers, err := f.official.ListAll(ctx)
 		if err != nil {
-			return fmt.Errorf("registry feed: sync official MCP Registry: %w\nHint: check your connection or try again later with `leanproxy marketplace sync`", err)
+			return fmt.Errorf("registry feed: sync official MCP Registry: %w\nHint: check your connection or try again later with `leanproxy-mcp marketplace sync`", err)
 		}
 		for _, s := range servers {
 			all = append(all, mapOfficialServer(s))

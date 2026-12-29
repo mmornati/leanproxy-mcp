@@ -47,7 +47,7 @@ var statusFlags struct {
 
 func init() {
 	statusCmd.Flags().BoolVar(&statusFlags.watch, "watch", false, "Continuously update status every second")
-	statusCmd.Flags().BoolVar(&statusFlags.verbose, "verbose", false, "Show additional details (memory, request count, error rate)")
+	statusCmd.Flags().BoolVar(&statusFlags.verbose, "verbose", false, "Also show the last error of each server and, when status probes the servers itself, their uptime, requests, error rate, restarts and memory")
 	statusCmd.Flags().StringVar(&statusFlags.server, "server", "", "Filter by specific server name")
 	statusCmd.Flags().BoolVar(&statusFlags.jsonOut, "json", false, "Output in JSON format")
 	statusCmd.Flags().DurationVar(&statusFlags.interval, "interval", 1*time.Second, "Watch mode refresh interval")

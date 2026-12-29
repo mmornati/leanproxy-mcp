@@ -55,8 +55,12 @@ With the service installed ("leanproxy-mcp daemon install"), with
 --no-autostart or for a gateway on another machine, connect only relays.
 
 The gateway's URL comes from --url, else from the running gateway, else
-http://127.0.0.1:8765/mcp; a gateway started by connect listens there. The token comes from $LEANPROXY_SERVE_TOKEN,
-else from --token-file (default ~/.config/leanproxy/serve.token).`,
+http://127.0.0.1:8765/mcp; a gateway started by connect listens there. The
+token comes from $LEANPROXY_SERVE_TOKEN, else from --token-file (default
+~/.config/leanproxy/serve.token).
+
+--config is the config file of the gateway connect starts. A gateway that is
+already running keeps its own.`,
 	Args: cobra.NoArgs,
 	RunE: runConnect,
 }
@@ -118,30 +122,55 @@ func connectAutostart(noAutostart bool, endpoint string, serviceInstalled bool) 
 
 // newConnectStarter builds the starter of the gateway behind endpoint.
 // extraEnv is added to the gateway's environment.
-func newConnectStarter(endpoint, home string, idleExit time.Duration, dashboard string, extraEnv []string) (*gateway.Starter, error) {
+func newConnectStarter(endpoint, home string, idleExit time.Duration, dashboard, config string, extraEnv []string) (*gateway.Starter, error) {
 	if idleExit < 0 {
 		return nil, fmt.Errorf("--idle-exit must not be negative, got %s", idleExit)
 	}
+	spec, err := connectGatewaySpec(endpoint, home, dashboard, config)
+	if err != nil {
+		return nil, err
+	}
+	return &gateway.Starter{
+		Addr:      spec.HTTPAddr,
+		LockPath:  filepath.Join(filepath.Dir(spec.TokenFile), gateway.LockName),
+		LogFile:   spec.LogFile,
+		Timeout:   gateway.StartTimeout,
+		Poll:      gateway.StartPoll,
+		Reachable: gateway.TCPReachable,
+		Spawn:     func() (<-chan error, error) { return spawnGateway(spec, idleExit, extraEnv) },
+	}, nil
+}
+
+// connectGatewaySpec describes the gateway to start behind endpoint, with
+// the given config file ("" for the default one).
+func connectGatewaySpec(endpoint, home, dashboard, config string) (daemonSpec, error) {
 	u, err := url.Parse(endpoint)
 	if err != nil || u.Host == "" {
-		return nil, fmt.Errorf("cannot start a gateway for %q: not a URL", endpoint)
+		return daemonSpec{}, fmt.Errorf("cannot start a gateway for %q: not a URL", endpoint)
 	}
 	if err := checkLoopbackAddr("http", u.Host); err != nil {
-		return nil, err
+		return daemonSpec{}, err
 	}
 	if dashboard == "off" {
 		dashboard = ""
 	}
 	if dashboard != "" {
 		if err := checkLoopbackAddr("dashboard", dashboard); err != nil {
-			return nil, err
+			return daemonSpec{}, err
 		}
 	}
 	exe, err := os.Executable()
 	if err != nil {
-		return nil, fmt.Errorf("cannot locate the leanproxy-mcp executable: %w", err)
+		return daemonSpec{}, fmt.Errorf("cannot locate the leanproxy-mcp executable: %w", err)
 	}
-	spec := daemonSpec{
+	if config != "" {
+		// The gateway runs in another directory.
+		if config, err = filepath.Abs(config); err != nil {
+			return daemonSpec{}, fmt.Errorf("--config: %w", err)
+		}
+	}
+	return daemonSpec{
+		ConfigPath:    config,
 		Executable:    stableExecutable(exe, os.Args[0]),
 		HTTPAddr:      u.Host,
 		DashAddr:      dashboard,
@@ -150,15 +179,6 @@ func newConnectStarter(endpoint, home string, idleExit time.Duration, dashboard 
 		LogFile:       daemonLogFile(home),
 		LogLevel:      "info",
 		Home:          home,
-	}
-	return &gateway.Starter{
-		Addr:      u.Host,
-		LockPath:  filepath.Join(filepath.Dir(spec.TokenFile), gateway.LockName),
-		LogFile:   spec.LogFile,
-		Timeout:   gateway.StartTimeout,
-		Poll:      gateway.StartPoll,
-		Reachable: gateway.TCPReachable,
-		Spawn:     func() (<-chan error, error) { return spawnGateway(spec, idleExit, extraEnv) },
 	}, nil
 }
 
@@ -198,7 +218,7 @@ func runConnect(cmd *cobra.Command, args []string) error {
 			// would read the default file, so hand it over.
 			extraEnv = append(extraEnv, serveTokenEnv+"="+token)
 		}
-		starter, err := newConnectStarter(opts.URL, home, connectFlags.idleExit, connectFlags.dashboard, extraEnv)
+		starter, err := newConnectStarter(opts.URL, home, connectFlags.idleExit, connectFlags.dashboard, GlobalConfigPath, extraEnv)
 		if err != nil {
 			return err
 		}

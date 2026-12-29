@@ -169,6 +169,9 @@ func runPolicyCheck(w io.Writer, cfg *migrate.Config, e *policy.Engine, ref stri
 			servers = append(servers, s.Name)
 		}
 	}
+	if len(servers) == 0 {
+		return fmt.Errorf("no servers configured: %q cannot be checked", ref)
+	}
 	server, tool, err := mcp.SplitToolName(ref, servers)
 	if err != nil {
 		return fmt.Errorf("%q does not name a tool of a configured server (%s): expected <server>.<tool>", ref, strings.Join(servers, ", "))

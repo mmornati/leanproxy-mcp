@@ -35,7 +35,7 @@ func TestConnectAutostart(t *testing.T) {
 
 func TestNewConnectStarter(t *testing.T) {
 	home := t.TempDir()
-	s, err := newConnectStarter("http://127.0.0.1:8765/mcp", home, time.Minute, "off", nil)
+	s, err := newConnectStarter("http://127.0.0.1:8765/mcp", home, time.Minute, "off", "", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -51,7 +51,7 @@ func TestNewConnectStarter(t *testing.T) {
 		"a negative idle time":         {endpoint: "http://127.0.0.1:8765/mcp", dashboard: "off", idle: -time.Second},
 		"not a URL":                    {endpoint: "127.0.0.1:8765", dashboard: "off"},
 	} {
-		if _, err := newConnectStarter(tt.endpoint, home, tt.idle, tt.dashboard, nil); err == nil {
+		if _, err := newConnectStarter(tt.endpoint, home, tt.idle, tt.dashboard, "", nil); err == nil {
 			t.Errorf("%s was accepted", name)
 		}
 	}

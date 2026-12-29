@@ -254,7 +254,7 @@ type ServerConfig struct {
 	// Each uri must be a file:// URI.
 	Roots []RootConfig `yaml:"roots,omitempty"`
 	// InstalledFrom records provenance when this server was written by
-	// `leanproxy add`/`marketplace update` (issue #313): which registry
+	// `leanproxy-mcp add`/`marketplace update` (issue #313): which registry
 	// source it came from, its name there, the exact version pinned, and
 	// when. Absent for hand-written or migrated entries.
 	InstalledFrom *InstalledFromConfig `yaml:"installed_from,omitempty"`
@@ -465,8 +465,8 @@ func (r *RegistrySettings) Validate() error {
 
 // SecurityConfig is the `security:` block.
 type SecurityConfig struct {
-	// ToolPinning pins upstream tool definitions and reports or blocks
-	// drift (off | warn | block; warn by default).
+	// ToolPinning pins upstream tool definitions and reports or withholds
+	// drift (off | audit | warn | block; warn by default).
 	ToolPinning *toolpin.Config `yaml:"tool_pinning,omitempty"`
 }
 
@@ -895,7 +895,7 @@ func loadConfig(_ context.Context, path string, warn bool) (*Config, error) {
 	return &cfg, nil
 }
 
-// warnDeprecatedConfigKeys detects config keys that leanproxy.yaml used to
+// warnDeprecatedConfigKeys detects config keys that the config file used to
 // support but no longer acts on, and logs one warning per key found so
 // existing configs keep loading instead of failing outright (issue #303).
 // It re-parses the raw YAML into an untyped map because the typed Config

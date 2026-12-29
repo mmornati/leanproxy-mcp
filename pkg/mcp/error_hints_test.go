@@ -20,7 +20,7 @@ func TestEnrichError(t *testing.T) {
 		{
 			name:          "server not running",
 			original:      "server github is not running (state: stopped)",
-			wantContains:  "Run 'leanproxy server start",
+			wantContains:  "leanproxy-mcp server enable",
 			wantHintEmoji: true,
 		},
 		{

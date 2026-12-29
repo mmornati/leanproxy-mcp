@@ -37,10 +37,11 @@ var marketplaceSyncCmd = &cobra.Command{
 	Use:   "sync",
 	Short: "Fetch and cache the MCP Registry index",
 	Long: `Download the latest MCP Registry server index and store it locally.
-The cached index is used by marketplace commands and kept up-to-date via periodic refresh.
+The other marketplace commands and "add" read this copy. It is only refreshed
+when you run this command again.
 
 Usage:
-  leanproxy marketplace sync`,
+  leanproxy-mcp marketplace sync`,
 	Args: cobra.NoArgs,
 	RunE: runMarketplaceSync,
 }

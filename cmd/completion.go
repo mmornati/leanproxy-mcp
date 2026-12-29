@@ -86,7 +86,7 @@ func completeConfigPath(prefix string) []string {
 	var completions []string
 	candidates := []string{
 		"/etc/leanproxy/leanproxy_servers.yaml",
-		paths.StateDir(os.Getenv("HOME"), "leanproxy_servers.yaml"),
+		paths.ConfigFileIn(os.Getenv("HOME")),
 		"./leanproxy_servers.yaml",
 		"./config.yaml",
 		"./config.yml",

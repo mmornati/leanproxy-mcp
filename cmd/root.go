@@ -12,15 +12,18 @@ import (
 
 var RootCmd = &cobra.Command{
 	Use:   "leanproxy-mcp",
-	Short: "LeanProxy MCP - A JSON-RPC streaming proxy with token validation",
-	Long: `LeanProxy MCP provides secure JSON-RPC streaming proxy capabilities
-with token validation, MCP server registry, and configurable redaction.
+	Short: "LeanProxy MCP - one MCP server in front of all your MCP servers",
+	Long: `LeanProxy MCP aggregates your MCP servers behind one, to spend fewer tokens on
+tool definitions and results and to keep secrets and untrusted tools in check.
 
-Features:
-  - JSON-RPC streaming proxy
-  - Token validation and authentication
-  - MCP server registry management
-  - Configurable redaction patterns
+An MCP client reaches it in one of these ways:
+  - "leanproxy-mcp connect": the client's stdio command; relays to one gateway
+    shared by every client, started on demand
+  - "leanproxy-mcp server run --http ADDR": the shared gateway itself
+  - "leanproxy-mcp server run --stdio": a proxy of its own for one client
+
+It also redacts secrets, applies a per-tool policy, pins tool definitions,
+caches and trims results, and installs servers from the MCP Registry.
 
 For full documentation, see: https://github.com/mmornati/leanproxy-mcp#readme`,
 	SilenceUsage: true,

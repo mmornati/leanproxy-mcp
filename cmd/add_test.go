@@ -269,8 +269,8 @@ func TestRunAdd_UnknownServerWithSuggestion(t *testing.T) {
 	if !strings.Contains(err.Error(), "unknown server") {
 		t.Errorf("error = %v, expected 'unknown server' mention", err)
 	}
-	if !strings.Contains(stderr.String(), "leanproxy add github") {
-		t.Errorf("stderr should suggest 'leanproxy add github', got %q", stderr.String())
+	if !strings.Contains(stderr.String(), "leanproxy-mcp add github") {
+		t.Errorf("stderr should suggest 'leanproxy-mcp add github', got %q", stderr.String())
 	}
 }
 

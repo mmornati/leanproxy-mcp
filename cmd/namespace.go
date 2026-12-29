@@ -165,7 +165,7 @@ func runNamespaceAdd(cmd *cobra.Command, args []string) error {
 		fmt.Printf("  Description: %s\n", desc)
 	}
 
-	fmt.Println("\nNote: Namespace configuration should be added to leanproxy.yaml")
+	fmt.Printf("\nNote: nothing was written. Add the namespace to %s yourself,\nthen list it with `leanproxy-mcp namespace list --config <that file>`.\n", userConfigPath())
 	fmt.Println("Example configuration:")
 	fmt.Println("  namespaces:")
 	fmt.Println("    " + nsName + ":")
@@ -190,7 +190,7 @@ func runNamespaceAssign(cmd *cobra.Command, args []string) error {
 	serverID := args[1]
 
 	fmt.Printf("Assigning server '%s' to namespace '%s'\n", serverID, nsName)
-	fmt.Println("\nNote: This operation requires updating leanproxy.yaml")
+	fmt.Printf("\nNote: nothing was written. Edit %s yourself:\n", userConfigPath())
 	fmt.Printf("Add '%s' to the '%s' namespace servers list.\n", serverID, nsName)
 
 	return nil

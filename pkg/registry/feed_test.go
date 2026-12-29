@@ -121,7 +121,7 @@ func TestFeedFetcher_StaleCacheNotice(t *testing.T) {
 	if notice == "" {
 		t.Fatal("CacheStaleInfo() returned empty for stale cache")
 	}
-	if !strings.Contains(notice, "leanproxy marketplace sync") {
+	if !strings.Contains(notice, "leanproxy-mcp marketplace sync") {
 		t.Errorf("notice should suggest sync command, got: %s", notice)
 	}
 	if !strings.Contains(notice, "48") {
@@ -318,7 +318,7 @@ func TestFeedFetcher_CacheStaleInfo_CorruptFile(t *testing.T) {
 	if notice == "" {
 		t.Fatal("expected a notice for corrupt cache")
 	}
-	if !strings.Contains(notice, "leanproxy marketplace sync") {
+	if !strings.Contains(notice, "leanproxy-mcp marketplace sync") {
 		t.Errorf("expected notice to suggest sync, got: %q", notice)
 	}
 }
