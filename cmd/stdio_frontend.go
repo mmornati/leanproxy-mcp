@@ -569,6 +569,20 @@ func (f *stdioFrontend) write(resp *mcp.Response) {
 	writeStdioResponse(f.w, resp)
 }
 
+// writeJSONLine writes data followed by a newline, without the string(data)
+// copy fmt.Fprintln would make. A write error is logged, not returned: the
+// caller already committed to answering and there is nothing more useful
+// to do with it here.
+func writeJSONLine(writer *bufio.Writer, data []byte) {
+	if _, err := writer.Write(data); err != nil {
+		slog.Warn("failed to write response", "error", err)
+		return
+	}
+	if err := writer.WriteByte('\n'); err != nil {
+		slog.Warn("failed to write response", "error", err)
+	}
+}
+
 // writeNotification writes one server-to-client notification, serialized
 // with the responses.
 func (f *stdioFrontend) writeNotification(method string, params json.RawMessage) {

@@ -21,7 +21,7 @@ var validatePatternsCmd = &cobra.Command{
 	Short: "Validate custom redaction patterns from config",
 	RunE: func(cmd *cobra.Command, args []string) error {
 		// Read the same leanproxy.yaml the server loads, so the `bouncer:`
-		// block validated here is exactly what `serve` will apply.
+		// block validated here is exactly what `server run` will apply.
 		full, err := migrate.LoadConfig(cmd.Context(), bouncerConfigPath)
 		if err != nil {
 			if errors.Is(err, migrate.ErrConfigNotFound) {
@@ -38,9 +38,6 @@ var validatePatternsCmd = &cobra.Command{
 		}
 		if !cfg.IsEnabled() {
 			fmt.Fprintln(cmd.OutOrStdout(), "Warning: bouncer.enabled is false; secret redaction is OFF")
-		}
-		if cfg.ShouldAlwaysCallSidecar() {
-			fmt.Fprintln(cmd.OutOrStdout(), "Note: bouncer.sidecar_always_call is true; the sidecar LLM will run on every request")
 		}
 		if cfg.EntropyEnabled() {
 			fmt.Fprintln(cmd.OutOrStdout(), "Note: bouncer.entropy_detection is true; the high-entropy detector is on")

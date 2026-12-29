@@ -16,25 +16,6 @@ import (
 
 // helper.go — utilities shared across story-specific *_test.go files.
 
-func writeSimpleConfig(t *testing.T, dir string) string {
-	t.Helper()
-	path := filepath.Join(dir, "leanproxy_servers.yaml")
-	content := `version: "1.0"
-servers:
-  - name: echo
-    transport: stdio
-    enabled: true
-    stdio:
-      command: /bin/echo
-      args: ["hello"]
-      env: []
-`
-	if err := os.WriteFile(path, []byte(content), 0644); err != nil {
-		t.Fatalf("failed to write config: %v", err)
-	}
-	return path
-}
-
 // freePort asks the OS for a free TCP port. Used by HTTP-endpoint tests so we
 // don't fight for a fixed port across parallel test runs.
 func freePort(t *testing.T) int {
@@ -55,51 +36,10 @@ func writeFile(t *testing.T, path, content string) {
 	}
 }
 
-// startServe launches the binary as a background `serve` process, captures
-// the PID into pidFile, and redirects stdout/stderr to logFile. The caller is
-// responsible for invoking stopServe via t.Cleanup / defer.
-func startServe(t *testing.T, args []string, pidFile, logFile string) error {
-	t.Helper()
-	wd, _ := os.Getwd()
-	binaryPath := filepath.Join(wd, "leanproxy-mcp")
-	if _, err := os.Stat(binaryPath); err != nil {
-		return fmt.Errorf("binary not found at %s", binaryPath)
-	}
-
-	logFh, err := os.Create(logFile)
-	if err != nil {
-		return fmt.Errorf("failed to create log file: %w", err)
-	}
-
-	fullArgs := append([]string{"serve"}, args...)
-	cmd := exec.Command(binaryPath, fullArgs...)
-	cmd.Stdout = logFh
-	cmd.Stderr = logFh
-	cmd.Dir = wd
-	cmd.Env = append(os.Environ(), "LEANPROXY_CONFIG="+findFirstArg(args, "--config"))
-
-	if err := cmd.Start(); err != nil {
-		logFh.Close()
-		return fmt.Errorf("failed to start serve: %w", err)
-	}
-
-	if err := os.WriteFile(pidFile, []byte(fmt.Sprintf("%d", cmd.Process.Pid)), 0644); err != nil {
-		logFh.Close()
-		return fmt.Errorf("failed to write pidfile: %w", err)
-	}
-
-	go func() {
-		_ = cmd.Wait()
-		logFh.Close()
-	}()
-
-	return nil
-}
-
 // runBinaryWithTimeout runs the binary with a hard timeout. If the timeout
 // elapses before the process exits, the process is killed. Used for tests that
-// need to assert CLI flag acceptance (e.g. serve --cache-strategy=X) without
-// waiting for the serve process to start its long-running HTTP listeners.
+// need to assert CLI flag acceptance (or a refusal to start) without
+// waiting on long-running HTTP listeners.
 func runBinaryWithTimeout(args []string, timeout time.Duration) (string, string, int) {
 	wd, _ := os.Getwd()
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
@@ -124,19 +64,9 @@ func runBinaryWithTimeout(args []string, timeout time.Duration) (string, string,
 	return stdout.String(), stderr.String(), exitCode
 }
 
-// findFirstArg returns the value following --flag in args, or "" if absent.
-func findFirstArg(args []string, flag string) string {
-	for i, a := range args {
-		if a == flag && i+1 < len(args) {
-			return args[i+1]
-		}
-	}
-	return ""
-}
-
 // waitForHTTP polls url until it returns 2xx or timeout elapses, returning
 // the response and body. This is more resilient than a single GET because
-// serve takes a moment to bind its dashboard/metrics listener.
+// the proxy takes a moment to bind its dashboard/metrics listener.
 func waitForHTTP(t *testing.T, url string, timeout time.Duration) (*http.Response, string) {
 	t.Helper()
 	deadline := time.Now().Add(timeout)
@@ -157,4 +87,23 @@ func waitForHTTP(t *testing.T, url string, timeout time.Duration) (*http.Respons
 	}
 	t.Fatalf("timed out waiting for %s after %s: %v", url, timeout, lastErr)
 	return nil, ""
+}
+
+// startGateway starts the pre-built binary as `server run --http` with extra
+// arguments, on a free port, and stops it when the test ends.
+func startGateway(t *testing.T, configPath string, extra ...string) *httpProxy {
+	t.Helper()
+	wd, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return startHTTPProxy(t, filepath.Join(wd, "leanproxy-mcp"), configPath, nil, extra...)
+}
+
+func mapKeys(m map[string]interface{}) []string {
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	return keys
 }

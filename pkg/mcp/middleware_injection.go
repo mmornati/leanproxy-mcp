@@ -484,7 +484,7 @@ func responseKind(req *Request) scanKind {
 	if strings.Contains(req.Method, "/") {
 		return scanNone
 	}
-	// serve's namespaced tool methods ("server.tool").
+	// Legacy namespaced tool methods ("server.tool").
 	return scanTool
 }
 

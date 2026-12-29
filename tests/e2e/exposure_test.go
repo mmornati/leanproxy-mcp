@@ -1,27 +1,23 @@
 package e2e
 
 import (
-	"bufio"
 	"encoding/json"
 	"fmt"
 	"io"
-	"net"
 	"net/http"
 	"net/http/httptest"
-	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
 	"strings"
 	"sync"
-	"syscall"
 	"testing"
 	"time"
 )
 
 // End-to-end coverage for the exposure modes (#322): the real binary, in
-// front of testdata/pinmcp, through `server run --stdio`, `server run
-// --http` and `serve`. A client that says it is Claude Code gets every
+// front of testdata/pinmcp, through `server run --stdio` and
+// `server run --http`. A client that says it is Claude Code gets every
 // upstream tool listed as <server>__<tool> (passthrough), and every
 // security layer still applies to what it sees and calls:
 //
@@ -420,26 +416,6 @@ func TestExposure_Passthrough_StreamableHTTP(t *testing.T) {
 	}
 }
 
-func TestExposure_Passthrough_Serve(t *testing.T) {
-	e := newPinEnv(t, "exv")
-	writeExposureUpstream(e)
-	dial := startServeEnv(t, e.proxyBin, e.exposureConfig(""), append(e.env(), "HOME="+t.TempDir()))
-	c := dial()
-	res := exposureInit(t, c, "claude-code")
-	if !strings.Contains(string(res["capabilities"]), `"tools":{"listChanged":true}`) {
-		t.Fatalf("passthrough must advertise tools.listChanged: %s", res["capabilities"])
-	}
-	exposureScenario(t, e, c)
-
-	// A router session keeps serve's own gateway: no tools/list, as
-	// before #322.
-	other := dial()
-	exposureInit(t, other, "some-ide")
-	if m := other.call("tools/list", nil); m.Error == nil || m.Error.Code != -32601 {
-		t.Fatalf("serve router tools/list: %s", m.raw)
-	}
-}
-
 // TestExposure_RouterUnchangedAndForcedHybrid_Stdio: an unknown client
 // gets the router exactly as before; --exposure hybrid lists the upstream
 // tools plus search_tools, whose results name the tools as listed.
@@ -484,60 +460,5 @@ func TestExposure_InvalidFlagAndConfigRejected(t *testing.T) {
 	out, err = exec.Command(e.proxyBin, "server", "run", "--stdio", "--config", e.exposureConfig("exposure:\n  mode: direct\n")).CombinedOutput()
 	if err == nil || !strings.Contains(string(out), "exposure.mode") {
 		t.Fatalf("invalid exposure.mode accepted: %v\n%s", err, out)
-	}
-}
-
-// startServeEnv starts `serve` with extra environment variables and
-// returns a function that opens an authenticated connection.
-func startServeEnv(t *testing.T, proxyBin, cfg string, env []string) func() *protoClient {
-	t.Helper()
-	addr := fmt.Sprintf("127.0.0.1:%d", freePort(t))
-	logs := &syncBuffer{}
-	cmd := exec.Command(proxyBin, "serve", "--config", cfg, "--listen", addr, "--metrics-bind", "off", "--dashboard-bind", "off")
-	cmd.Env = append(os.Environ(), env...)
-	cmd.Stdout, cmd.Stderr = logs, logs
-	if err := cmd.Start(); err != nil {
-		t.Fatalf("start serve: %v", err)
-	}
-	t.Cleanup(func() {
-		_ = cmd.Process.Signal(syscall.SIGTERM)
-		done := make(chan struct{})
-		go func() { _ = cmd.Wait(); close(done) }()
-		select {
-		case <-done:
-		case <-time.After(15 * time.Second):
-			_ = cmd.Process.Kill()
-			<-done
-		}
-		if t.Failed() {
-			t.Logf("serve logs:\n%s", logs.String())
-		}
-	})
-	waitForPort(t, addr)
-	return func() *protoClient {
-		conn, err := net.DialTimeout("tcp", addr, 5*time.Second)
-		if err != nil {
-			t.Fatal(err)
-		}
-		t.Cleanup(func() { _ = conn.Close() })
-		if _, err := conn.Write(serveAuthLine()); err != nil {
-			t.Fatal(err)
-		}
-		r := bufio.NewReader(conn)
-		return &protoClient{
-			t: t,
-			send: func(b []byte) error {
-				_, err := conn.Write(b)
-				return err
-			},
-			next: func(d time.Duration) (string, bool) {
-				_ = conn.SetReadDeadline(time.Now().Add(d))
-				line, err := r.ReadString('\n')
-				if err != nil {
-					return "", false
-				}
-				return strings.TrimRight(line, "\n"), true
-			},
-		}
 	}
 }

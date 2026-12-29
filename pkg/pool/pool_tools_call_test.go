@@ -13,7 +13,6 @@ import (
 	"github.com/mark3labs/mcp-go/mcp"
 	"github.com/mark3labs/mcp-go/server"
 	"github.com/mmornati/leanproxy-mcp/pkg/migrate"
-	"github.com/mmornati/leanproxy-mcp/pkg/proxy"
 )
 
 // fakeMCPBackend builds an in-process mcp-go server exposing `echo` and `add`
@@ -45,7 +44,7 @@ func fakeMCPBackend(sse bool) http.Handler {
 // need; both HTTPClientPool and SSEPool satisfy it.
 type envelopePool interface {
 	StartServer(ctx context.Context, config *migrate.ServerConfig) error
-	SendRequest(ctx context.Context, serverName string, req *proxy.JSONRPCRequest, timeout time.Duration) (*proxy.JSONRPCResponse, error)
+	SendRequestToServer(ctx context.Context, name, method string, params json.RawMessage, timeout time.Duration) (*Response, error)
 	Close() error
 }
 
@@ -57,8 +56,8 @@ func newEnvelopePool(sse bool) envelopePool {
 }
 
 // TestPoolSendRequest_ToolsCallEnvelope is the regression test for issue #281:
-// serve mode now routes backend calls as `tools/call` envelopes, so the HTTP
-// and SSE pool SendRequest entry points must parse the envelope instead of
+// backend calls are routed as `tools/call` envelopes, so the HTTP and SSE pool
+// entry points must parse the envelope instead of
 // invoking a tool literally named "tools/call". Before the fix, the backend
 // would return "tool not found: tools/call".
 func TestPoolSendRequest_ToolsCallEnvelope(t *testing.T) {
@@ -96,12 +95,7 @@ func TestPoolSendRequest_ToolsCallEnvelope(t *testing.T) {
 
 			// The tool named in the envelope must be the one executed, not
 			// the literal method "tools/call".
-			resp, err := pool.SendRequest(ctx, "srv", &proxy.JSONRPCRequest{
-				JSONRPC: "2.0",
-				Method:  "tools/call",
-				Params:  json.RawMessage(`{"name":"echo","arguments":{"message":"hi"}}`),
-				ID:      1,
-			}, 10*time.Second)
+			resp, err := pool.SendRequestToServer(ctx, "srv", "tools/call", json.RawMessage(`{"name":"echo","arguments":{"message":"hi"}}`), 10*time.Second)
 			if err != nil {
 				t.Fatalf("tools/call envelope rejected: %v", err)
 			}
@@ -113,12 +107,7 @@ func TestPoolSendRequest_ToolsCallEnvelope(t *testing.T) {
 			}
 
 			// Numeric arguments flow through the envelope untouched.
-			resp, err = pool.SendRequest(ctx, "srv", &proxy.JSONRPCRequest{
-				JSONRPC: "2.0",
-				Method:  "tools/call",
-				Params:  json.RawMessage(`{"name":"add","arguments":{"a":2,"b":3}}`),
-				ID:      2,
-			}, 10*time.Second)
+			resp, err = pool.SendRequestToServer(ctx, "srv", "tools/call", json.RawMessage(`{"name":"add","arguments":{"a":2,"b":3}}`), 10*time.Second)
 			if err != nil {
 				t.Fatalf("tools/call add rejected: %v", err)
 			}
@@ -128,12 +117,7 @@ func TestPoolSendRequest_ToolsCallEnvelope(t *testing.T) {
 
 			// Malformed envelope params are a client error, not a mystery
 			// tool call.
-			if _, err := pool.SendRequest(ctx, "srv", &proxy.JSONRPCRequest{
-				JSONRPC: "2.0",
-				Method:  "tools/call",
-				Params:  json.RawMessage(`not json`),
-				ID:      3,
-			}, 10*time.Second); err == nil {
+			if _, err := pool.SendRequestToServer(ctx, "srv", "tools/call", json.RawMessage(`not json`), 10*time.Second); err == nil {
 				t.Fatal("expected error for malformed tools/call params")
 			}
 		})

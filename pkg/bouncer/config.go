@@ -1,13 +1,8 @@
 package bouncer
 
 import (
-	"fmt"
-	"io"
 	"log/slog"
-	"os"
 	"regexp"
-
-	"gopkg.in/yaml.v3"
 )
 
 // Config defines the bouncer configuration, including whether the bouncer
@@ -20,12 +15,6 @@ type Config struct {
 	// accepted as an alias for older configs. Both lists are compiled.
 	Patterns       []PatternDef `yaml:"patterns,omitempty"`
 	CustomPatterns []PatternDef `yaml:"custom_patterns,omitempty"`
-	// SidecarAlwaysCall opts in to the per-request sidecar LLM behavior
-	// introduced (and then reverted) around #274. When false (the default),
-	// the sidecar is consulted only when the regex layer matched zero
-	// secrets, which keeps the per-request cost to one regex pass for the
-	// common case.
-	SidecarAlwaysCall *bool `yaml:"sidecar_always_call,omitempty"`
 	// EntropyDetection enables the generic high-entropy detector (off by
 	// default): long random-looking tokens next to a key-like word (key,
 	// secret, token, password) are redacted even when no pattern
@@ -70,16 +59,6 @@ func (c *Config) IsEnabled() bool {
 	return *c.Enabled
 }
 
-// ShouldAlwaysCallSidecar reports whether the sidecar LLM must run on every
-// request, even when the regex layer already matched a secret. Defaults to
-// false (the regex-cleaned payload is forwarded without the LLM round-trip).
-func (c *Config) ShouldAlwaysCallSidecar() bool {
-	if c == nil || c.SidecarAlwaysCall == nil {
-		return false
-	}
-	return *c.SidecarAlwaysCall
-}
-
 // AllPatternDefs returns the documented and legacy custom pattern lists in a
 // single slice (Patterns followed by CustomPatterns). Exported so external
 // packages (e.g. migrate.Config.Validate) can walk the configured patterns
@@ -107,15 +86,6 @@ type LoadedPatterns struct {
 	BuiltIn []SecretPattern
 	Custom  []SecretPattern
 	All     []*regexp.Regexp
-}
-
-// LoadConfig reads and parses a bouncer YAML configuration from the provided reader.
-func LoadConfig(r io.Reader) (*Config, error) {
-	var cfg Config
-	if err := yaml.NewDecoder(r).Decode(&cfg); err != nil {
-		return nil, fmt.Errorf("bouncer config: %w", err)
-	}
-	return &cfg, nil
 }
 
 // CompilePatterns compiles built-in and custom patterns into a LoadedPatterns struct.
@@ -150,14 +120,4 @@ func (c *Config) CompilePatterns() (*LoadedPatterns, error) {
 		"total_count", len(loaded.All))
 
 	return loaded, nil
-}
-
-// LoadConfigFile reads and parses a bouncer YAML configuration from the given file path.
-func LoadConfigFile(path string) (*Config, error) {
-	r, err := os.Open(path) // #nosec G304 -- config path provided by user
-	if err != nil {
-		return nil, fmt.Errorf("bouncer config file: %w", err)
-	}
-	defer r.Close()
-	return LoadConfig(r)
 }

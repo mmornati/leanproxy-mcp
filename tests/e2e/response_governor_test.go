@@ -1,22 +1,19 @@
 package e2e
 
 import (
-	"bufio"
 	"encoding/json"
 	"fmt"
-	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
-	"syscall"
 	"testing"
 	"time"
 )
 
 // End-to-end coverage for issue #319 (response token governor): the real
 // binary, with a fake upstream returning huge results, through all three
-// front ends (`server run --stdio`, `server run --http`, `serve`):
+// front ends (`server run --stdio`, `server run --http`):
 //
 //   - a 200 KB text result comes back within max_tokens with head, tail,
 //     marker and (2025-06-18) a resource_link; read_result pages through
@@ -120,18 +117,6 @@ func govViaInvoke(c *protoClient, server, tool string) protoMsg {
 	return c.call("tools/call", viaInvokeTool(server, tool))
 }
 
-// serve: the namespaced tool, retried until the router knows it.
-func govViaNamespaced(c *protoClient, server, tool string) protoMsg {
-	deadline := time.Now().Add(20 * time.Second)
-	for {
-		m := c.call("tools/call", viaNamespacedTool(server, tool))
-		if m.Error == nil || time.Now().After(deadline) {
-			return m
-		}
-		time.Sleep(200 * time.Millisecond)
-	}
-}
-
 func govTokens(r govToolResult) int {
 	n := 0
 	for _, c := range r.Content {
@@ -180,16 +165,13 @@ func readAllPages(t *testing.T, c *protoClient, id string) string {
 // negotiated 2025-06-18) and checks isolation against other (a second
 // session on the same proxy, or nil for stdio, which has one session per
 // process).
-func governorScenario(t *testing.T, c, other *protoClient, call governorFrontEnd, listsTools bool) {
+func governorScenario(t *testing.T, c, other *protoClient, call governorFrontEnd) {
 	t.Helper()
 	secret := "ghp_" + strings.Repeat("a1B2", 9)
 
-	// tools/list advertises read_result. (serve's gateway has no tools/list
-	// of its own: it answers method not found, before and after #319.)
-	if listsTools {
-		if tl := c.call("tools/list", nil); !strings.Contains(tl.raw, `"name":"read_result"`) {
-			t.Fatalf("tools/list lacks read_result: %.500s", tl.raw)
-		}
+	// tools/list advertises read_result.
+	if tl := c.call("tools/list", nil); !strings.Contains(tl.raw, `"name":"read_result"`) {
+		t.Fatalf("tools/list lacks read_result: %.500s", tl.raw)
 	}
 
 	// Reference: the same result, passthrough (redacted, not shortened).
@@ -302,7 +284,7 @@ func TestResponseGovernor_Stdio(t *testing.T) {
 	if !strings.Contains(string(res["capabilities"]), `"resources"`) {
 		t.Fatalf("initialize does not advertise resources: %s", res["capabilities"])
 	}
-	governorScenario(t, c, nil, govViaInvoke, true)
+	governorScenario(t, c, nil, govViaInvoke)
 }
 
 func TestResponseGovernor_StdioLegacyProtocol(t *testing.T) {
@@ -386,59 +368,5 @@ func TestResponseGovernor_StreamableHTTP(t *testing.T) {
 	_, other := newHTTPProto(t, p.url)
 	protoInitialize(t, c, "2025-06-18")
 	protoInitialize(t, other, "2025-06-18")
-	governorScenario(t, c, other, govViaInvoke, true)
-}
-
-func TestResponseGovernor_Serve(t *testing.T) {
-	proxyBin, bigBin := buildGovernorBinaries(t)
-	cfg := writeGovernorConfig(t, bigBin, governorOn)
-	addr := fmt.Sprintf("127.0.0.1:%d", freePort(t))
-	logs := &syncBuffer{}
-	cmd := exec.Command(proxyBin, "serve", "--config", cfg, "--listen", addr, "--metrics-bind", "off", "--dashboard-bind", "off")
-	cmd.Env = append(os.Environ(), "HOME="+t.TempDir())
-	cmd.Stdout, cmd.Stderr = logs, logs
-	if err := cmd.Start(); err != nil {
-		t.Fatalf("start serve: %v", err)
-	}
-	t.Cleanup(func() {
-		_ = cmd.Process.Signal(syscall.SIGTERM)
-		done := make(chan struct{})
-		go func() { _ = cmd.Wait(); close(done) }()
-		select {
-		case <-done:
-		case <-time.After(15 * time.Second):
-			_ = cmd.Process.Kill()
-			<-done
-		}
-		if t.Failed() {
-			t.Logf("serve logs:\n%s", logs.String())
-		}
-	})
-	waitForPort(t, addr)
-	dial := func() *protoClient {
-		conn, err := net.DialTimeout("tcp", addr, 5*time.Second)
-		if err != nil {
-			t.Fatal(err)
-		}
-		t.Cleanup(func() { _ = conn.Close() })
-		if _, err := conn.Write(serveAuthLine()); err != nil {
-			t.Fatal(err)
-		}
-		r := bufio.NewReaderSize(conn, 1<<20)
-		return &protoClient{t: t,
-			send: func(b []byte) error { _, err := conn.Write(b); return err },
-			next: func(d time.Duration) (string, bool) {
-				_ = conn.SetReadDeadline(time.Now().Add(d))
-				line, err := r.ReadString('\n')
-				if err != nil {
-					return "", false
-				}
-				return strings.TrimRight(line, "\n"), true
-			},
-		}
-	}
-	c, other := dial(), dial()
-	protoInitialize(t, c, "2025-06-18")
-	protoInitialize(t, other, "2025-06-18")
-	governorScenario(t, c, other, govViaNamespaced, false)
+	governorScenario(t, c, other, govViaInvoke)
 }

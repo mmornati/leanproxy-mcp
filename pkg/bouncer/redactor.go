@@ -3,8 +3,6 @@ package bouncer
 import (
 	"bufio"
 	"bytes"
-	"context"
-	"encoding/json"
 	"fmt"
 	"io"
 	"log/slog"
@@ -43,7 +41,7 @@ const maxPendingMatch = 64 * 1024
 const maxCarryWithoutMatch = 4 * maxPendingMatch
 
 // rescanInterval is how many new bytes of carry may arrive before we
-// re-run findSpans. The interval is the maximum length any built-in
+// re-run findSpansInto. The interval is the maximum length any built-in
 // pattern can match; scanning more often than that would re-do work
 // without changing the result, scanning less often risks missing a
 // secret whose regex only completes after a long prefix has accumulated.
@@ -93,10 +91,6 @@ type Redactor struct {
 // prefiltered on their literal prefix when they have one.
 func NewRedactor(patterns []*regexp.Regexp) *Redactor {
 	return NewRedactorWithOptions(patterns, RedactorOptions{})
-}
-
-func NewRedactorWithAlerts(patterns []*regexp.Regexp, alertManager *AlertManager) *Redactor {
-	return NewRedactorWithOptions(patterns, RedactorOptions{Alerts: alertManager})
 }
 
 // NewRedactorWithOptions builds a redactor for patterns with opts.
@@ -213,7 +207,7 @@ func acquireCarryBuf() []byte {
 
 // releaseCarryBuf zeroes the underlying array of b and returns it to the
 // pool. The carry buffer holds raw secret bytes between the moment they
-// are read and the moment findSpans/applySpans process them; zeroing here
+// are read and the moment findSpansInto/applySpans process them; zeroing here
 // is what stops a previous request's secrets from being reused by another
 // goroutine that pulls the same buffer. Uses constantTimeZero (the same
 // primitive buffer_pool.go uses for the read buffer) so the scrub matches
@@ -245,19 +239,10 @@ func releaseOutBuf(b []byte) {
 	outBufPool.Put(&b)
 }
 
-// findSpans returns the merged, ordered set of byte ranges matched by any
-// pattern. Overlapping or adjacent matches from different patterns are
-// coalesced so each byte of input is redacted at most once.
-//
-// Allocates a fresh slice; callers that operate in a hot loop (RedactStream)
-// should use findSpansInto with a pooled buffer instead.
-func (r *Redactor) findSpans(data []byte) []span {
-	return r.findSpansInto(data, nil)
-}
-
 // findSpansInto appends the merged, ordered set of byte ranges matched by
-// any pattern into dst. The returned slice aliases into dst, so callers
-// must not retain the result past the next findSpansInto call. The result
+// any pattern into dst. Overlapping or adjacent matches from different
+// patterns are coalesced so each byte of input is redacted at most once.
+// The returned slice aliases into dst, so callers must not retain the result past the next findSpansInto call. The result
 // is always dst (with len 0 when no spans were found) so the caller can
 // safely re-pass the same dst on the next call without first reassigning
 // it from the return value.
@@ -393,7 +378,7 @@ func (r *Redactor) RedactStream(reader io.Reader, writer io.Writer, meta ...*Red
 	// Pooled scratch buffers; each is zeroed (or, for spans, truncated) on
 	// release so secrets do not survive across requests. The spans buffer
 	// is reused across every scan inside this call — the central win of
-	// issue #277: pre-fix, findSpans allocated a fresh slice every scan
+	// issue #277: pre-fix, the scan allocated a fresh slice every scan
 	// (≈190 scans for a 1 MB stream at default thresholds).
 	carry := acquireCarryBuf()
 	defer releaseCarryBuf(carry)
@@ -410,7 +395,7 @@ func (r *Redactor) RedactStream(reader io.Reader, writer io.Writer, meta ...*Red
 	emptyReads := 0
 
 	// Tracks the length of carry at the most recent scan, so we can avoid
-	// re-running findSpans on every iteration when the regex has nothing
+	// re-running findSpansInto on every iteration when the regex has nothing
 	// new to evaluate. The full carry is re-scanned only after it grows
 	// by rescanInterval bytes (or at EOF). Without this throttle, a slow
 	// trickle of small reads would re-scan the entire carry on every
@@ -619,82 +604,6 @@ func (r *Redactor) redactPayload(data []byte) (out []byte, count int, lossless b
 	}
 	out, count = r.RedactBytes(data)
 	return out, count, false
-}
-
-func NewRedactorFromLoaded(loaded *LoadedPatterns) *Redactor {
-	return NewRedactor(loaded.All)
-}
-
-type SidecarClient interface {
-	Redact(ctx context.Context, content string) string
-	FallbackCount() int64
-	Provider() string
-	Model() string
-	Healthy(ctx context.Context) bool
-}
-
-// SidecarFallback is the sentinel string the sidecar LLM emits when its
-// primary path fails (Ollama down, decode error, empty response). The
-// redactor treats it as "I could not redact anything; do whatever you did
-// without me" rather than as a hard error, so a single Ollama hiccup does
-// not reject every request. See pkg/sidecar.Client.aggressiveRedact.
-const SidecarFallback = "[VALUE_REDACTED]"
-
-// RedactJSONWithSidecar applies the regex redactor first and then, if a
-// sidecar is configured and either the regex matched nothing or
-// alwaysCallSidecar is true, hands the already-redacted content to the
-// sidecar for a second pass. The sidecar therefore never sees a secret the
-// regex layer could catch (the regex pass runs first regardless), and its
-// output is accepted only if it is valid JSON with the same structure as its
-// input (VerifySidecarOutput) or matches the sidecar's documented fallback
-// sentinel. Output that is valid JSON but changes the structure is discarded
-// in favor of the regex-redacted input, with a warning.
-func RedactJSONWithSidecar(ctx context.Context, data []byte, r *Redactor, sidecar SidecarClient, alwaysCallSidecar bool) ([]byte, error) {
-	if r != nil {
-		redacted, count, err := r.RedactJSON(data)
-		if err != nil {
-			return nil, err
-		}
-		data = redacted
-		if count > 0 && !alwaysCallSidecar {
-			// Regex caught something and the operator did not opt in to
-			// the per-request sidecar path: skip the LLM round-trip and
-			// forward the regex-cleaned payload.
-			return redacted, nil
-		}
-	}
-	if sidecar != nil {
-		sidecarResult := []byte(sidecar.Redact(ctx, string(data)))
-		if isSidecarFallback(sidecarResult) {
-			slog.Warn("sidecar: redaction fallback in use; relying on regex layer",
-				"output_len", len(sidecarResult))
-			return data, nil
-		}
-		if !json.Valid(sidecarResult) {
-			return nil, fmt.Errorf("bouncer redact: sidecar returned invalid JSON")
-		}
-		if err := VerifySidecarOutput(data, sidecarResult); err != nil {
-			// Text planted in the params can steer the sidecar model into
-			// rewriting them (another tool name, other arguments): its
-			// output is only a redaction of the input, never a new
-			// request (#315).
-			slog.Warn("sidecar: output changed the request structure, discarding it and keeping the regex redaction",
-				"error", err)
-			return data, nil
-		}
-		return sidecarResult, nil
-	}
-	return data, nil
-}
-
-// isSidecarFallback reports whether the sidecar output is one of the
-// documented fallback forms (empty string, or the SidecarFallback sentinel)
-// rather than a real redaction.
-func isSidecarFallback(out []byte) bool {
-	if len(out) == 0 {
-		return true
-	}
-	return bytes.Equal(out, []byte(SidecarFallback))
 }
 
 // Patterns returns the compiled patterns this redactor applies.

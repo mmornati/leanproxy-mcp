@@ -144,7 +144,7 @@ func TestRefreshPanicIsContained(t *testing.T) {
 	p := newLifecyclePool("s")
 	p.setTools("s", "a")
 	h := NewHandler(p, slog.New(slog.NewTextHandler(&bytes.Buffer{}, nil)))
-	h.OnToolsChanged(func(string, []Tool) { panic("listener bug") })
+	p.panics = true
 
 	err := h.RefreshServerTools(context.Background(), "s")
 	require.Error(t, err)

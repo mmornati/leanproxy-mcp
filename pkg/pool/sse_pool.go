@@ -15,7 +15,6 @@ import (
 	"github.com/mark3labs/mcp-go/mcp"
 	"github.com/mmornati/leanproxy-mcp/pkg/migrate"
 	"github.com/mmornati/leanproxy-mcp/pkg/oauthutil"
-	"github.com/mmornati/leanproxy-mcp/pkg/proxy"
 	"github.com/mmornati/leanproxy-mcp/pkg/telemetry"
 )
 
@@ -434,57 +433,6 @@ func (p *SSEPool) GetServerTransport(name string) (string, error) {
 		return "", fmt.Errorf("sse_pool: server %s not found", name)
 	}
 	return "sse", nil
-}
-
-func (p *SSEPool) SendRequest(ctx context.Context, serverName string, req *proxy.JSONRPCRequest, timeout time.Duration) (*proxy.JSONRPCResponse, error) {
-	p.mu.RLock()
-	server, exists := p.servers[serverName]
-	p.mu.RUnlock()
-
-	if !exists {
-		return nil, fmt.Errorf("sse_pool: server %s not found", serverName)
-	}
-
-	ctx, cancel := boundedContext(ctx, timeout)
-	defer cancel()
-	if err := p.rateLimiters.wait(ctx, serverName, req.Method); err != nil {
-		return nil, fmt.Errorf("sse_pool: %w", err)
-	}
-
-	c, err := server.ensureConnected(ctx)
-	if err != nil {
-		return nil, err
-	}
-	if result, handled, err := server.sessionMethod(ctx, c, req.Method); handled {
-		if err != nil {
-			return nil, err
-		}
-		return &proxy.JSONRPCResponse{JSONRPC: "2.0", Result: result, ID: req.ID}, nil
-	}
-	if forwardsRaw(req.Method) {
-		result, rpcErr, err := relayRaw(ctx, server, "sse_pool", req.Method, req.Params)
-		if err != nil {
-			return nil, err
-		}
-		return &proxy.JSONRPCResponse{JSONRPC: "2.0", Result: result, Error: rpcErr, ID: req.ID}, nil
-	}
-
-	toolArgs := make(map[string]interface{})
-	if req.Params != nil {
-		_ = json.Unmarshal(req.Params, &toolArgs)
-	}
-
-	result, err := server.CallTool(ctx, req.Method, toolArgs)
-	if err != nil {
-		return nil, err
-	}
-
-	resultBytes, _ := json.Marshal(result)
-	return &proxy.JSONRPCResponse{
-		JSONRPC: "2.0",
-		Result:  resultBytes,
-		ID:      req.ID,
-	}, nil
 }
 
 func (p *SSEPool) SendRequestToServer(ctx context.Context, name string, method string, params json.RawMessage, timeout time.Duration) (*Response, error) {

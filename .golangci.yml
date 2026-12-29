@@ -65,9 +65,6 @@ linters:
           - gosec
         path: pkg/utils/
       - linters:
-          - gosec
-        path: pkg/registry/lifecycle\.go
-      - linters:
           - prealloc
         path: pkg/statusfile/file\.go
       - linters:

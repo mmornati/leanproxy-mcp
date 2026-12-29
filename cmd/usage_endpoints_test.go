@@ -12,16 +12,12 @@ import (
 	"github.com/mmornati/leanproxy-mcp/pkg/usage"
 )
 
-// `server run` exposes the same endpoint flags as `serve`, off by default
-// (several `server run --stdio` processes cannot share a port); `serve`
-// keeps its dashboard on 127.0.0.1:9090.
-func TestEndpointFlagsOnBothFrontEnds(t *testing.T) {
+// `server run` exposes the endpoint flags, off by default (several
+// `server run --stdio` processes cannot share a port).
+func TestEndpointFlags(t *testing.T) {
 	for _, name := range []string{"metrics-bind", "metrics-token", "metrics-allowed-hosts", "dashboard-bind", "dashboard-token", "dashboard-allowed-hosts"} {
 		if runCmd.Flags().Lookup(name) == nil {
 			t.Errorf("server run has no --%s", name)
-		}
-		if serveCmd.Flags().Lookup(name) == nil {
-			t.Errorf("serve has no --%s", name)
 		}
 	}
 	if got := runCmd.Flags().Lookup("dashboard-bind").DefValue; got != "" {
@@ -29,9 +25,6 @@ func TestEndpointFlagsOnBothFrontEnds(t *testing.T) {
 	}
 	if got := runCmd.Flags().Lookup("metrics-bind").DefValue; got != "" {
 		t.Errorf("server run --metrics-bind default = %q, want off", got)
-	}
-	if got := serveCmd.Flags().Lookup("dashboard-bind").DefValue; got != "127.0.0.1:9090" {
-		t.Errorf("serve --dashboard-bind default = %q", got)
 	}
 }
 

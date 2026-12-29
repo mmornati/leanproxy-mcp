@@ -48,34 +48,6 @@ type SummarizeSettings struct {
 	Strategy  string `yaml:"strategy"`
 }
 
-type SQLiteVectorConfig struct {
-	Path string `yaml:"path"`
-}
-
-type QdrantVectorConfig struct {
-	URL        string `yaml:"url"`
-	APIKey     string `yaml:"api_key"`
-	APIKeyEnv  string `yaml:"api_key_env"`
-	Collection string `yaml:"collection"`
-}
-
-type PineconeVectorConfig struct {
-	Index     string `yaml:"index"`
-	APIKeyEnv string `yaml:"api_key_env"`
-}
-
-type VectorStoreConfig struct {
-	Backend   string                `yaml:"backend"`
-	Dimension int                   `yaml:"dimension"`
-	SQLite    *SQLiteVectorConfig   `yaml:"sqlite,omitempty"`
-	Qdrant    *QdrantVectorConfig   `yaml:"qdrant,omitempty"`
-	Pinecone  *PineconeVectorConfig `yaml:"pinecone,omitempty"`
-}
-
-type CacheConfig struct {
-	VectorStore *VectorStoreConfig `yaml:"vector_store,omitempty"`
-}
-
 type StdioConfig struct {
 	Command string   `yaml:"command"`
 	Args    []string `yaml:"args"`
@@ -404,7 +376,6 @@ type Config struct {
 	Version       string                `yaml:"version"`
 	Servers       []*ServerConfig       `yaml:"servers"`
 	Reconnect     *ReconnectConfig      `yaml:"reconnect,omitempty"`
-	Cache         *CacheConfig          `yaml:"cache,omitempty"`
 	Injection     *injection.Config     `yaml:"injection,omitempty"`
 	Bouncer       *bouncer.Config       `yaml:"bouncer,omitempty"`
 	ResponseCache *responsecache.Config `yaml:"response_cache,omitempty"`
@@ -511,24 +482,18 @@ func (c *Config) ToolPinningConfig() *toolpin.Config {
 // front end processes at once when server.max_concurrent_requests is unset.
 const DefaultMaxConcurrentRequests = 64
 
-// FrontendConfig is the `server:` block. Unknown keys in the block (e.g. the
-// legacy host/port documented for `serve`) are ignored.
+// FrontendConfig is the `server:` block. Unknown keys in the block (e.g. a
+// legacy host/port) are ignored.
 type FrontendConfig struct {
 	// MaxConcurrentRequests caps how many client requests `server run
-	// --stdio` handles in parallel (and, for `serve`, how many requests one
-	// TCP connection runs in parallel). When the cap is reached the reader
-	// waits for a free slot; it never rejects. 0 or absent means
+	// --stdio` handles in parallel. When the cap is reached the reader waits
+	// for a free slot; it never rejects. 0 or absent means
 	// DefaultMaxConcurrentRequests.
 	MaxConcurrentRequests int `yaml:"max_concurrent_requests,omitempty"`
 	// MaxLineBytes caps the size of one newline-delimited JSON-RPC message
-	// read by the `serve` TCP listener. A longer line gets an error reply
-	// and the connection is closed. 0 or absent means
-	// DefaultMaxLineBytes.
+	// read by `server run --stdio`. A longer line is skipped and gets an
+	// error reply. 0 or absent means DefaultMaxLineBytes.
 	MaxLineBytes int `yaml:"max_line_bytes,omitempty"`
-	// MaxConnections caps how many client connections the `serve` TCP
-	// listener accepts at once; extra connections are closed right away.
-	// 0 or absent means DefaultMaxConnections.
-	MaxConnections int `yaml:"max_connections,omitempty"`
 	// HTTP configures the Streamable HTTP front end (`server run --http`,
 	// issue #309). Absent means the defaults.
 	HTTP *HTTPFrontendConfig `yaml:"http,omitempty"`
@@ -546,8 +511,7 @@ const (
 
 // HTTPFrontendConfig is the `server.http:` block: limits and browser
 // allowlists of the Streamable HTTP front end. The listen address and the
-// token come from the command line (`--http`, `--http-token`), like
-// `serve`'s.
+// token come from the command line (`--http`, `--http-token`).
 type HTTPFrontendConfig struct {
 	// AllowedHosts are Host header values accepted beyond the bind host
 	// and the loopback names ("gateway.lan" or "gateway.lan:8765").
@@ -651,13 +615,9 @@ type ResolvedHTTPFrontend struct {
 	SessionIdleTimeout time.Duration
 }
 
-// DefaultMaxLineBytes is the largest JSON-RPC message (one line) the `serve`
-// listener reads when server.max_line_bytes is unset: 64 MiB.
+// DefaultMaxLineBytes is the largest JSON-RPC message (one line) the
+// stdio front end reads when server.max_line_bytes is unset: 64 MiB.
 const DefaultMaxLineBytes = 64 << 20
-
-// DefaultMaxConnections is how many client connections the `serve` listener
-// accepts at once when server.max_connections is unset.
-const DefaultMaxConnections = 32
 
 // Validate rejects negative values. A nil receiver is valid (defaults).
 func (c *FrontendConfig) Validate() error {
@@ -670,9 +630,6 @@ func (c *FrontendConfig) Validate() error {
 	if c.MaxLineBytes < 0 {
 		return fmt.Errorf("server.max_line_bytes must be >= 0, got %d", c.MaxLineBytes)
 	}
-	if c.MaxConnections < 0 {
-		return fmt.Errorf("server.max_connections must be >= 0, got %d", c.MaxConnections)
-	}
 	return c.HTTP.Validate()
 }
 
@@ -683,15 +640,6 @@ func (c *Config) EffectiveMaxLineBytes() int {
 		return DefaultMaxLineBytes
 	}
 	return c.Server.MaxLineBytes
-}
-
-// EffectiveMaxConnections returns server.max_connections, or
-// DefaultMaxConnections when it is unset or zero.
-func (c *Config) EffectiveMaxConnections() int {
-	if c == nil || c.Server == nil || c.Server.MaxConnections <= 0 {
-		return DefaultMaxConnections
-	}
-	return c.Server.MaxConnections
 }
 
 // EffectiveMaxConcurrentRequests returns server.max_concurrent_requests, or
@@ -933,28 +881,6 @@ func LoadConfig(ctx context.Context, path string) (*Config, error) {
 		}
 	}
 
-	if cfg.Cache != nil && cfg.Cache.VectorStore != nil {
-		vs := cfg.Cache.VectorStore
-		if vs.Backend == "" {
-			vs.Backend = "sqlite-vec"
-		}
-		if vs.Dimension <= 0 {
-			vs.Dimension = 1536
-		}
-		if vs.SQLite != nil && vs.SQLite.Path == "" {
-			home, err := os.UserHomeDir()
-			if err == nil {
-				vs.SQLite.Path = filepath.Join(home, ".leanproxy", "cache", "vectors.db")
-			}
-		}
-		if vs.Qdrant != nil && vs.Qdrant.Collection == "" {
-			vs.Qdrant.Collection = "leanproxy_cache"
-		}
-		if vs.Pinecone != nil && vs.Pinecone.APIKeyEnv == "" {
-			vs.Pinecone.APIKeyEnv = "PINECONE_API_KEY"
-		}
-	}
-
 	return &cfg, nil
 }
 
@@ -977,6 +903,21 @@ func warnDeprecatedConfigKeys(data []byte) {
 	if opt, ok := raw["optimization"].(map[string]interface{}); ok {
 		if _, ok := opt["lazy_loading"]; ok {
 			slog.Default().Warn(`config key "optimization.lazy_loading" is no longer supported and is ignored`)
+		}
+	}
+
+	// The keys below only configured the removed `serve` command.
+	if _, ok := raw["cache"]; ok {
+		slog.Default().Warn(`config key "cache" is no longer supported and is ignored`)
+	}
+	if srv, ok := raw["server"].(map[string]interface{}); ok {
+		if _, ok := srv["max_connections"]; ok {
+			slog.Default().Warn(`config key "server.max_connections" is no longer supported and is ignored`)
+		}
+	}
+	if b, ok := raw["bouncer"].(map[string]interface{}); ok {
+		if _, ok := b["sidecar_always_call"]; ok {
+			slog.Default().Warn(`config key "bouncer.sidecar_always_call" is no longer supported and is ignored`)
 		}
 	}
 }

@@ -16,7 +16,7 @@ import (
 )
 
 // End-to-end coverage for issue #291: `server run --stdio` (the mode IDEs
-// run) applies the same Token Firewall as `serve` — secret redaction in both
+// run) applies the Token Firewall — secret redaction in both
 // directions and the prompt-injection guard.
 //
 // Unlike most tests in this package, this one does not need a pre-built

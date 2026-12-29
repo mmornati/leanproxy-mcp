@@ -96,14 +96,6 @@ func (e *JSONRPCError) Error() string {
 	return fmt.Sprintf("jsonrpc: error %d: %s", e.Code, e.Message)
 }
 
-// NewJSONRPCError creates a new JSONRPCError with the given error code and message.
-func NewJSONRPCError(code int, message string) *JSONRPCError {
-	return &JSONRPCError{
-		Code:    code,
-		Message: message,
-	}
-}
-
 const (
 	// ErrCodeParseError indicates a JSON parse error (-32700).
 	ErrCodeParseError = -32700

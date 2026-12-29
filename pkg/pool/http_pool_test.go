@@ -13,7 +13,6 @@ import (
 	"github.com/mark3labs/mcp-go/client/transport"
 	"github.com/mmornati/leanproxy-mcp/pkg/migrate"
 	"github.com/mmornati/leanproxy-mcp/pkg/oauthstore"
-	"github.com/mmornati/leanproxy-mcp/pkg/proxy"
 	"github.com/mmornati/leanproxy-mcp/pkg/registry"
 )
 
@@ -623,19 +622,6 @@ func TestHTTPClientPoolServerCount(t *testing.T) {
 	}
 }
 
-func TestHTTPClientPoolSendRequestNotFound(t *testing.T) {
-	pool := NewHTTPClientPool(nil)
-	defer pool.Close()
-
-	_, err := pool.SendRequest(context.Background(), "nonexistent", &proxy.JSONRPCRequest{
-		Method: "test",
-	}, 30*time.Second)
-
-	if err == nil {
-		t.Error("expected error for nonexistent server")
-	}
-}
-
 func TestHTTPClientPoolSendRequestToServerNotFound(t *testing.T) {
 	pool := NewHTTPClientPool(nil)
 	defer pool.Close()
@@ -883,22 +869,6 @@ func TestUnifiedPoolRestartServerNotFound(t *testing.T) {
 	unified := NewUnifiedPool(stdioPool, httpPool, nil, nil)
 
 	err := unified.RestartServer(context.Background(), "nonexistent")
-	if err == nil {
-		t.Error("expected error for nonexistent server")
-	}
-}
-
-func TestUnifiedPoolSendRequestNotFound(t *testing.T) {
-	stdioPool := NewStdioPool(5, 5*time.Minute, nil)
-	defer stdioPool.Close()
-	httpPool := NewHTTPClientPool(nil)
-	defer httpPool.Close()
-
-	unified := NewUnifiedPool(stdioPool, httpPool, nil, nil)
-
-	_, err := unified.SendRequest(context.Background(), "nonexistent", &proxy.JSONRPCRequest{
-		Method: "test",
-	}, 30*time.Second)
 	if err == nil {
 		t.Error("expected error for nonexistent server")
 	}

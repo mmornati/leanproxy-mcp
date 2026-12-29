@@ -3,9 +3,20 @@ package bouncer
 import (
 	"strings"
 	"testing"
+
+	"gopkg.in/yaml.v3"
 )
 
-func TestLoadConfigValidYAML(t *testing.T) {
+// parseConfig decodes a bouncer block the way migrate.LoadConfig does.
+func parseConfig(text string) (*Config, error) {
+	var cfg Config
+	if err := yaml.Unmarshal([]byte(text), &cfg); err != nil {
+		return nil, err
+	}
+	return &cfg, nil
+}
+
+func TestConfigValidYAML(t *testing.T) {
 	yamlContent := `
 enabled: true
 custom_patterns:
@@ -14,9 +25,9 @@ custom_patterns:
   - name: "internal-token"
     pattern: "int_token_[a-f0-9]{32}"
 `
-	cfg, err := LoadConfig(strings.NewReader(yamlContent))
+	cfg, err := parseConfig(yamlContent)
 	if err != nil {
-		t.Fatalf("LoadConfig failed: %v", err)
+		t.Fatalf("parse config: %v", err)
 	}
 	if !cfg.IsEnabled() {
 		t.Error("expected Enabled to be true")
@@ -26,13 +37,13 @@ custom_patterns:
 	}
 }
 
-func TestLoadConfigMissingOptionalFields(t *testing.T) {
+func TestConfigMissingOptionalFields(t *testing.T) {
 	yamlContent := `
 enabled: false
 `
-	cfg, err := LoadConfig(strings.NewReader(yamlContent))
+	cfg, err := parseConfig(yamlContent)
 	if err != nil {
-		t.Fatalf("LoadConfig failed: %v", err)
+		t.Fatalf("parse config: %v", err)
 	}
 	if cfg.IsEnabled() {
 		t.Error("expected Enabled to be false")
@@ -42,7 +53,7 @@ enabled: false
 	}
 }
 
-func TestLoadConfigInvalidYAML(t *testing.T) {
+func TestConfigInvalidYAML(t *testing.T) {
 	yamlContent := `
 enabled: true
 custom_patterns:
@@ -50,20 +61,20 @@ custom_patterns:
     pattern: invalid: yaml: content: with: too: many: colons
   invalid yaml here
 `
-	_, err := LoadConfig(strings.NewReader(yamlContent))
+	_, err := parseConfig(yamlContent)
 	if err == nil {
 		t.Error("expected error for invalid YAML")
 	}
 }
 
-func TestLoadConfigEmptyCustomPatterns(t *testing.T) {
+func TestConfigEmptyCustomPatterns(t *testing.T) {
 	yamlContent := `
 enabled: true
 custom_patterns: []
 `
-	cfg, err := LoadConfig(strings.NewReader(yamlContent))
+	cfg, err := parseConfig(yamlContent)
 	if err != nil {
-		t.Fatalf("LoadConfig failed: %v", err)
+		t.Fatalf("parse config: %v", err)
 	}
 	if len(cfg.CustomPatterns) != 0 {
 		t.Errorf("expected 0 custom patterns, got %d", len(cfg.CustomPatterns))
@@ -265,52 +276,12 @@ func TestConfigEnabledDefaultsToTrue(t *testing.T) {
 	if !nilCfg.IsEnabled() {
 		t.Error("nil config must report enabled")
 	}
-	cfg, err := LoadConfig(strings.NewReader("patterns: []\n"))
+	cfg, err := parseConfig("patterns: []\n")
 	if err != nil {
-		t.Fatalf("LoadConfig failed: %v", err)
+		t.Fatalf("parse config: %v", err)
 	}
 	if !cfg.IsEnabled() {
 		t.Error("omitted enabled key must report enabled")
-	}
-}
-
-func TestSidecarAlwaysCallDefaultsFalse(t *testing.T) {
-	var nilCfg *Config
-	if nilCfg.ShouldAlwaysCallSidecar() {
-		t.Error("nil config must report sidecar_always_call=false")
-	}
-	cfg, err := LoadConfig(strings.NewReader("enabled: true\n"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if cfg.ShouldAlwaysCallSidecar() {
-		t.Error("omitted sidecar_always_call must default to false")
-	}
-}
-
-func TestSidecarAlwaysCallRespectsExplicitValue(t *testing.T) {
-	yamlContent := `
-enabled: true
-sidecar_always_call: true
-`
-	cfg, err := LoadConfig(strings.NewReader(yamlContent))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !cfg.ShouldAlwaysCallSidecar() {
-		t.Error("explicit sidecar_always_call: true must round-trip")
-	}
-
-	yamlOff := `
-enabled: true
-sidecar_always_call: false
-`
-	cfgOff, err := LoadConfig(strings.NewReader(yamlOff))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if cfgOff.ShouldAlwaysCallSidecar() {
-		t.Error("explicit sidecar_always_call: false must round-trip")
 	}
 }
 
@@ -323,9 +294,9 @@ custom_patterns:
   - name: "legacy"
     pattern: "leg_[a-f0-9]{32}"
 `
-	cfg, err := LoadConfig(strings.NewReader(yamlContent))
+	cfg, err := parseConfig(yamlContent)
 	if err != nil {
-		t.Fatalf("LoadConfig failed: %v", err)
+		t.Fatalf("parse config: %v", err)
 	}
 	loaded, err := cfg.CompilePatterns()
 	if err != nil {

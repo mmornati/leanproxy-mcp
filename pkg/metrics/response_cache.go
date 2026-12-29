@@ -22,7 +22,7 @@ type ResponseCacheMetric struct {
 var responseCacheProvider atomic.Pointer[func() ResponseCacheMetric]
 
 // SetResponseCacheProvider registers the function Snapshot uses to populate
-// ResponseCache. Front ends (`server run --stdio`, `serve`) call this once
+// ResponseCache. Front ends (`server run --stdio` and `--http`) call this once
 // at startup with a closure over their own *mcp.ResponseCache. Passing nil
 // clears it, so ResponseCache is omitted from the snapshot again.
 func SetResponseCacheProvider(f func() ResponseCacheMetric) {

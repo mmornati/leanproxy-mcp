@@ -1,16 +1,13 @@
 package e2e
 
 import (
-	"bufio"
 	"encoding/json"
 	"fmt"
-	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
-	"syscall"
 	"testing"
 	"time"
 )
@@ -393,98 +390,37 @@ func TestToolPinning_PoisonedAndInvisibleUnicode(t *testing.T) {
 	}
 }
 
-// TestToolPinning_Serve checks that `serve` enforces the same pins.
-func TestToolPinning_Serve(t *testing.T) {
-	e := newPinEnv(t, "s")
+// TestToolPinning_StreamableHTTP: `server run --http` enforces the same pins
+// across a restart, in every form of the call, and picks up an approval
+// while it runs.
+func TestToolPinning_StreamableHTTP(t *testing.T) {
+	e := newPinEnv(t, "h")
 	e.setUpstream("pinmcp", "add", pinAddDesc, "echo", pinEchoDesc)
 	cfg := e.config("block")
+	start := func() (*httpProxy, *protoClient) {
+		p := startHTTPProxy(t, e.proxyBin, cfg, e.env())
+		_, c := newHTTPProto(t, p.url)
+		protoInitialize(t, c, "2025-06-18")
+		return p, c
+	}
 
-	startServe := func() (*protoClient, func()) {
-		addr := fmt.Sprintf("127.0.0.1:%d", freePort(t))
-		logs := &syncBuffer{}
-		cmd := exec.Command(e.proxyBin, "serve", "--config", cfg, "--listen", addr, "--metrics-bind", "off", "--dashboard-bind", "off")
-		cmd.Env = append(os.Environ(), e.env()...)
-		cmd.Stdout, cmd.Stderr = logs, logs
-		if err := cmd.Start(); err != nil {
-			t.Fatalf("start serve: %v", err)
-		}
-		stop := func() {
-			_ = cmd.Process.Signal(syscall.SIGTERM)
-			done := make(chan struct{})
-			go func() { _ = cmd.Wait(); close(done) }()
-			select {
-			case <-done:
-			case <-time.After(15 * time.Second):
-				_ = cmd.Process.Kill()
-				<-done
-			}
-			if t.Failed() {
-				t.Logf("serve logs:\n%s", logs.String())
-			}
-		}
-		waitForPort(t, addr)
-		conn, err := net.DialTimeout("tcp", addr, 5*time.Second)
-		if err != nil {
-			stop()
-			t.Fatal(err)
-		}
-		if _, err := conn.Write(serveAuthLine()); err != nil {
-			t.Fatal(err)
-		}
-		r := bufio.NewReader(conn)
-		c := &protoClient{
-			t: t,
-			send: func(b []byte) error {
-				_, err := conn.Write(b)
-				return err
-			},
-			next: func(d time.Duration) (string, bool) {
-				_ = conn.SetReadDeadline(time.Now().Add(d))
-				line, err := r.ReadString('\n')
-				if err != nil {
-					return "", false
-				}
-				return strings.TrimRight(line, "\n"), true
-			},
-		}
-		return c, func() { _ = conn.Close(); stop() }
-	}
-	callUntil := func(c *protoClient, ok func(protoMsg) bool, method string, params interface{}) protoMsg {
-		deadline := time.Now().Add(20 * time.Second)
-		for {
-			m := c.call(method, params)
-			if ok(m) || time.Now().After(deadline) {
-				return m
-			}
-			time.Sleep(150 * time.Millisecond)
-		}
-	}
-	noError := func(m protoMsg) bool { return m.Error == nil }
-
-	c, stop := startServe()
-	if m := callUntil(c, noError, "tools/call", map[string]interface{}{"name": e.server + ".echo", "arguments": map[string]string{}}); m.Error != nil {
-		t.Fatalf("serve echo: %s", m.raw)
-	}
-	stop()
+	p, c := start()
+	waitListed(t, c, e.server) // first use: both tools pinned
+	p.stop(t)
 
 	e.setUpstream("pinmcp", "add", pinAddPoisoned, "echo", pinEchoDesc)
-	c, stop = startServe()
-	defer stop()
-	// Wait until the router knows the server's tools (echo answers).
-	if m := callUntil(c, noError, "tools/call", map[string]interface{}{"name": e.server + ".echo", "arguments": map[string]string{}}); m.Error != nil {
-		t.Fatalf("serve echo after restart: %s", m.raw)
+	_, c = start()
+	if m := c.call("tools/call", invoke(e.server, "echo")); m.Error != nil {
+		t.Fatalf("an unchanged tool must still work after the restart: %s", m.raw)
 	}
-	for _, req := range []struct {
-		method string
-		params interface{}
-	}{
-		{"tools/call", map[string]interface{}{"name": e.server + ".add", "arguments": map[string]string{}}},
-		{"invoke_tool", map[string]interface{}{"server_name": e.server, "tool_name": "add", "arguments": map[string]string{}}},
-		{e.server + ".add", map[string]string{}},
+	for _, params := range []map[string]interface{}{
+		invoke(e.server, "add"),
+		{"name": e.server + ".add", "arguments": map[string]string{}},
+		{"name": e.server + "_add", "arguments": map[string]string{}},
 	} {
-		m := c.call(req.method, req.params)
+		m := c.call("tools/call", params)
 		if m.Error == nil || !strings.Contains(m.Error.Message, "blocked by tool pinning") || !strings.Contains(m.Error.Message, pinApproveHint+e.server+" add") {
-			t.Fatalf("serve %s of the changed tool: %s", req.method, m.raw)
+			t.Fatalf("%v of the changed tool: %s", params["name"], m.raw)
 		}
 	}
 	if strings.Contains(e.upstreamCalls(), "add") {
@@ -493,7 +429,15 @@ func TestToolPinning_Serve(t *testing.T) {
 	if out, err := e.cli("approve", e.server, "--all"); err != nil {
 		t.Fatalf("approve --all: %v\n%s", err, out)
 	}
-	if m := callUntil(c, noError, "tools/call", map[string]interface{}{"name": e.server + ".add", "arguments": map[string]string{}}); m.Error != nil {
-		t.Fatalf("approved tool still refused by serve: %s", m.raw)
+	deadline := time.Now().Add(20 * time.Second)
+	for {
+		m := c.call("tools/call", invoke(e.server, "add"))
+		if m.Error == nil {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("approved tool still refused: %s", m.raw)
+		}
+		time.Sleep(150 * time.Millisecond)
 	}
 }

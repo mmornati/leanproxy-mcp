@@ -13,8 +13,8 @@ import (
 
 // initTelemetry resolves the `telemetry:` config block (plus the standard
 // OTEL_EXPORTER_OTLP_* env vars, which win) and starts the OTLP/HTTP
-// exporters when enabled. It is called once, early in both `server run
-// --stdio` and `serve`'s startup, before the middleware pipeline is built,
+// exporters when enabled. It is called once, early in `server run`'s
+// startup, before the middleware pipeline is built,
 // so every request's span reaches a real exporter from the first one on.
 //
 // telemetry is off by default: a nil cfg or an unset endpoint returns a
@@ -45,9 +45,8 @@ func initTelemetry(ctx context.Context, cfg *migrate.Config) *telemetry.Provider
 // telemetry instrumentation: the outermost SERVER span (mcp.TelemetryMiddleware),
 // then the response cache and each firewall stage individually wrapped in
 // its own named child span (issue #317: "child spans for each middleware").
-// This is the single place both `server run --stdio` (Handler.Use) and
-// `serve` (the per-request mcp.Chain in serveRequest) build their pipeline
-// from, so the two front ends stay instrumented identically.
+// Both front ends of `server run` (stdio and HTTP) build their pipeline
+// here, so they stay instrumented identically.
 //
 // Tool pinning (#310) comes before the response cache, so a call to a
 // tool blocked since its answer was cached is still refused. The per-tool policy (#314) follows it, also before the
@@ -56,8 +55,8 @@ func initTelemetry(ctx context.Context, cfg *migrate.Config) *telemetry.Provider
 //
 // The exposure stage (#322) is outermost, even before the telemetry span:
 // it only rewrites a tools/call on a passthrough name ("<server>__<tool>")
-// into the canonical "<server>.<tool>", so the span, every later stage and
-// serve's router all see which upstream tool is called.
+// into the canonical "<server>.<tool>", so the span, and every later
+// stage see which upstream tool is called.
 //
 // The response governor (#319) comes right after the telemetry span,
 // outside every other stage: it shortens responses that were already

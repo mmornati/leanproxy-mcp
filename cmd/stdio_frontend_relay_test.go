@@ -6,12 +6,54 @@ import (
 	"io"
 	"log/slog"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/mmornati/leanproxy-mcp/pkg/mcp"
 	"github.com/mmornati/leanproxy-mcp/pkg/pool"
 )
+
+const testGHPat = "ghp_abcdefghijklmnopqrstuvwxyz1234567890"
+
+// resourceSource is a pool.ServerSource with one upstream ("docs") that
+// serves resources and prompts (#307). Its resource leaks a secret.
+type resourceSource struct {
+	reads atomic.Int64
+}
+
+func (s *resourceSource) SendRequestToServer(_ context.Context, _ string, method string, params json.RawMessage, _ time.Duration) (*pool.Response, error) {
+	switch method {
+	case mcp.MethodInitialize:
+		return &pool.Response{Result: json.RawMessage(`{"protocolVersion":"2025-06-18","capabilities":{"resources":{},"prompts":{}},"serverInfo":{"name":"docs","version":"1"}}`)}, nil
+	case mcp.MethodToolsList:
+		return &pool.Response{Result: json.RawMessage(`{"tools":[]}`)}, nil
+	case mcp.MethodResourcesList:
+		return &pool.Response{Result: json.RawMessage(`{"resources":[{"uri":"file:///guide.md","name":"guide"}]}`)}, nil
+	case mcp.MethodResourcesRead:
+		n := s.reads.Add(1)
+		return &pool.Response{Result: json.RawMessage(`{"contents":[{"uri":"file:///guide.md","text":"read ` + string(rune('0'+n)) + ` token ` + testGHPat + `","echo":` + string(params) + `}]}`)}, nil
+	case mcp.MethodPromptsList:
+		return &pool.Response{Result: json.RawMessage(`{"prompts":[{"name":"summarize"}]}`)}, nil
+	case mcp.MethodPromptsGet:
+		return &pool.Response{Result: json.RawMessage(`{"messages":[],"echo":` + string(params) + `}`)}, nil
+	}
+	return &pool.Response{Result: json.RawMessage(`{}`)}, nil
+}
+
+func (s *resourceSource) SendRequestToServerWithID(ctx context.Context, name, method string, params json.RawMessage, timeout time.Duration, _ int) (*pool.Response, error) {
+	return s.SendRequestToServer(ctx, name, method, params, timeout)
+}
+func (s *resourceSource) SendServerNotification(context.Context, string, string, map[string]interface{}) error {
+	return nil
+}
+func (s *resourceSource) ListServers() []string { return []string{"docs"} }
+func (s *resourceSource) GetServerState(string) (pool.ServerState, error) {
+	return pool.StateRunning, nil
+}
+func (s *resourceSource) GetServerTransport(string) (string, error)   { return "stdio", nil }
+func (s *resourceSource) RestartServer(context.Context, string) error { return nil }
+func (s *resourceSource) Close() error                                { return nil }
 
 // relaySource answers tools/call by asking the client for input through
 // the handler's relay, the way a stdio upstream does mid-call (#308).
@@ -149,62 +191,5 @@ func TestServeStdio_IncapableClientGetsNoRequests(t *testing.T) {
 	s.write(`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"invoke_tool","arguments":{"server":"docs","tool":"ask"}}}`)
 	if line := s.next(); !strings.Contains(line, `"id":2`) || !strings.Contains(line, "refused") {
 		t.Fatalf("tool call = %s", line)
-	}
-}
-
-func TestHandleControlLine(t *testing.T) {
-	h := mcp.NewHandler(&resourceSource{}, slog.New(slog.NewTextHandler(io.Discard, nil)))
-	session, closeSession := h.OpenSession(func(string, json.RawMessage) {})
-	defer closeSession()
-	sent := make(chan string, 1)
-	session.EnableRequests(func(id, _ string, _ json.RawMessage) error {
-		sent <- id
-		return nil
-	})
-	inflight := &serveInflight{entries: map[string]*inflightRequest{}}
-
-	// Not control lines.
-	for _, line := range []string{`{"jsonrpc":"2.0","id":1,"method":"tools/call"}`, `[{"jsonrpc":"2.0","id":1,"method":"ping"}]`, `not json`, `{"jsonrpc":"2.0","method":"notifications/initialized"}`} {
-		if handleControlLine([]byte(line), session, inflight) {
-			t.Fatalf("%s handled as a control line", line)
-		}
-	}
-
-	// A client answer is delivered to the pending request.
-	got := make(chan json.RawMessage, 1)
-	go func() {
-		result, _ := session.Request(context.Background(), "roots/list", nil)
-		got <- result
-	}()
-	var sentID string
-	select {
-	case sentID = <-sent:
-	case <-time.After(frontendWait):
-		t.Fatal("request not sent")
-	}
-	if !handleControlLine([]byte(`{"jsonrpc":"2.0","id":"`+sentID+`","result":{"roots":[]}}`), session, inflight) {
-		t.Fatal("client answer not handled")
-	}
-	select {
-	case r := <-got:
-		if string(r) != `{"roots":[]}` {
-			t.Fatalf("result = %s", r)
-		}
-	case <-time.After(frontendWait):
-		t.Fatal("answer not delivered")
-	}
-
-	// A cancel marks and cancels the named request only.
-	ctx, cancel := context.WithCancel(context.Background())
-	entry := &inflightRequest{cancel: cancel}
-	inflight.entries["n:5"] = entry
-	if !handleControlLine([]byte(`{"jsonrpc":"2.0","method":"`+methodCancelled+`","params":{"requestId":6}}`), session, inflight) || ctx.Err() != nil {
-		t.Fatal("cancel of another id canceled the request")
-	}
-	if !handleControlLine([]byte(`{"jsonrpc":"2.0","method":"`+methodCancelled+`","params":{"requestId":5}}`), session, inflight) || ctx.Err() == nil || !entry.canceledByClient.Load() {
-		t.Fatal("cancel not applied")
-	}
-	if !handleControlLine([]byte(`{"jsonrpc":"2.0","method":"`+methodCancelled+`"}`), session, inflight) {
-		t.Fatal("a malformed cancel is still consumed")
 	}
 }

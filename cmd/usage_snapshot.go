@@ -13,7 +13,7 @@ import (
 )
 
 // usageStore is the process-wide JSONL usage store (issue #324): every
-// front end (`server run --stdio`, `server run --http`, `serve`) appends the
+// front end (`server run --stdio`, `server run --http`) appends the
 // same kind of snapshot to it, from pkg/metrics.Snapshot(), so `report`
 // behaves identically no matter which front end produced the numbers.
 var (
@@ -54,7 +54,7 @@ func usageRetention() time.Duration {
 // to call from every front end's startup path) and starts its maintenance
 // (pruning old files, compacting closed days) in the background: at once,
 // then every usageMaintenanceInterval for as long as the process runs.
-// frontend labels the session id ("stdio", "http", "serve") so a report
+// frontend labels the session id ("stdio", "http") so a report
 // reading multiple days can tell which front end produced a record,
 // without ever storing a payload.
 func initUsageStore(frontend string) {

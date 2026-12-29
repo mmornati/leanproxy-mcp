@@ -8,8 +8,8 @@ import (
 
 	"github.com/mmornati/leanproxy-mcp/pkg/migrate"
 	"github.com/mmornati/leanproxy-mcp/pkg/pool"
-	"github.com/mmornati/leanproxy-mcp/pkg/proxy"
 	"github.com/mmornati/leanproxy-mcp/pkg/statusfile"
+	"github.com/mmornati/leanproxy-mcp/pkg/utils"
 )
 
 func TestSaveConfig(t *testing.T) {
@@ -384,11 +384,11 @@ func TestGetLastError(t *testing.T) {
 }
 
 func TestFilterByServer(t *testing.T) {
-	statusList := proxy.ServerStatusList{
-		Servers: []proxy.ServerStatus{
-			{Name: "server1", Status: proxy.StatusRunning},
-			{Name: "server2", Status: proxy.StatusRunning},
-			{Name: "server3", Status: proxy.StatusRunning},
+	statusList := utils.ServerStatusList{
+		Servers: []utils.ServerStatus{
+			{Name: "server1", Status: utils.StatusRunning},
+			{Name: "server2", Status: utils.StatusRunning},
+			{Name: "server3", Status: utils.StatusRunning},
 		},
 	}
 
@@ -403,9 +403,9 @@ func TestFilterByServer(t *testing.T) {
 }
 
 func TestFilterByServer_NotFound(t *testing.T) {
-	statusList := proxy.ServerStatusList{
-		Servers: []proxy.ServerStatus{
-			{Name: "server1", Status: proxy.StatusRunning},
+	statusList := utils.ServerStatusList{
+		Servers: []utils.ServerStatus{
+			{Name: "server1", Status: utils.StatusRunning},
 		},
 	}
 

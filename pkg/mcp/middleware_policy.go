@@ -26,9 +26,10 @@ import (
 // handler:
 //
 //   - its Middleware decides every tool call, whatever form it takes
-//     (tools/call with a namespaced name, invoke_tool — stdio's gateway
-//     tool or serve's method — and serve's namespaced "server.tool"
-//     methods), in both front ends, before the response cache and the
+//     (tools/call with a namespaced name, invoke_tool — the gateway
+//     tool or the legacy method — and legacy namespaced "server.tool"
+//     methods; the handler does not serve the method forms, matching them
+//     is defense in depth), in both front ends, before the response cache and the
 //     upstream: deny → JSON-RPC error naming what decided, confirm → ask
 //     the user through MCP elicitation, allow → the call proceeds with the
 //     deciding rule's injection override (if any) in its context;
@@ -173,8 +174,8 @@ func (h *Handler) policyEngine() *policy.Engine {
 
 // callTarget resolves the upstream server and tool a request would call,
 // and the tool's arguments: tools/call with a namespaced name ("server_tool"
-// or "server.tool"), invoke_tool (stdio's gateway tool, serve's method),
-// and serve's namespaced "server.tool" methods. invoke is true for the
+// or "server.tool"), invoke_tool (the gateway tool, or the legacy method),
+// and legacy namespaced "server.tool" methods. invoke is true for the
 // invoke_tool forms, whose tool name may repeat the server prefix. ok is
 // false for anything that does not call one upstream tool (gateway tools,
 // protocol methods, names of no configured server).
@@ -193,7 +194,7 @@ func callTarget(req *Request, servers func() []string) (server, tool string, arg
 		s, t, err := SplitToolName(tool, servers())
 		return s, t, args, false, err == nil
 	}
-	// serve's namespaced tool methods ("server.tool").
+	// Legacy namespaced tool methods ("server.tool").
 	switch req.Method {
 	case MethodInitialize, MethodPing, MethodShutdown, "list_tools", "list_servers", "search_tools":
 		return "", "", nil, false, false

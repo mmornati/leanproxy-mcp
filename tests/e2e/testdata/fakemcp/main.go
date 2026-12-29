@@ -125,8 +125,7 @@ func handle(req request) (interface{}, map[string]interface{}) {
 		}
 		if p.Name == "missing_owner" {
 			// #296 acceptance criterion: this exact code/message must reach
-			// the client unchanged through both `server run --stdio` and
-			// `serve`.
+			// the client unchanged.
 			return nil, map[string]interface{}{
 				"code":    -32602,
 				"message": "missing owner",

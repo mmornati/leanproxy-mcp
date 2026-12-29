@@ -5,8 +5,6 @@ import (
 	"fmt"
 	"strings"
 	"time"
-
-	"github.com/mmornati/leanproxy-mcp/pkg/proxy"
 )
 
 type StatusDisplay struct {
@@ -19,7 +17,7 @@ func NewStatusDisplay() *StatusDisplay {
 	}
 }
 
-func (sd *StatusDisplay) RenderTable(statusList proxy.ServerStatusList) string {
+func (sd *StatusDisplay) RenderTable(statusList ServerStatusList) string {
 	if len(statusList.Servers) == 0 {
 		return "No servers configured"
 	}
@@ -50,7 +48,7 @@ func (sd *StatusDisplay) RenderTable(statusList proxy.ServerStatusList) string {
 		}
 
 		lastResponse := formatDuration(time.Since(server.LastResponseTime))
-		if server.Status == proxy.StatusStopped || server.LastResponseTime.IsZero() {
+		if server.Status == StatusStopped || server.LastResponseTime.IsZero() {
 			lastResponse = "-"
 		}
 		if len(lastResponse) < 10 {
@@ -68,7 +66,7 @@ func (sd *StatusDisplay) RenderTable(statusList proxy.ServerStatusList) string {
 	return builder.String()
 }
 
-func (sd *StatusDisplay) RenderVerbose(statusList proxy.ServerStatusList) string {
+func (sd *StatusDisplay) RenderVerbose(statusList ServerStatusList) string {
 	if len(statusList.Servers) == 0 {
 		return "No servers configured"
 	}
@@ -80,7 +78,7 @@ func (sd *StatusDisplay) RenderVerbose(statusList proxy.ServerStatusList) string
 		builder.WriteString(fmt.Sprintf("  Status: %s\n", server.Status))
 		builder.WriteString(fmt.Sprintf("  Uptime: %s\n", formatDuration(server.Uptime)))
 
-		if server.Status == proxy.StatusStopped {
+		if server.Status == StatusStopped {
 			builder.WriteString("  Last Error: -\n")
 		} else if !server.LastResponseTime.IsZero() {
 			builder.WriteString(fmt.Sprintf("  Last Response: %s\n", formatDuration(time.Since(server.LastResponseTime))))
@@ -114,14 +112,14 @@ func (sd *StatusDisplay) RenderVerbose(statusList proxy.ServerStatusList) string
 	return builder.String()
 }
 
-func (sd *StatusDisplay) RenderCompact(status proxy.ServerStatus) string {
+func (sd *StatusDisplay) RenderCompact(status ServerStatus) string {
 	return fmt.Sprintf("[%s] %s (%s)",
 		status.Status,
 		status.Name,
 		formatDuration(status.Uptime))
 }
 
-func (sd *StatusDisplay) RenderJSON(statusList proxy.ServerStatusList) (string, error) {
+func (sd *StatusDisplay) RenderJSON(statusList ServerStatusList) (string, error) {
 	output, err := json.MarshalIndent(statusList, "", "  ")
 	if err != nil {
 		return "", fmt.Errorf("status display: marshal json: %w", err)

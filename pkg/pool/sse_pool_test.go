@@ -323,16 +323,6 @@ func TestSSEPoolServerCount(t *testing.T) {
 	}
 }
 
-func TestSSEPoolSendRequestNotFound(t *testing.T) {
-	pool := NewSSEPool(nil)
-	defer pool.Close()
-
-	_, err := pool.SendRequest(context.Background(), "nonexistent", nil, 30*time.Second)
-	if err == nil {
-		t.Error("expected error for nonexistent server")
-	}
-}
-
 func TestSSEPoolSendRequestToServerNotFound(t *testing.T) {
 	pool := NewSSEPool(nil)
 	defer pool.Close()

@@ -616,8 +616,8 @@ func requestIDString(id interface{}) string {
 }
 
 // McpMethodNameAttr returns the semconv `mcp.method.name` attribute. It is
-// exported so other packages (e.g. serve's own dispatch loop) that build
-// spans outside the pkg/mcp pipeline can reuse the same key.
+// exported so other packages that build spans outside the pkg/mcp pipeline
+// can reuse the same key.
 func McpMethodNameAttr(method string) attribute.KeyValue {
 	return semconv.McpMethodNameKey.String(method)
 }

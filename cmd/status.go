@@ -15,7 +15,6 @@ import (
 
 	"github.com/mmornati/leanproxy-mcp/pkg/migrate"
 	"github.com/mmornati/leanproxy-mcp/pkg/pool"
-	"github.com/mmornati/leanproxy-mcp/pkg/proxy"
 	"github.com/mmornati/leanproxy-mcp/pkg/registry"
 	"github.com/mmornati/leanproxy-mcp/pkg/statusfile"
 	"github.com/mmornati/leanproxy-mcp/pkg/utils"
@@ -95,32 +94,32 @@ func statusConfigPath() string {
 	return filepath.Join(home, ".config", "leanproxy_servers.yaml")
 }
 
-func getRunningStatusList() proxy.ServerStatusList {
+func getRunningStatusList() utils.ServerStatusList {
 	info, err := statusfile.ReadCurrentStatus()
 	if err != nil {
 		fmt.Printf("Error reading running status: %v\n", err)
-		return proxy.ServerStatusList{}
+		return utils.ServerStatusList{}
 	}
 	if info == nil {
 		fmt.Println("No running leanproxy instance found")
-		return proxy.ServerStatusList{}
+		return utils.ServerStatusList{}
 	}
 
 	fmt.Printf("Running leanproxy instance (PID: %d, started: %s, listen: %s)\n\n",
 		info.PID, info.StartedAt.Format("2006-01-02 15:04:05"), info.ListenAddr)
 
-	statusList := make([]proxy.ServerStatus, 0, len(info.Servers))
+	statusList := make([]utils.ServerStatus, 0, len(info.Servers))
 	for _, s := range info.Servers {
-		var healthStatus proxy.ServerHealthStatus
+		var healthStatus utils.ServerHealthStatus
 		switch s.Status {
 		case "running":
-			healthStatus = proxy.StatusRunning
+			healthStatus = utils.StatusRunning
 		case "error":
-			healthStatus = proxy.StatusError
+			healthStatus = utils.StatusError
 		case "stopped":
-			healthStatus = proxy.StatusStopped
+			healthStatus = utils.StatusStopped
 		default:
-			healthStatus = proxy.StatusUnresponsive
+			healthStatus = utils.StatusUnresponsive
 		}
 
 		var uptime time.Duration
@@ -128,7 +127,7 @@ func getRunningStatusList() proxy.ServerStatusList {
 			uptime, _ = time.ParseDuration(s.Uptime)
 		}
 
-		status := proxy.ServerStatus{
+		status := utils.ServerStatus{
 			Name:         s.Name,
 			Status:       healthStatus,
 			RequestCount: s.RequestCount,
@@ -139,13 +138,13 @@ func getRunningStatusList() proxy.ServerStatusList {
 		statusList = append(statusList, status)
 	}
 
-	return proxy.ServerStatusList{
+	return utils.ServerStatusList{
 		Timestamp: time.Now(),
 		Servers:   statusList,
 	}
 }
 
-func getRealStatusList() proxy.ServerStatusList {
+func getRealStatusList() utils.ServerStatusList {
 	ctx := context.Background()
 
 	configPath := statusConfigPath()
@@ -154,10 +153,10 @@ func getRealStatusList() proxy.ServerStatusList {
 		if !errors.Is(err, migrate.ErrConfigNotFound) {
 			fmt.Printf("Error loading config: %v\n", err)
 		}
-		return proxy.ServerStatusList{}
+		return utils.ServerStatusList{}
 	}
 	if cfg == nil || len(cfg.Servers) == 0 {
-		return proxy.ServerStatusList{}
+		return utils.ServerStatusList{}
 	}
 
 	stdioPool := pool.NewStdioPool(5, 5*time.Minute, slog.Default())
@@ -186,7 +185,7 @@ func getRealStatusList() proxy.ServerStatusList {
 	}
 
 	servers := unifiedPool.ListServers()
-	statusList := make([]proxy.ServerStatus, 0, len(servers))
+	statusList := make([]utils.ServerStatus, 0, len(servers))
 
 	for _, serverName := range servers {
 		state, _ := unifiedPool.GetServerState(serverName)
@@ -197,7 +196,7 @@ func getRealStatusList() proxy.ServerStatusList {
 			stats = stdioStats
 		}
 
-		status := proxy.ServerStatus{
+		status := utils.ServerStatus{
 			Name:         serverName,
 			RequestCount: stats.RequestCount,
 			ErrorRate:    calculateErrorRate(stats.ErrorCount, stats.RequestCount),
@@ -207,13 +206,13 @@ func getRealStatusList() proxy.ServerStatusList {
 
 		switch state {
 		case pool.StateIdle, pool.StateRunning, pool.StateBusy:
-			status.Status = proxy.StatusRunning
+			status.Status = utils.StatusRunning
 		case pool.StateError:
-			status.Status = proxy.StatusError
+			status.Status = utils.StatusError
 		case pool.StateStopped, pool.StateStopping:
-			status.Status = proxy.StatusStopped
+			status.Status = utils.StatusStopped
 		default:
-			status.Status = proxy.StatusUnresponsive
+			status.Status = utils.StatusUnresponsive
 		}
 
 		if stats.LastRequestAt.IsZero() {
@@ -233,7 +232,7 @@ func getRealStatusList() proxy.ServerStatusList {
 	stdioPool.Close()
 	httpPool.Close()
 
-	return proxy.ServerStatusList{
+	return utils.ServerStatusList{
 		Timestamp: time.Now(),
 		Servers:   statusList,
 	}
@@ -262,7 +261,7 @@ func getLastError(state pool.ServerState, stats pool.ServerStats) string {
 }
 
 func runStatusSingle() {
-	var statusList proxy.ServerStatusList
+	var statusList utils.ServerStatusList
 
 	if statusFlags.runningOnly {
 		statusList = getRunningStatusList()
@@ -322,7 +321,7 @@ func runStatusWatch() {
 			fmt.Println("\nStopped watching status")
 			return
 		case <-ticker.C:
-			var statusList proxy.ServerStatusList
+			var statusList utils.ServerStatusList
 			if statusFlags.runningOnly {
 				statusList = getRunningStatusList()
 			} else {
@@ -346,15 +345,15 @@ func runStatusWatch() {
 	}
 }
 
-func filterByServer(statusList proxy.ServerStatusList, serverName string) proxy.ServerStatusList {
-	filtered := make([]proxy.ServerStatus, 0)
+func filterByServer(statusList utils.ServerStatusList, serverName string) utils.ServerStatusList {
+	filtered := make([]utils.ServerStatus, 0)
 	for _, s := range statusList.Servers {
 		if s.Name == serverName {
 			filtered = append(filtered, s)
 			break
 		}
 	}
-	return proxy.ServerStatusList{
+	return utils.ServerStatusList{
 		Timestamp: statusList.Timestamp,
 		Servers:   filtered,
 	}

@@ -1,25 +1,21 @@
 package e2e
 
 import (
-	"bufio"
 	"encoding/json"
-	"fmt"
-	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
-	"syscall"
 	"testing"
 	"time"
 )
 
 // End-to-end coverage for issue #324 (auditable savings report): a real
 // session with the response governor on, through each front end
-// (`server run --stdio`, `server run --http`, `serve`), followed by a real
+// (`server run --stdio`, `server run --http`), followed by a real
 // `leanproxy-mcp report` invocation against the same isolated HOME,
-// checking the report picks up the governor's real counters and that the
-// three front ends behave identically.
+// checking the report picks up the governor's real counters and that
+// both front ends behave identically.
 
 func reportViaCLI(t *testing.T, proxyBin string, env []string, args ...string) (stdout string, exitCode int) {
 	t.Helper()
@@ -130,79 +126,6 @@ func TestSavingsReport_StreamableHTTP(t *testing.T) {
 	rep := decodeSavingsReport(t, out)
 	if saved := mechanismSaved(t, rep, "response_truncation"); saved <= 0 {
 		t.Errorf("response_truncation saved_tokens = %v, want > 0 (http front end)", saved)
-	}
-}
-
-func TestSavingsReport_Serve(t *testing.T) {
-	proxyBin, bigBin := buildGovernorBinaries(t)
-	cfg := writeGovernorConfig(t, bigBin, governorOn)
-	home := t.TempDir()
-	env := append(os.Environ(), "HOME="+home)
-
-	addr := fmt.Sprintf("127.0.0.1:%d", freePort(t))
-	cmd := exec.Command(proxyBin, "serve", "--config", cfg, "--listen", addr, "--metrics-bind", "off", "--dashboard-bind", "off")
-	cmd.Env = env
-	logs := &syncBuffer{}
-	cmd.Stdout, cmd.Stderr = logs, logs
-	if err := cmd.Start(); err != nil {
-		t.Fatalf("start serve: %v", err)
-	}
-	t.Cleanup(func() {
-		_ = cmd.Process.Signal(syscall.SIGTERM)
-		done := make(chan struct{})
-		go func() { _ = cmd.Wait(); close(done) }()
-		select {
-		case <-done:
-		case <-time.After(15 * time.Second):
-			_ = cmd.Process.Kill()
-			<-done
-		}
-	})
-	waitForPort(t, addr)
-
-	conn, err := net.DialTimeout("tcp", addr, 5*time.Second)
-	if err != nil {
-		t.Fatalf("dial serve: %v", err)
-	}
-	t.Cleanup(func() { _ = conn.Close() })
-	if _, err := conn.Write(serveAuthLine()); err != nil {
-		t.Fatal(err)
-	}
-	r := bufio.NewReaderSize(conn, 1<<20)
-	c := &protoClient{t: t,
-		send: func(b []byte) error { _, err := conn.Write(b); return err },
-		next: func(d time.Duration) (string, bool) {
-			_ = conn.SetReadDeadline(time.Now().Add(d))
-			line, err := r.ReadString('\n')
-			if err != nil {
-				return "", false
-			}
-			return strings.TrimRight(line, "\n"), true
-		},
-	}
-	protoInitialize(t, c, "2025-06-18")
-	resp := govViaNamespaced(c, "big", "big_text")
-	if resp.Error != nil {
-		t.Fatalf("big_text over serve: %v", resp.Error)
-	}
-
-	_ = cmd.Process.Signal(syscall.SIGTERM)
-	done := make(chan struct{})
-	go func() { _ = cmd.Wait(); close(done) }()
-	select {
-	case <-done:
-	case <-time.After(15 * time.Second):
-		_ = cmd.Process.Kill()
-		<-done
-	}
-	if t.Failed() {
-		t.Logf("serve logs:\n%s", logs.String())
-	}
-
-	out, _ := reportViaCLI(t, proxyBin, env, "--export", "json")
-	rep := decodeSavingsReport(t, out)
-	if saved := mechanismSaved(t, rep, "response_truncation"); saved <= 0 {
-		t.Errorf("response_truncation saved_tokens = %v, want > 0 (serve front end)", saved)
 	}
 }
 

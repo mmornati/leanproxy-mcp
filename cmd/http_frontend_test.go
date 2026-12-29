@@ -61,7 +61,7 @@ func TestHTTPAuthSettings(t *testing.T) {
 	}
 
 	// Explicit token, then env, then the serve token file.
-	if tok, src, err := httpAuthSettings("0.0.0.0:8765", flagToken, false, "", home); err != nil || tok != flagToken || src != "--http-token flag" {
+	if tok, src, err := httpAuthSettings("0.0.0.0:8765", flagToken, false, "env-"+strings.Repeat("b", 20), home); err != nil || tok != flagToken || src != "--http-token flag" {
 		t.Fatalf("flag token = %q %q %v", tok, src, err)
 	}
 	if _, _, err := httpAuthSettings("127.0.0.1:8765", "short", false, "", home); err == nil || !strings.Contains(err.Error(), "--http-token") {
@@ -75,10 +75,10 @@ func TestHTTPAuthSettings(t *testing.T) {
 	if err != nil || len(tok) != 64 || src != serveTokenPath(home) {
 		t.Fatalf("token file = %d chars, %q, %v", len(tok), src, err)
 	}
-	// The same file as serve: a second resolution reads it back.
-	again, _, err := resolveServeToken("", "", home)
+	// A second resolution reads it back.
+	again, _, err := resolveServeToken("", home)
 	if err != nil || again != tok {
-		t.Fatalf("serve does not share the token file: %v", err)
+		t.Fatalf("the stored token is not read back: %v", err)
 	}
 }
 

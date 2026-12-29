@@ -7,14 +7,17 @@ import (
 	"fmt"
 	"io/fs"
 	"log/slog"
-	"net"
 	"os"
 	"path/filepath"
 	"strings"
 )
 
-// serveTokenEnv names the environment variable that supplies the `serve`
-// auth token instead of the token file.
+// The bearer token of the HTTP front end. Its file and environment variable
+// keep the name of the removed `serve` command, which introduced them:
+// `server run --http`, `connect` and existing client configs rely on it.
+
+// serveTokenEnv names the environment variable that supplies the token
+// instead of the token file.
 const serveTokenEnv = "LEANPROXY_SERVE_TOKEN" // #nosec G101 -- this is the env var NAME, not a credential
 
 // serveTokenFileName is the token file created under ~/.config/leanproxy.
@@ -32,18 +35,12 @@ func serveTokenPath(home string) string {
 	return filepath.Join(home, ".config", "leanproxy", serveTokenFileName)
 }
 
-// resolveServeToken picks the token the `serve` listener requires: the
-// --auth-token flag, else $LEANPROXY_SERVE_TOKEN, else the token file under
-// home (created with a fresh random token on first start). source says
-// where the token came from, for the startup log; it never contains the
-// token itself.
-func resolveServeToken(flagToken, envToken, home string) (token, source string, err error) {
-	if flagToken != "" {
-		if err := checkServeToken(flagToken); err != nil {
-			return "", "", fmt.Errorf("--auth-token: %w", err)
-		}
-		return flagToken, "--auth-token flag", nil
-	}
+// resolveServeToken picks the token the HTTP front end requires when none
+// is given on the command line: $LEANPROXY_SERVE_TOKEN, else the token file
+// under home (created with a fresh random token on first start). source
+// says where the token came from, for the startup log; it never contains
+// the token itself.
+func resolveServeToken(envToken, home string) (token, source string, err error) {
 	if envToken != "" {
 		if err := checkServeToken(envToken); err != nil {
 			return "", "", fmt.Errorf("%s: %w", serveTokenEnv, err)
@@ -51,7 +48,7 @@ func resolveServeToken(flagToken, envToken, home string) (token, source string, 
 		return envToken, serveTokenEnv, nil
 	}
 	if home == "" {
-		return "", "", errors.New("cannot locate the home directory for the serve token file; pass --auth-token or set " + serveTokenEnv)
+		return "", "", errors.New("cannot locate the home directory for the serve token file; pass --http-token or set " + serveTokenEnv)
 	}
 	path := serveTokenPath(home)
 	token, err = loadOrCreateServeToken(path)
@@ -93,7 +90,7 @@ func loadOrCreateServeToken(path string) (string, error) {
 		}
 		f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 		if errors.Is(err, fs.ErrExist) {
-			// Another serve process created it first: read theirs.
+			// Another process created it first: read theirs.
 			continue
 		}
 		if err != nil {
@@ -139,35 +136,4 @@ func generateServeToken() (string, error) {
 		return "", fmt.Errorf("generate serve token: %w", err)
 	}
 	return hex.EncodeToString(b), nil
-}
-
-// isLoopbackListenAddr reports whether a --listen address only binds a
-// loopback interface. An empty host (":8080") binds every interface, and a
-// host name other than "localhost" is not trusted to resolve to loopback.
-func isLoopbackListenAddr(addr string) bool {
-	host, _, err := net.SplitHostPort(addr)
-	if err != nil {
-		return false
-	}
-	if strings.EqualFold(host, "localhost") {
-		return true
-	}
-	ip := net.ParseIP(host)
-	return ip != nil && ip.IsLoopback()
-}
-
-// serveAuthSettings validates the auth flags against the listen address and
-// returns the token to require ("" with noAuth). --no-auth is refused on a
-// non-loopback address and together with an explicit token.
-func serveAuthSettings(listenAddr, flagToken string, noAuth bool, envToken, home string) (token, source string, err error) {
-	if noAuth {
-		if flagToken != "" {
-			return "", "", errors.New("--no-auth and --auth-token are mutually exclusive")
-		}
-		if !isLoopbackListenAddr(listenAddr) {
-			return "", "", fmt.Errorf("refusing to start: --no-auth is only allowed on a loopback address, not %q", listenAddr)
-		}
-		return "", "", nil
-	}
-	return resolveServeToken(flagToken, envToken, home)
 }

@@ -1,16 +1,12 @@
 package e2e
 
 import (
-	"bufio"
 	"encoding/json"
 	"fmt"
-	"net"
-	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
-	"syscall"
 	"testing"
 	"time"
 )
@@ -253,111 +249,6 @@ func TestPolicy_Stdio(t *testing.T) {
 	}
 	if !strings.Contains(string(out), "## Per-Tool Policy") || !strings.Contains(string(out), `rules[1] (match "`+e.server+`.delete_*") -> deny`) {
 		t.Fatalf("doctor security: %v\n%s", err, out)
-	}
-}
-
-func TestPolicy_Serve(t *testing.T) {
-	e := newPinEnv(t, "pols")
-	writePolicyUpstream(e)
-	cfg := e.policyConfig()
-	addr := fmt.Sprintf("127.0.0.1:%d", freePort(t))
-	logs := &syncBuffer{}
-	cmd := exec.Command(e.proxyBin, "serve", "--config", cfg, "--listen", addr, "--metrics-bind", "off", "--dashboard-bind", "off")
-	cmd.Env = append(os.Environ(), e.env()...)
-	cmd.Stdout, cmd.Stderr = logs, logs
-	if err := cmd.Start(); err != nil {
-		t.Fatalf("start serve: %v", err)
-	}
-	t.Cleanup(func() {
-		_ = cmd.Process.Signal(syscall.SIGTERM)
-		done := make(chan struct{})
-		go func() { _ = cmd.Wait(); close(done) }()
-		select {
-		case <-done:
-		case <-time.After(15 * time.Second):
-			_ = cmd.Process.Kill()
-			<-done
-		}
-		if t.Failed() {
-			t.Logf("serve logs:\n%s", logs.String())
-		}
-	})
-	waitForPort(t, addr)
-	dial := func() *protoClient {
-		conn, err := net.DialTimeout("tcp", addr, 5*time.Second)
-		if err != nil {
-			t.Fatal(err)
-		}
-		t.Cleanup(func() { _ = conn.Close() })
-		if _, err := conn.Write(serveAuthLine()); err != nil {
-			t.Fatal(err)
-		}
-		r := bufio.NewReader(conn)
-		return &protoClient{
-			t:    t,
-			send: func(b []byte) error { _, err := conn.Write(b); return err },
-			next: func(d time.Duration) (string, bool) {
-				_ = conn.SetReadDeadline(time.Now().Add(d))
-				line, err := r.ReadString('\n')
-				if err != nil {
-					return "", false
-				}
-				return strings.TrimRight(line, "\n"), true
-			},
-		}
-	}
-	c := newPolicyClient(dial())
-	protoInitializeWith(t, c.protoClient, map[string]interface{}{"elicitation": map[string]interface{}{}})
-	incapable := dial()
-	protoInitializeWith(t, incapable, map[string]interface{}{})
-
-	// Wait until the router knows the server's tools.
-	deadline := time.Now().Add(20 * time.Second)
-	for {
-		m := c.call("tools/call", map[string]interface{}{"name": e.server + ".echo", "arguments": map[string]string{}})
-		if m.Error == nil {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatalf("echo never routable: %s", m.raw)
-		}
-		time.Sleep(150 * time.Millisecond)
-	}
-
-	forms := func(tool string) []struct {
-		method string
-		params interface{}
-	} {
-		return []struct {
-			method string
-			params interface{}
-		}{
-			{"tools/call", map[string]interface{}{"name": e.server + "." + tool, "arguments": map[string]string{}}},
-			{"invoke_tool", map[string]interface{}{"server_name": e.server, "tool_name": tool, "arguments": map[string]string{}}},
-			{e.server + "." + tool, map[string]string{}},
-		}
-	}
-	for _, f := range forms("drop_tables") {
-		requirePolicyRefusal(t, c.call(f.method, f.params), "serve "+f.method+" unknown", "policy.unknown_tools: deny")
-	}
-	for _, f := range forms("delete_all") {
-		requirePolicyRefusal(t, c.call(f.method, f.params), "serve "+f.method+" deny", "rules[1]")
-	}
-
-	c.set("approve")
-	if m := c.call("tools/call", map[string]interface{}{"name": e.server + ".add", "arguments": map[string]string{}}); m.Error != nil {
-		t.Fatalf("serve approved add: %s", m.raw)
-	}
-	c.set("deny")
-	requirePolicyRefusal(t, c.call("tools/call", map[string]interface{}{"name": e.server + ".wipe", "arguments": map[string]string{}}), "serve denied wipe", "the user denied it")
-	requirePolicyRefusal(t, incapable.call("tools/call", map[string]interface{}{"name": e.server + ".add", "arguments": map[string]string{}}), "serve incapable", "does not support MCP elicitation")
-	if len(requestsOf(incapable, 0, "elicitation/create")) != 0 {
-		t.Fatal("the incapable connection must never be asked")
-	}
-
-	calls := strings.Fields(e.upstreamCalls())
-	if strings.Join(calls, ",") != "echo,add" {
-		t.Fatalf("upstream calls %v: refused calls must never reach the upstream", calls)
 	}
 }
 

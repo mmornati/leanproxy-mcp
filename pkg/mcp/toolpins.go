@@ -25,7 +25,7 @@ import (
 //     carry a one-line warning about the ones awaiting approval;
 //   - its Middleware refuses calls to blocked tools in both front ends,
 //     whatever form the call takes: tools/call with a namespaced name,
-//     invoke_tool (stdio's gateway tool or serve's method) and serve's
+//     invoke_tool (the gateway tool or the legacy method) and legacy
 //     namespaced "server.tool" methods.
 //
 // What is blocked depends on the mode (toolpin.Pinner.Check): in warn

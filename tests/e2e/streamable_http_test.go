@@ -566,13 +566,17 @@ func TestStreamableHTTP_Policy(t *testing.T) {
 	}
 	c.set("deny")
 	requirePolicyRefusal(t, c.call("tools/call", invoke(e.server, "add")), "confirm deny", "requires confirmation")
-	if n := c.askedCount(); n != 2 {
-		t.Fatalf("confirmations asked: %d, want 2", n)
+	requirePolicyRefusal(t, c.call("tools/call", map[string]interface{}{"name": e.server + ".wipe", "arguments": map[string]string{}}), "annotation rule, denied", "the user denied it")
+	if n := c.askedCount(); n != 3 {
+		t.Fatalf("confirmations asked: %d, want 3", n)
 	}
 
 	_, incapable := newHTTPProto(t, p.url)
 	protoInitializeWith(t, incapable, map[string]interface{}{})
 	requirePolicyRefusal(t, incapable.call("tools/call", invoke(e.server, "add")), "no elicitation", "does not support MCP elicitation")
+	if len(requestsOf(incapable, 0, "elicitation/create")) != 0 {
+		t.Fatal("the incapable session must never be asked")
+	}
 
 	if calls := strings.Fields(e.upstreamCalls()); strings.Join(calls, ",") != "echo,add" {
 		t.Fatalf("upstream calls %v: refused calls must never reach the upstream", calls)
@@ -611,7 +615,9 @@ func TestStreamableHTTP_Security(t *testing.T) {
 		"evil origin":   {withSID(map[string]string{"Authorization": "Bearer " + e2eServeToken, "Origin": "https://evil.example"}), http.StatusForbidden},
 		"evil host":     {withSID(map[string]string{"Authorization": "Bearer " + e2eServeToken, "Host": "evil.example:" + port}), http.StatusForbidden},
 		"missing token": {withSID(nil), http.StatusUnauthorized},
-		"wrong token":   {withSID(map[string]string{"Authorization": "Bearer " + e2eServeToken + "-wrong"}), http.StatusUnauthorized},
+		// A browser can send a text/plain POST cross-site without a preflight.
+		"cross-site post": {map[string]string{"Content-Type": "text/plain"}, http.StatusUnauthorized},
+		"wrong token":     {withSID(map[string]string{"Authorization": "Bearer " + e2eServeToken + "-wrong"}), http.StatusUnauthorized},
 	} {
 		resp, body := p.rawRequest(t, http.MethodPost, echo, tc.hdr)
 		if resp.StatusCode != tc.want {
@@ -623,6 +629,13 @@ func TestStreamableHTTP_Security(t *testing.T) {
 	}
 	if calls := e.upstreamCalls(); strings.TrimSpace(calls) != "" {
 		t.Fatalf("a rejected request reached the upstream: %q", calls)
+	}
+
+	if strings.Contains(p.logs.String(), e2eServeToken) {
+		t.Error("the auth token was logged")
+	}
+	if _, err := os.Stat(filepath.Join(p.home, ".config", "leanproxy", "serve.token")); err == nil {
+		t.Error("a token file was written although LEANPROXY_SERVE_TOKEN is set")
 	}
 
 	// Session lifecycle: a valid request works, DELETE ends the session,

@@ -477,7 +477,7 @@ func TestTakeFields(t *testing.T) {
 			wantParams: `{"name":"invoke_tool","arguments":{"server":"s","tool":"t","arguments":` + args + `}}`,
 		},
 		{
-			name:       "serve method form",
+			name:       "legacy method form",
 			req:        &Request{Method: "invoke_tool", Params: json.RawMessage(`{"server_name":"s","fields":"a,b","tool_name":"t","arguments":` + args + `}`)},
 			wantFields: `"a,b"`,
 			wantParams: `{"server_name":"s","tool_name":"t","arguments":` + args + `}`,
