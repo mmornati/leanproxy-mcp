@@ -42,6 +42,29 @@ const (
 	codeFile = "execute_code.js"
 )
 
+// Where the kernel does not enforce a limit (see kernelMemoryLimit and
+// kernelCPUKill) the worker ends its own process: the watchdog goroutine
+// keeps running while the program is inside native code that an interrupt
+// cannot reach.
+const (
+	// hardMemoryFactor: the heap size, as a multiple of the memory limit,
+	// at which the process ends (RLIMIT_AS on Linux allows the same).
+	hardMemoryFactor = 2
+	// cpuKillGrace is how long an interrupted program may keep running
+	// after the CPU soft limit (the kernel's hard limit is one second
+	// above the soft one).
+	cpuKillGrace = time.Second
+	// The messages deathKind recognizes on the sandbox's stderr.
+	hardStopMemory = "codemode worker: out of memory (heap far beyond the memory limit)"
+	hardStopCPU    = "codemode worker: CPU time limit exceeded (the program did not stop)"
+)
+
+// hardStop ends the sandbox process.
+func hardStop(msg string) {
+	fmt.Fprintln(os.Stderr, msg)
+	os.Exit(3)
+}
+
 // limitError is an uncatchable interrupt: the VM stops, the proxy gets
 // its kind.
 type limitError struct {
@@ -191,6 +214,12 @@ func (w *worker) watch() (stop func()) {
 	xcpu := make(chan os.Signal, 1)
 	notifyCPULimit(xcpu)
 	go func() {
+		var cpuKill *time.Timer
+		defer func() {
+			if cpuKill != nil {
+				cpuKill.Stop()
+			}
+		}()
 		limit := w.limits.memoryBytes()
 		sample := []metrics.Sample{{Name: "/memory/classes/heap/objects:bytes"}}
 		tick := time.NewTicker(memoryPoll)
@@ -201,10 +230,24 @@ func (w *worker) watch() (stop func()) {
 				return
 			case <-xcpu:
 				w.vm.Interrupt(&limitError{KindCPU, fmt.Sprintf("CPU time limit exceeded (%s)", w.limits.CPUTime)})
+				if !kernelCPUKill && cpuKill == nil {
+					// The kernel will not kill at the hard limit: do it
+					// here if native code keeps running.
+					cpuKill = time.AfterFunc(cpuKillGrace, func() { hardStop(hardStopCPU) })
+				}
 			case <-tick.C:
 				metrics.Read(sample)
-				if sample[0].Value.Kind() == metrics.KindUint64 && sample[0].Value.Uint64() > limit {
+				if sample[0].Value.Kind() != metrics.KindUint64 {
+					continue
+				}
+				heap := sample[0].Value.Uint64()
+				if heap > limit {
 					w.vm.Interrupt(&limitError{KindMemory, fmt.Sprintf("memory limit exceeded (%d MiB)", w.limits.MaxMemoryMB)})
+				}
+				if !kernelMemoryLimit && heap > hardMemoryFactor*limit {
+					// No kernel limit stops an allocation in native code,
+					// which the interrupt cannot reach: end the process.
+					hardStop(hardStopMemory)
 				}
 			}
 		}

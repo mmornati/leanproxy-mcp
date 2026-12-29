@@ -15,6 +15,17 @@ import (
 // limits (RLIMIT_CPU, RLIMIT_AS, ...) on the sandbox process.
 const HardLimits = true
 
+const (
+	// kernelMemoryLimit: RLIMIT_AS refuses memory beyond the limit.
+	kernelMemoryLimit = true
+	// kernelCPUKill: the kernel kills at the RLIMIT_CPU hard limit.
+	kernelCPUKill = true
+)
+
+// LimitsWarning says which hard limits this platform lacks ("" when it
+// has them all), for the startup log.
+func LimitsWarning() string { return "" }
+
 // applyOSLimits sets the sandbox process's own resource limits before any
 // program code runs:
 //
