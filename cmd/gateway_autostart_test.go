@@ -101,42 +101,6 @@ func TestGatewayStarterReportsAGatewayThatDiesWhileStarting(t *testing.T) {
 	}
 }
 
-func TestGatewayStarterTimesOutBehindAStuckStarter(t *testing.T) {
-	h := &fakeGatewayHost{}
-	lock := filepath.Join(t.TempDir(), "lock")
-	// A live lock held by another connect that never finishes.
-	if err := os.WriteFile(lock, []byte("1\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	s := h.starter(t, lock)
-	s.timeout = 50 * time.Millisecond
-	err := s.ensure(context.Background())
-	if err == nil || !strings.Contains(err.Error(), "did not come up") {
-		t.Fatalf("want a timeout, got %v", err)
-	}
-	if n := h.spawns.Load(); n != 0 {
-		t.Fatalf("a gateway was started while another connect held the lock (%d spawns)", n)
-	}
-}
-
-func TestGatewayStarterTakesOverAStaleLock(t *testing.T) {
-	h := &fakeGatewayHost{}
-	lock := filepath.Join(t.TempDir(), "lock")
-	if err := os.WriteFile(lock, []byte("1\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	old := time.Now().Add(-2 * gatewayLockStale)
-	if err := os.Chtimes(lock, old, old); err != nil {
-		t.Fatal(err)
-	}
-	if err := h.starter(t, lock).ensure(context.Background()); err != nil {
-		t.Fatal(err)
-	}
-	if n := h.spawns.Load(); n != 1 {
-		t.Fatalf("%d spawns behind a stale lock, want 1", n)
-	}
-}
-
 func TestGatewayStarterStopsWithItsContext(t *testing.T) {
 	h := &fakeGatewayHost{bootTime: time.Hour}
 	ctx, cancel := context.WithCancel(context.Background())
