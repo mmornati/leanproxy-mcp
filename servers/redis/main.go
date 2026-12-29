@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 
@@ -30,6 +31,12 @@ func main() {
 		os.Exit(1)
 	}
 	defer client.Close()
+
+	if cfg.ReadOnly {
+		fmt.Fprintln(os.Stderr, "redis server running in read-only mode: redis_set and redis_delete are disabled; set LEANPROXY_REDIS_READ_ONLY=false to enable them")
+	} else {
+		fmt.Fprintln(os.Stderr, "WARNING: redis server running with LEANPROXY_REDIS_READ_ONLY=false: redis_set and redis_delete can modify and remove keys")
+	}
 
 	srv := newServer(logger, client)
 	srv.Run("redis")
@@ -77,6 +84,18 @@ func getConfig() redistools.Config {
 	if ma := os.Getenv("LEANPROXY_REDIS_MAX_ARRAY_LEN"); ma != "" {
 		if n, err := parseInt(ma); err == nil {
 			cfg.MaxArrayLen = int64(n)
+		}
+	}
+
+	if mk := os.Getenv("LEANPROXY_REDIS_MAX_KEYS"); mk != "" {
+		if n, err := parseInt(mk); err == nil && n > 0 {
+			cfg.MaxKeys = n
+		}
+	}
+
+	if ro := os.Getenv("LEANPROXY_REDIS_READ_ONLY"); ro != "" {
+		if b, err := strconv.ParseBool(ro); err == nil {
+			cfg.ReadOnly = b
 		}
 	}
 

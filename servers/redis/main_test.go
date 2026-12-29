@@ -21,8 +21,16 @@ func TestGetConfig_Defaults(t *testing.T) {
 	os.Unsetenv("LEANPROXY_REDIS_COMMAND_TIMEOUT")
 	os.Unsetenv("LEANPROXY_REDIS_MAX_BULK_LEN")
 	os.Unsetenv("LEANPROXY_REDIS_MAX_ARRAY_LEN")
+	os.Unsetenv("LEANPROXY_REDIS_MAX_KEYS")
+	os.Unsetenv("LEANPROXY_REDIS_READ_ONLY")
 
 	cfg := getConfig()
+	if !cfg.ReadOnly {
+		t.Error("expected read-only mode to default to true")
+	}
+	if cfg.MaxKeys != redistools.DefaultMaxKeys {
+		t.Errorf("max keys = %d, want %d", cfg.MaxKeys, redistools.DefaultMaxKeys)
+	}
 	if cfg.Address != "127.0.0.1:6379" {
 		t.Errorf("expected default address 127.0.0.1:6379, got %q", cfg.Address)
 	}
@@ -58,8 +66,16 @@ func TestGetConfig_FromEnv(t *testing.T) {
 	t.Setenv("LEANPROXY_REDIS_COMMAND_TIMEOUT", "3s")
 	t.Setenv("LEANPROXY_REDIS_MAX_BULK_LEN", "1024")
 	t.Setenv("LEANPROXY_REDIS_MAX_ARRAY_LEN", "10")
+	t.Setenv("LEANPROXY_REDIS_MAX_KEYS", "500")
+	t.Setenv("LEANPROXY_REDIS_READ_ONLY", "false")
 
 	cfg := getConfig()
+	if cfg.ReadOnly {
+		t.Error("expected read-only mode to be false when LEANPROXY_REDIS_READ_ONLY=false")
+	}
+	if cfg.MaxKeys != 500 {
+		t.Errorf("max keys = %d, want 500", cfg.MaxKeys)
+	}
 	if cfg.Address != "10.0.0.1:6380" {
 		t.Errorf("address = %q, want 10.0.0.1:6380", cfg.Address)
 	}
@@ -83,6 +99,15 @@ func TestGetConfig_FromEnv(t *testing.T) {
 	}
 	if cfg.MaxArrayLen != 10 {
 		t.Errorf("max array len = %d, want 10", cfg.MaxArrayLen)
+	}
+}
+
+func TestGetConfig_ReadOnlyInvalidValueKeepsDefault(t *testing.T) {
+	for _, value := range []string{"not-a-bool", "no", "off", "disabled"} {
+		t.Setenv("LEANPROXY_REDIS_READ_ONLY", value)
+		if cfg := getConfig(); !cfg.ReadOnly {
+			t.Errorf("LEANPROXY_REDIS_READ_ONLY=%q must keep the safe default (true)", value)
+		}
 	}
 }
 
