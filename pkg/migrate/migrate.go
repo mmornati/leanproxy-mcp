@@ -6,6 +6,8 @@ import (
 	"os"
 
 	"gopkg.in/yaml.v3"
+
+	"github.com/mmornati/leanproxy-mcp/internal/paths"
 )
 
 type ScanResult struct {
@@ -266,13 +268,6 @@ func (m *Migrator) ImportWithOptions(ctx context.Context, servers []DiscoveredSe
 	return result, nil
 }
 
-func userConfigPath() string {
-	if path := os.Getenv("LEANPROXY_CONFIG"); path != "" {
-		return path
-	}
-	return expandPath("~/.config/leanproxy_servers.yaml")
-}
-
 func (m *Migrator) ImportAll(ctx context.Context, servers []DiscoveredServer, yes bool) (*ImportResult, error) {
-	return m.Import(ctx, servers, userConfigPath(), yes)
+	return m.Import(ctx, servers, paths.ConfigFile(), yes)
 }

@@ -81,22 +81,6 @@ func unauthorized(w http.ResponseWriter) {
 	http.Error(w, "Unauthorized", http.StatusUnauthorized)
 }
 
-func isLoopback(r *http.Request) bool {
-	remoteAddr := r.RemoteAddr
-	if h, _, err := net.SplitHostPort(remoteAddr); err == nil {
-		remoteAddr = h
-	}
-	if remoteAddr == "localhost" || remoteAddr == "127.0.0.1" || remoteAddr == "::1" {
-		return true
-	}
-	remoteIP := net.ParseIP(remoteAddr)
-	if remoteIP != nil && remoteIP.IsLoopback() {
-		return true
-	}
-
-	return false
-}
-
 // handleLoginPage serves the sign-in page: static HTML with no data and
 // no secret. It does not look at the code in the URL, so a link preview or
 // a prefetch of the address cannot spend it; only the page's script does,

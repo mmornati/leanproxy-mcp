@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/mmornati/leanproxy-mcp/internal/gateway"
 	"github.com/mmornati/leanproxy-mcp/pkg/bridge"
 	"github.com/mmornati/leanproxy-mcp/pkg/mcp"
 	"github.com/mmornati/leanproxy-mcp/pkg/pool"
@@ -30,8 +31,8 @@ func TestConnectAgainstTheRealFrontEnd(t *testing.T) {
 		wantChallenge string
 		wantOut       string
 	}{
-		{"proves itself", nil, challengeOn, `"protocolVersion"`},
-		{"behind a proxy", []string{"mcp.example.com"}, challengeOff, "--http-allowed-hosts"},
+		{"proves itself", nil, gateway.ChallengeOn, `"protocolVersion"`},
+		{"behind a proxy", []string{"mcp.example.com"}, gateway.ChallengeOff, "--http-allowed-hosts"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			home := t.TempDir()
@@ -61,7 +62,7 @@ func TestConnectAgainstTheRealFrontEnd(t *testing.T) {
 			deadline := time.Now().Add(5 * time.Second)
 			for len(gateways) == 0 && time.Now().Before(deadline) {
 				time.Sleep(10 * time.Millisecond)
-				gateways = ownGateways(home)
+				gateways = gateway.Own(home)
 			}
 			if len(gateways) != 1 {
 				t.Fatalf("the gateway's status was not found: %v", gateways)
@@ -73,7 +74,7 @@ func TestConnectAgainstTheRealFrontEnd(t *testing.T) {
 			var out bytes.Buffer
 			b := bridge.New(bridge.Options{
 				URL: gateways[0].HTTP.URL, Token: token, Logger: slog.New(slog.DiscardHandler),
-				Unproven: gatewayVoucher(func() []statusfile.StatusInfo { return ownGateways(home) }),
+				Unproven: gateway.Voucher(func() []statusfile.StatusInfo { return gateway.Own(home) }),
 			}, &out)
 			_ = b.Run(context.Background(), strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"t","version":"1"}}}`+"\n"))
 			if !strings.Contains(out.String(), tc.wantOut) {

@@ -26,11 +26,11 @@ Displays a table with trust score, maintenance status, and download metrics
 for each matching server. Scores below 40 are considered low trust.
 
 Usage:
-  leanproxy marketplace search <query>
+  leanproxy-mcp marketplace search <query>
 
 Examples:
-  leanproxy marketplace search github
-  leanproxy marketplace search database`,
+  leanproxy-mcp marketplace search github
+  leanproxy-mcp marketplace search database`,
 		Args: cobra.ExactArgs(1),
 		RunE: runMarketplaceSearch,
 	}
@@ -66,7 +66,7 @@ func runMarketplaceSearch(cmd *cobra.Command, args []string) error {
 	}
 	if index == nil || len(index.Entries) == 0 {
 		fmt.Fprintf(cmd.OutOrStdout(),
-			"Registry cache is empty. Run `leanproxy marketplace sync` to populate it, then retry this search.\n")
+			"Registry cache is empty. Run `leanproxy-mcp marketplace sync` to populate it, then retry this search.\n")
 		return nil
 	}
 

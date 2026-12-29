@@ -23,7 +23,7 @@ var (
 		Long: `Compare each installed server's pinned version (servers[].installed_from) against
 the version currently in the registry cache and list the ones that differ.
 
-Run 'leanproxy marketplace sync' first to refresh the cache.`,
+Run 'leanproxy-mcp marketplace sync' first to refresh the cache.`,
 		Args: cobra.NoArgs,
 		RunE: runMarketplaceOutdated,
 	}
@@ -100,7 +100,7 @@ func runMarketplaceOutdated(cmd *cobra.Command, args []string) error {
 		fmt.Fprintf(w, "%s\t%s\t%s\t%s\n", o.name, registry.FormatString(o.registrySource), o.installed, o.current)
 	}
 	w.Flush()
-	fmt.Fprintln(stdout, "\nRun `leanproxy marketplace update <name>` to update one.")
+	fmt.Fprintln(stdout, "\nRun `leanproxy-mcp marketplace update <name>` to update one.")
 
 	return nil
 }
@@ -139,7 +139,7 @@ func runMarketplaceUpdate(cmd *cobra.Command, args []string) error {
 
 	entry, found := findFeedEntry(cache.Entries, lookupName)
 	if !found {
-		return fmt.Errorf("server %q was not found in the registry cache; run `leanproxy marketplace sync`", lookupName)
+		return fmt.Errorf("server %q was not found in the registry cache; run `leanproxy-mcp marketplace sync`", lookupName)
 	}
 
 	preview, err := migrate.PreviewServerConfig(migrate.CacheEntry{

@@ -404,7 +404,8 @@ func hasRule(fs []Finding, rule string) bool {
 
 func (s *Scanner) allowedHost(h string, serverDomains []string) bool {
 	switch h {
-	case "localhost", "127.0.0.1", "::1", "example.com", "example.org", "example.net":
+	case "localhost", "127.0.0.1", "::1", "example.com", "example.org", "example.net",
+		"json-schema.org": // the "$schema" of generated input schemas
 		return true
 	}
 	for _, list := range [][]string{s.allowed, serverDomains} {

@@ -15,6 +15,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/mmornati/leanproxy-mcp/internal/paths"
 	"github.com/mmornati/leanproxy-mcp/pkg/httpsec"
 	"github.com/mmornati/leanproxy-mcp/pkg/statusfile"
 	"github.com/mmornati/leanproxy-mcp/pkg/streamhttp"
@@ -205,11 +206,11 @@ WantedBy=default.target
 
 // dashboardTokenPath is the token file of the daemon's dashboard.
 func dashboardTokenPath(home string) string {
-	return filepath.Join(home, ".config", "leanproxy", "dashboard.token")
+	return paths.ConfigDir(home, "dashboard.token")
 }
 
 func daemonLogFile(home string) string {
-	return filepath.Join(home, ".leanproxy", "logs", "daemon.log")
+	return paths.StateDir(home, "logs", "daemon.log")
 }
 
 func launchdPlistPath(home string) string {

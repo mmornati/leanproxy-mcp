@@ -5,11 +5,11 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"os"
-	"path/filepath"
 	"sort"
 	"strings"
 	"time"
+
+	"github.com/mmornati/leanproxy-mcp/internal/paths"
 )
 
 // SimilarityLimit bounds the number of "did you mean" suggestions returned by
@@ -218,7 +218,7 @@ func (i *Installer) Resolve(ctx context.Context, serverID string) (CacheEntry, e
 }
 
 // Install builds a ServerConfig from the cache entry, merges it into the user
-// config at i.ConfigPath (writing through MarshalConfig), and — if
+// config at i.ConfigPath (see EditServers), and — if
 // StopExisting is true — gracefully stops any running instance that shares the
 // target name via the provided Stopper.
 //
@@ -258,7 +258,7 @@ func (i *Installer) Install(ctx context.Context, entry CacheEntry, opts InstallO
 
 	path := i.ConfigPath
 	if path == "" {
-		path = defaultUserConfigPath()
+		path = paths.ConfigFile()
 	}
 
 	cfg, err := LoadConfig(ctx, path)
@@ -313,18 +313,18 @@ func (i *Installer) Install(ctx context.Context, entry CacheEntry, opts InstallO
 		}
 	}
 
-	if replaced {
-		cfg.Servers[existingIdx] = sc
-	} else {
-		cfg.Servers = append(cfg.Servers, sc)
-	}
-
 	if opts.DryRun {
 		result.DryRun = true
 		return result, nil
 	}
 
-	if err := SaveConfig(path, cfg); err != nil {
+	err = EditServers(ctx, path, func(l *ServerList) error {
+		if replaced {
+			return l.Replace(sc)
+		}
+		return l.Add(sc)
+	})
+	if err != nil {
 		return nil, fmt.Errorf("installer: save config: %w", err)
 	}
 
@@ -336,69 +336,6 @@ func (i *Installer) Install(ctx context.Context, entry CacheEntry, opts InstallO
 		"path", path)
 
 	return result, nil
-}
-
-// SaveConfig writes cfg to path with 0600 permissions, creating the parent
-// directory if needed. The write is atomic: a temp file in the same
-// directory is created, fsynced, then renamed over the target.
-func SaveConfig(path string, cfg *Config) error {
-	if path == "" {
-		return fmt.Errorf("installer: empty config path")
-	}
-	data, err := MarshalConfig(cfg)
-	if err != nil {
-		return fmt.Errorf("installer: marshal config: %w", err)
-	}
-
-	dir := filepath.Dir(path)
-	if err := os.MkdirAll(dir, 0700); err != nil {
-		return fmt.Errorf("installer: create config dir: %w", err)
-	}
-
-	tmp, err := os.CreateTemp(dir, ".leanproxy-*.yaml.tmp") // #nosec G304 -- path provided by caller via opts
-	if err != nil {
-		return fmt.Errorf("installer: create temp file: %w", err)
-	}
-	tmpName := tmp.Name()
-	cleanup := func() {
-		_ = tmp.Close()
-		_ = os.Remove(tmpName)
-	}
-
-	if _, err := tmp.Write(data); err != nil {
-		cleanup()
-		return fmt.Errorf("installer: write temp file: %w", err)
-	}
-	if err := tmp.Chmod(0600); err != nil {
-		cleanup()
-		return fmt.Errorf("installer: chmod temp file: %w", err)
-	}
-	if err := tmp.Sync(); err != nil {
-		cleanup()
-		return fmt.Errorf("installer: sync temp file: %w", err)
-	}
-	if err := tmp.Close(); err != nil {
-		_ = os.Remove(tmpName)
-		return fmt.Errorf("installer: close temp file: %w", err)
-	}
-	if err := os.Rename(tmpName, path); err != nil {
-		_ = os.Remove(tmpName)
-		return fmt.Errorf("installer: rename temp file: %w", err)
-	}
-	return nil
-}
-
-// defaultUserConfigPath returns the standard user config path used when no
-// override is supplied via the Installer. It mirrors userConfigPath in cmd/.
-func defaultUserConfigPath() string {
-	if p := os.Getenv("LEANPROXY_CONFIG"); p != "" {
-		return p
-	}
-	home, err := os.UserHomeDir()
-	if err != nil || home == "" {
-		return filepath.Join(".config", "leanproxy_servers.yaml")
-	}
-	return filepath.Join(home, ".config", "leanproxy_servers.yaml")
 }
 
 // buildServerConfig converts a CacheEntry into a ServerConfig that the rest of

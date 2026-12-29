@@ -12,6 +12,8 @@ import (
 	"sync"
 	"time"
 
+	"github.com/mmornati/leanproxy-mcp/internal/atomicfile"
+	"github.com/mmornati/leanproxy-mcp/internal/paths"
 	"github.com/mmornati/leanproxy-mcp/pkg/registry/mcpregistry"
 	"github.com/mmornati/leanproxy-mcp/pkg/utils"
 )
@@ -181,12 +183,12 @@ func (f *FeedFetcher) fetchNDJSON(ctx context.Context, feedURL, source string) (
 
 	resp, err := f.client.Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("registry feed: network error: %w\nHint: check your connection or try again later with `leanproxy marketplace sync`", err)
+		return nil, fmt.Errorf("registry feed: network error: %w\nHint: check your connection or try again later with `leanproxy-mcp marketplace sync`", err)
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("registry feed: registry returned HTTP %d\nHint: the registry may be temporarily unavailable; try again later with `leanproxy marketplace sync`", resp.StatusCode)
+		return nil, fmt.Errorf("registry feed: registry returned HTTP %d\nHint: the registry may be temporarily unavailable; try again later with `leanproxy-mcp marketplace sync`", resp.StatusCode)
 	}
 
 	entries := make([]RegistryFeedEntry, 0, 256)
@@ -254,13 +256,8 @@ func (f *FeedFetcher) store(index FeedIndex) error {
 		return fmt.Errorf("marshal index: %w", err)
 	}
 
-	tmpPath := path + ".tmp"
-	if err := os.WriteFile(tmpPath, data, 0600); err != nil {
-		return fmt.Errorf("write temp index: %w", err)
-	}
-	if err := os.Rename(tmpPath, path); err != nil {
-		_ = os.Remove(tmpPath)
-		return fmt.Errorf("atomic rename: %w", err)
+	if err := atomicfile.Write(path, data); err != nil {
+		return fmt.Errorf("write index: %w", err)
 	}
 
 	return nil
@@ -315,17 +312,17 @@ func (f *FeedFetcher) CacheStaleInfo() string {
 	age, err := f.CacheAge()
 	if err != nil {
 		f.logger.Warn("registry feed: failed to check cache age", "error", err)
-		return "registry cache is unreadable. Run `leanproxy marketplace sync` to rebuild."
+		return "registry cache is unreadable. Run `leanproxy-mcp marketplace sync` to rebuild."
 	}
 	if age < 0 {
 		f.logger.Warn("registry feed: cache timestamp is in the future; treating as unreadable")
-		return "registry cache timestamp is invalid. Run `leanproxy marketplace sync` to rebuild."
+		return "registry cache timestamp is invalid. Run `leanproxy-mcp marketplace sync` to rebuild."
 	}
 	if age == 0 {
 		return ""
 	}
 	if age >= CacheStaleThreshold {
-		return fmt.Sprintf("registry cache is %.0f hours old. Run `leanproxy marketplace sync` to refresh.", age.Hours())
+		return fmt.Sprintf("registry cache is %.0f hours old. Run `leanproxy-mcp marketplace sync` to refresh.", age.Hours())
 	}
 	return ""
 }
@@ -335,5 +332,5 @@ func LeanProxyDir() (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("home directory: %w", err)
 	}
-	return filepath.Join(home, ".leanproxy"), nil
+	return paths.StateDir(home), nil
 }

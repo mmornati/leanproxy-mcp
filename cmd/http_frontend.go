@@ -9,6 +9,7 @@ import (
 	"os"
 	"time"
 
+	"github.com/mmornati/leanproxy-mcp/internal/gateway"
 	"github.com/mmornati/leanproxy-mcp/pkg/httpsec"
 	"github.com/mmornati/leanproxy-mcp/pkg/mcp"
 	"github.com/mmornati/leanproxy-mcp/pkg/migrate"
@@ -178,7 +179,7 @@ func handleHTTP(handler *mcp.Handler, opts streamhttp.Options, ln net.Listener, 
 			URL:            srv.URL(),
 			Loopback:       loopback,
 			Auth:           srv.Authenticated(),
-			Challenge:      challengeState(srv.ServesChallenge()),
+			Challenge:      gateway.ChallengeState(srv.ServesChallenge()),
 			AllowedHosts:   opts.AllowedHosts,
 			AllowedOrigins: opts.AllowedOrigins,
 			MaxSessions:    opts.MaxSessions,

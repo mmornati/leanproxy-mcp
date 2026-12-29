@@ -88,7 +88,7 @@ The command resolves the registry entry, merges its definition into
 leanproxy_servers.yaml, optionally gracefully stops any running instance with
 the same name, and prints a token-cost preview of the new server.
 
-If the cache is empty or stale, run 'leanproxy marketplace sync' first.`,
+If the cache is empty or stale, run 'leanproxy-mcp marketplace sync' first.`,
 	Args:    cobra.ExactArgs(1),
 	Aliases: []string{"install"},
 	RunE:    runAdd,
@@ -96,7 +96,7 @@ If the cache is empty or stale, run 'leanproxy marketplace sync' first.`,
 
 func init() {
 	addRegistryCmd.Flags().BoolVar(&addServerForce, "force", false, "Overwrite an existing server definition with the same name")
-	addRegistryCmd.Flags().BoolVarP(&addServerYes, "yes", "y", false, "Skip the confirmation prompt when overwriting")
+	addRegistryCmd.Flags().BoolVarP(&addServerYes, "yes", "y", false, "Do not ask: replace an existing definition, and enable the server (without it, a server you do not confirm is installed with enabled: false)")
 	addRegistryCmd.Flags().BoolVar(&addServerDryRun, "dry-run", false, "Preview the install without writing the config")
 	addRegistryCmd.Flags().BoolVar(&addServerStopExisting, "stop-existing", true, "Gracefully stop any running server with the same name before replacing")
 	addRegistryCmd.Flags().IntVar(&addServerGracefulWait, "graceful-wait", 10, "Seconds to wait for graceful stop before proceeding (0 = no wait)")
@@ -139,7 +139,7 @@ func runAdd(cmd *cobra.Command, args []string) error {
 	}
 	if cache == nil || len(cache.Entries) == 0 {
 		return fmt.Errorf(
-			"registry cache is empty. Run `leanproxy marketplace sync` to populate it, then retry `%s`",
+			"registry cache is empty. Run `leanproxy-mcp marketplace sync` to populate it, then retry `%s`",
 			retryCommand(serverID),
 		)
 	}
@@ -162,7 +162,7 @@ func runAdd(cmd *cobra.Command, args []string) error {
 					fmt.Fprintln(stderr, "\nDid you mean one of:")
 					for _, s := range unknown.Suggested {
 						// Names come from the feed: quote them for the shell.
-						if suggestion, ok := migrate.SuggestCommand(s, "leanproxy", "add"); ok {
+						if suggestion, ok := migrate.SuggestCommand(s, "leanproxy-mcp", "add"); ok {
 							fmt.Fprintf(stderr, "  %s\n", suggestion)
 						}
 					}
@@ -302,19 +302,19 @@ func runAdd(cmd *cobra.Command, args []string) error {
 	}
 	if !result.DryRun {
 		fmt.Fprintln(stdout, "  Tools will be pinned automatically (trust-on-first-use) the first time this server starts;")
-		fmt.Fprintln(stdout, "  review them with `leanproxy tools pins`.")
+		fmt.Fprintln(stdout, "  review them with `leanproxy-mcp tools pins`.")
 	}
 
 	return nil
 }
 
-// retryCommand is the `leanproxy add <id>` line shown in messages, with
+// retryCommand is the `leanproxy-mcp add <id>` line shown in messages, with
 // the id quoted for the shell.
 func retryCommand(serverID string) string {
-	if c, ok := migrate.SuggestCommand(serverID, "leanproxy", "add"); ok {
+	if c, ok := migrate.SuggestCommand(serverID, "leanproxy-mcp", "add"); ok {
 		return c
 	}
-	return "leanproxy add <server-id>"
+	return "leanproxy-mcp add <server-id>"
 }
 
 // approveEnvRefs decides, for each variable of the operator's environment

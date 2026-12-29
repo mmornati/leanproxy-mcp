@@ -5,11 +5,11 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
-	"os/user"
 	"path/filepath"
 	"sync"
 	"time"
 
+	"github.com/mmornati/leanproxy-mcp/internal/paths"
 	"github.com/mmornati/leanproxy-mcp/internal/procinfo"
 )
 
@@ -75,21 +75,6 @@ type HTTPFrontendStatus struct {
 	Challenge string `json:"challenge,omitempty"`
 }
 
-// homeDir is the directory the status file lives under: $HOME when set
-// (os.UserHomeDir), like the tool cache, so a sandboxed HOME — the
-// benchmark harness, tests — never touches the real one; otherwise the
-// account's home from the user database.
-func homeDir() (string, error) {
-	if home, err := os.UserHomeDir(); err == nil && home != "" {
-		return home, nil
-	}
-	usr, err := user.Current()
-	if err != nil {
-		return "", fmt.Errorf("statusfile: get user home dir: %w", err)
-	}
-	return usr.HomeDir, nil
-}
-
 type FileStatusStore struct {
 	statusFile string
 	logger     *slog.Logger
@@ -111,11 +96,11 @@ func Dir() (string, error) {
 	if dir := os.Getenv(DirEnv); dir != "" {
 		return filepath.Clean(dir), nil
 	}
-	home, err := homeDir()
+	home, err := paths.Home()
 	if err != nil {
-		return "", err
+		return "", fmt.Errorf("statusfile: get user home dir: %w", err)
 	}
-	return filepath.Join(home, ".config", "leanproxy", "status"), nil
+	return paths.ConfigDir(home, "status"), nil
 }
 
 // EnsureDir creates the status directory (see Dir) for the owner only and

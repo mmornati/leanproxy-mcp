@@ -1,6 +1,6 @@
 //go:build !windows
 
-package cmd
+package gateway
 
 import (
 	"errors"
@@ -8,7 +8,7 @@ import (
 	"syscall"
 )
 
-// lockGatewayStart takes the gateway start lock: an flock(2) on the lock
+// lockStart takes the gateway start lock: an flock(2) on the lock
 // file. It returns a nil release when another process holds it.
 //
 // The kernel owns the lock, not the file's existence or age: it is
@@ -21,7 +21,7 @@ import (
 // that opened it just before then holds a lock on a file that is no longer
 // at the path: it notices (the path names another file, or none) and
 // starts over.
-func lockGatewayStart(path string) (release func(), err error) {
+func lockStart(path string) (release func(), err error) {
 	for {
 		f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o600) // #nosec G304 -- a fixed name under the user's own config directory
 		if err != nil {

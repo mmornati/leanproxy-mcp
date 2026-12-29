@@ -35,6 +35,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+
+	"github.com/mmornati/leanproxy-mcp/internal/paths"
 )
 
 // Mode is the tool pinning policy (security.tool_pinning.mode).
@@ -137,7 +139,7 @@ func DefaultPath() (string, error) {
 	if err != nil || home == "" {
 		return "", fmt.Errorf("toolpin: cannot determine the home directory: %w", err)
 	}
-	return filepath.Join(home, ".config", "leanproxy", "pins.json"), nil
+	return paths.ConfigDir(home, "pins.json"), nil
 }
 
 func expandHome(p string) (string, error) {

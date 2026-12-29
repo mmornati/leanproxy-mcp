@@ -7,6 +7,7 @@ import (
 
 	"gopkg.in/yaml.v3"
 
+	"github.com/mmornati/leanproxy-mcp/internal/paths"
 	"github.com/mmornati/leanproxy-mcp/pkg/utils"
 )
 
@@ -53,7 +54,7 @@ func (c *Config) applyDefaults() {
 	if c.CacheDir == "" {
 		usr, err := os.UserHomeDir()
 		if err == nil {
-			c.CacheDir = filepath.Join(usr, ".config", "leanproxy", "distilled")
+			c.CacheDir = paths.ConfigDir(usr, "distilled")
 		}
 	}
 	if c.Enabled {

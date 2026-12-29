@@ -211,7 +211,7 @@ func allTools() []ToolDefinition {
 			InputSchema: json.RawMessage(`{
 				"type": "object",
 				"properties": {
-					"pattern": {"type": "string", "description": "Glob pattern to match (e.g. '**/*.go')"},
+					"pattern": {"type": "string", "description": "Glob pattern for the whole path relative to the allowed root (e.g. '*.go', 'src/*.go'). * and ? do not match '/', and ** is not supported"},
 					"root": {"type": "string", "description": "Root subdirectory to search from (default: '.')"}
 				},
 				"required": ["pattern"]

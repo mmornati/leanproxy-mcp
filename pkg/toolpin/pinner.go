@@ -758,14 +758,29 @@ func (p *Pinner) Check(server, tool string) (Status, bool) {
 		return StatusUnknown, false
 	}
 	u := si.tools[tool]
-	pending := u.Status == StatusNew || u.Status == StatusChanged
-	switch p.mode {
-	case ModeBlock:
-		return u.Status, si.identityPending || pending
-	case ModeWarn:
-		return u.Status, u.Status == StatusChanged || (pending && u.Severity == SeverityHigh)
+	return u.Status, withholds(p.mode, u.Status, u.Severity) || (p.mode == ModeBlock && si.identityPending)
+}
+
+// Withholds reports whether mode refuses tp, for what tp itself is: in
+// block mode a server whose identity changed has all its tools refused too
+// (see Pinner.Check).
+func Withholds(mode Mode, tp *ToolPin) bool {
+	var severity Severity
+	if tp.Pending != nil {
+		severity = MaxSeverity(tp.Pending.Findings)
 	}
-	return u.Status, false
+	return withholds(mode, tp.Status(), severity)
+}
+
+func withholds(mode Mode, status Status, severity Severity) bool {
+	pending := status == StatusNew || status == StatusChanged
+	switch mode {
+	case ModeBlock:
+		return pending
+	case ModeWarn:
+		return status == StatusChanged || (pending && severity == SeverityHigh)
+	}
+	return false
 }
 
 // Refusal is the error a refused call to server's tool gets: why, and the

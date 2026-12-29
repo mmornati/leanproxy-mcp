@@ -24,7 +24,7 @@ var ErrorHintRegistry = map[string][]ErrorHint{
 	"not running": {
 		{
 			Original:   "is not running",
-			Suggestion: "The MCP server is not running. Run 'leanproxy server start <server_name>' or check server status with 'leanproxy status'.",
+			Suggestion: "The MCP server is not running. Check its state with 'leanproxy-mcp status' and that it is enabled ('leanproxy-mcp server enable <server_name>').",
 			Action:     "restart_server",
 		},
 	},

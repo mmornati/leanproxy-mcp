@@ -12,6 +12,9 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/mmornati/leanproxy-mcp/internal/atomicfile"
+	"github.com/mmornati/leanproxy-mcp/internal/paths"
 )
 
 type Cache interface {
@@ -37,7 +40,7 @@ func NewFileCache(cacheDir string, logger *slog.Logger) (*FileCache, error) {
 		if err != nil {
 			return nil, fmt.Errorf("compactor: get user home dir: %w", err)
 		}
-		cacheDir = filepath.Join(usr.HomeDir, ".config", "leanproxy", "distilled")
+		cacheDir = paths.ConfigDir(usr.HomeDir, "distilled")
 	}
 
 	if err := os.MkdirAll(cacheDir, 0700); err != nil {
@@ -104,7 +107,7 @@ func (c *FileCache) Set(ctx context.Context, serverName string, manifest *Distil
 		return fmt.Errorf("compactor: marshal manifest for cache: %w", err)
 	}
 
-	if err := os.WriteFile(filePath, data, 0600); err != nil {
+	if err := atomicfile.Write(filePath, data); err != nil {
 		return fmt.Errorf("compactor: write cache file: %w", err)
 	}
 

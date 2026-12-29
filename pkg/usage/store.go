@@ -15,12 +15,12 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"os/user"
 	"path/filepath"
 	"sort"
 	"strings"
 	"time"
 
+	"github.com/mmornati/leanproxy-mcp/internal/paths"
 	"github.com/mmornati/leanproxy-mcp/pkg/metrics"
 	"github.com/mmornati/leanproxy-mcp/pkg/reporter"
 )
@@ -86,11 +86,11 @@ func DefaultDir() (string, error) {
 	if dir := os.Getenv(DirEnv); dir != "" {
 		return filepath.Clean(dir), nil
 	}
-	home, err := homeDir()
+	home, err := paths.Home()
 	if err != nil {
-		return "", err
+		return "", fmt.Errorf("usage: get user home dir: %w", err)
 	}
-	return filepath.Join(home, ".leanproxy", "usage"), nil
+	return paths.StateDir(home, "usage"), nil
 }
 
 // NewStore returns a Store rooted at DefaultDir (creating it if needed).
@@ -361,18 +361,4 @@ func parseDayFile(name string) (time.Time, bool) {
 func truncateToDay(t time.Time) time.Time {
 	y, m, d := t.UTC().Date()
 	return time.Date(y, m, d, 0, 0, 0, 0, time.UTC)
-}
-
-// homeDir mirrors pkg/statusfile's homeDir: os.UserHomeDir (respects a
-// sandboxed HOME, e.g. in tests and the benchmark harness) falling back to
-// the OS user database.
-func homeDir() (string, error) {
-	if home, err := os.UserHomeDir(); err == nil && home != "" {
-		return home, nil
-	}
-	usr, err := user.Current()
-	if err != nil {
-		return "", fmt.Errorf("usage: get user home dir: %w", err)
-	}
-	return usr.HomeDir, nil
 }

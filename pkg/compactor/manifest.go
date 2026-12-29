@@ -61,10 +61,7 @@ func compactDescription(description string) string {
 }
 
 func CompactDescriptionForTest(description string) string {
-	if len(description) <= 50 {
-		return description
-	}
-	return description[:47] + "..."
+	return compactDescription(description)
 }
 
 func validateDistilledManifest(distilled *DistilledManifest) error {

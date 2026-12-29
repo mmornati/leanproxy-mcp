@@ -11,13 +11,14 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
-	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
 
+	"github.com/mmornati/leanproxy-mcp/internal/paths"
 	"github.com/mmornati/leanproxy-mcp/pkg/cache/embedder"
 	"github.com/mmornati/leanproxy-mcp/pkg/dashboard"
 	"github.com/mmornati/leanproxy-mcp/pkg/mcp"
@@ -43,16 +44,7 @@ func init() {
 	RootCmd.AddCommand(serverCmd)
 }
 
-func userConfigPath() string {
-	if path := os.Getenv("LEANPROXY_CONFIG"); path != "" {
-		return path
-	}
-	home := os.Getenv("HOME")
-	if home == "" {
-		home = os.Getenv("USERPROFILE")
-	}
-	return filepath.Join(home, ".config", "leanproxy_servers.yaml")
-}
+func userConfigPath() string { return paths.ConfigFile() }
 
 var addCmd = &cobra.Command{
 	Use:   "add <name> [command] [args...]",
@@ -106,39 +98,21 @@ func runServerAdd(cmd *cobra.Command, args []string) error {
 		return errors.New("give either a command (stdio) or --url (http, sse), not both")
 	}
 	for _, h := range addFlags.headers {
-		k, v, ok := strings.Cut(h, ":")
-		if !ok || strings.TrimSpace(k) == "" {
+		if !spec.AddHeader(h) {
 			return fmt.Errorf("--header %q is not \"Name: value\"", h)
 		}
-		if spec.Headers == nil {
-			spec.Headers = make(map[string]string)
-		}
-		spec.Headers[strings.TrimSpace(k)] = strings.TrimSpace(v)
 	}
 	newServer, err := serverConfigFromSpec(spec)
 	if err != nil {
 		return err
 	}
 
-	cfg, err := migrate.LoadConfig(context.Background(), userConfigPath())
-	if err != nil {
-		if !errors.Is(err, migrate.ErrConfigNotFound) {
-			return fmt.Errorf("failed to load config: %w", err)
-		}
-		cfg = nil
-	}
-	if cfg == nil {
-		cfg = &migrate.Config{
-			Version: "1.0",
-			Servers: []*migrate.ServerConfig{},
-		}
-	}
-	if err := appendServer(cfg, newServer); err != nil {
+	ctx := context.Background()
+	if _, err := loadUserConfig(ctx); err != nil {
 		return err
 	}
-
-	if err := saveConfig(userConfigPath(), cfg); err != nil {
-		return fmt.Errorf("failed to save config: %w", err)
+	if err := migrate.EditServers(ctx, userConfigPath(), func(l *migrate.ServerList) error { return l.Add(newServer) }); err != nil {
+		return err
 	}
 
 	fmt.Printf("Server %q added successfully\n", spec.Name)
@@ -159,26 +133,17 @@ func init() {
 func runServerRemove(cmd *cobra.Command, args []string) error {
 	name := args[0]
 
-	cfg, err := migrate.LoadConfig(context.Background(), userConfigPath())
+	ctx := context.Background()
+	cfg, err := loadUserConfig(ctx)
 	if err != nil {
-		if !errors.Is(err, migrate.ErrConfigNotFound) {
-			return fmt.Errorf("failed to load config: %w", err)
-		}
-		cfg = nil
+		return err
 	}
 	if cfg == nil || len(cfg.Servers) == 0 {
 		return fmt.Errorf("no servers configured")
 	}
 
-	found := -1
-	for i, srv := range cfg.Servers {
-		if srv.Name == name {
-			found = i
-			break
-		}
-	}
-
-	if found == -1 {
+	found := slices.ContainsFunc(cfg.Servers, func(s *migrate.ServerConfig) bool { return s.Name == name })
+	if !found {
 		return fmt.Errorf("server %q not found", name)
 	}
 
@@ -190,10 +155,8 @@ func runServerRemove(cmd *cobra.Command, args []string) error {
 		return nil
 	}
 
-	cfg.Servers = append(cfg.Servers[:found], cfg.Servers[found+1:]...)
-
-	if err := saveConfig(userConfigPath(), cfg); err != nil {
-		return fmt.Errorf("failed to save config: %w", err)
+	if err := migrate.EditServers(ctx, userConfigPath(), func(l *migrate.ServerList) error { return l.Remove(name) }); err != nil {
+		return err
 	}
 
 	fmt.Printf("Server %q removed successfully\n", name)
@@ -216,12 +179,9 @@ func init() {
 }
 
 func runServerList(cmd *cobra.Command, args []string) error {
-	cfg, err := migrate.LoadConfig(context.Background(), userConfigPath())
+	cfg, err := loadUserConfig(context.Background())
 	if err != nil {
-		if !errors.Is(err, migrate.ErrConfigNotFound) {
-			return fmt.Errorf("failed to load config: %w", err)
-		}
-		cfg = nil
+		return err
 	}
 	if cfg == nil || len(cfg.Servers) == 0 {
 		fmt.Println("No servers configured.")
@@ -266,39 +226,7 @@ func init() {
 }
 
 func runServerEnable(cmd *cobra.Command, args []string) error {
-	name := args[0]
-
-	cfg, err := migrate.LoadConfig(context.Background(), userConfigPath())
-	if err != nil {
-		if !errors.Is(err, migrate.ErrConfigNotFound) {
-			return fmt.Errorf("failed to load config: %w", err)
-		}
-		cfg = nil
-	}
-	if cfg == nil {
-		return fmt.Errorf("no servers configured")
-	}
-
-	found := false
-	for _, srv := range cfg.Servers {
-		if srv.Name == name {
-			enabled := true
-			srv.Enabled = &enabled
-			found = true
-			break
-		}
-	}
-
-	if !found {
-		return fmt.Errorf("server %q not found", name)
-	}
-
-	if err := saveConfig(userConfigPath(), cfg); err != nil {
-		return fmt.Errorf("failed to save config: %w", err)
-	}
-
-	fmt.Printf("Server %q enabled\n", name)
-	return nil
+	return setServerEnabled(args[0], true)
 }
 
 var disableCmd = &cobra.Command{
@@ -378,7 +306,7 @@ func init() {
 	runCmd.Flags().StringSliceVar(&runFlags.httpAllowedHosts, "http-allowed-hosts", nil, "Extra Host header values accepted by the HTTP front end, beyond the bind host and loopback names (adds to server.http.allowed_hosts)")
 	runCmd.Flags().StringSliceVar(&runFlags.httpAllowedOrigins, "http-allowed-origins", nil, "Browser origins (https://app.example) allowed to call the HTTP front end (adds to server.http.allowed_origins)")
 	runCmd.Flags().BoolVar(&runFlags.noAuth, "no-auth", false, "Serve --http without a bearer token (only allowed on a loopback address)")
-	runCmd.Flags().DurationVar(&runFlags.idleExit, "idle-exit", 0, "With --http: stop once no client has been connected for this long (e.g. 10m); 0 keeps running. Used by `connect`, which starts the gateway on demand")
+	runCmd.Flags().DurationVar(&runFlags.idleExit, "idle-exit", 0, "With --http: stop once no client has been connected for this long (e.g. 10m); 0 keeps running. Used by the connect command, which starts the gateway on demand")
 	runFlags.endpoints.register(runCmd)
 	// Passed by `connect` when it starts the gateway with the default
 	// dashboard address: the dashboard then is a convenience, not a
@@ -755,9 +683,7 @@ func runServerRun(cmd *cobra.Command, args []string) error {
 	// default (built-in patterns when there is no bouncer block).
 	firewall := mcp.NewFirewall(cfg.Bouncer, cfg.Injection)
 
-	// Response cache (issue #299), off by default. It MUST be installed
-	// outermost, ahead of the firewall middlewares: see the ordering
-	// explanation on mcp.ResponseCache.
+	// Response cache (issue #299), off by default.
 	respCache := mcp.NewResponseCache(cfg.ResponseCache)
 	respCache.SetToolSource(handler)
 
@@ -772,7 +698,14 @@ func runServerRun(cmd *cobra.Command, args []string) error {
 	// Call log: the last tool calls (who, what, how long, how it ended),
 	// for the dashboard. In memory only, never arguments or results.
 	callLog := mcp.NewCallLog(0)
-	handler.Use(tracedMiddlewares(handler, respCache, firewall, pins, pol, gov, handler.CallLogMiddleware(callLog))...)
+	handler.Use(mcp.Pipeline{
+		CallLog:  callLog,
+		Governor: gov,
+		Pins:     pins,
+		Policy:   pol,
+		Cache:    respCache,
+		Firewall: firewall,
+	}.Middlewares(handler)...)
 	// Code mode (#325, experimental, -tags codemode only): innermost, so
 	// execute_code itself and every tool call its program makes pass
 	// every stage above.
@@ -926,53 +859,40 @@ func updateStdioServerStatusOnce(statusStore *statusfile.FileStatusStore, stdioP
 }
 
 func runServerDisable(cmd *cobra.Command, args []string) error {
-	name := args[0]
+	return setServerEnabled(args[0], false)
+}
 
-	cfg, err := migrate.LoadConfig(context.Background(), userConfigPath())
+// setServerEnabled is `server enable` and `server disable`.
+func setServerEnabled(name string, enabled bool) error {
+	ctx := context.Background()
+	cfg, err := loadUserConfig(ctx)
 	if err != nil {
-		if !errors.Is(err, migrate.ErrConfigNotFound) {
-			return fmt.Errorf("failed to load config: %w", err)
-		}
-		cfg = nil
+		return err
 	}
 	if cfg == nil {
 		return fmt.Errorf("no servers configured")
 	}
-
-	found := false
-	for _, srv := range cfg.Servers {
-		if srv.Name == name {
-			enabled := false
-			srv.Enabled = &enabled
-			found = true
-			break
-		}
+	if err := migrate.EditServers(ctx, userConfigPath(), func(l *migrate.ServerList) error { return l.SetEnabled(name, enabled) }); err != nil {
+		return err
 	}
-
-	if !found {
-		return fmt.Errorf("server %q not found", name)
+	state := "disabled"
+	if enabled {
+		state = "enabled"
 	}
-
-	if err := saveConfig(userConfigPath(), cfg); err != nil {
-		return fmt.Errorf("failed to save config: %w", err)
-	}
-
-	fmt.Printf("Server %q disabled\n", name)
+	fmt.Printf("Server %q %s\n", name, state)
 	return nil
 }
 
-func saveConfig(path string, cfg *migrate.Config) error {
-	dir := filepath.Dir(path)
-	if err := os.MkdirAll(dir, 0700); err != nil {
-		return err
+// loadUserConfig loads the user's config file; nil when there is none.
+func loadUserConfig(ctx context.Context) (*migrate.Config, error) {
+	cfg, err := migrate.LoadConfig(ctx, userConfigPath())
+	if errors.Is(err, migrate.ErrConfigNotFound) {
+		return nil, nil
 	}
-
-	data, err := migrate.MarshalConfig(cfg)
 	if err != nil {
-		return err
+		return nil, fmt.Errorf("failed to load config: %w", err)
 	}
-
-	return os.WriteFile(path, data, 0600)
+	return cfg, nil
 }
 
 func joinStrings(strs []string) string {

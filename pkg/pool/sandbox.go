@@ -38,7 +38,7 @@ func resolveSandboxRuntime(runtime string) (string, error) {
 }
 
 // CheckSandboxRuntime reports whether runtime ("docker" or "podman") is
-// available on PATH, for `leanproxy doctor sandbox` (#312) to show without
+// available on PATH, for `leanproxy-mcp doctor sandbox` (#312) to show without
 // needing a live server config.
 func CheckSandboxRuntime(runtime string) error {
 	_, err := resolveSandboxRuntime(runtime)

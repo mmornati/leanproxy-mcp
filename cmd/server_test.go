@@ -6,58 +6,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/mmornati/leanproxy-mcp/pkg/migrate"
 	"github.com/mmornati/leanproxy-mcp/pkg/pool"
 	"github.com/mmornati/leanproxy-mcp/pkg/statusfile"
 	"github.com/mmornati/leanproxy-mcp/pkg/utils"
 )
-
-func TestSaveConfig(t *testing.T) {
-	tmpDir := t.TempDir()
-	configPath := filepath.Join(tmpDir, "servers.yaml")
-
-	cfg := &migrate.Config{
-		Version: "1.0",
-		Servers: []*migrate.ServerConfig{},
-	}
-
-	err := saveConfig(configPath, cfg)
-	if err != nil {
-		t.Fatalf("saveConfig() error = %v", err)
-	}
-
-	if _, err := os.Stat(configPath); os.IsNotExist(err) {
-		t.Error("expected config file to be created")
-	}
-
-	data, err := os.ReadFile(configPath)
-	if err != nil {
-		t.Fatalf("read config: %v", err)
-	}
-
-	if len(data) == 0 {
-		t.Error("expected non-empty config file")
-	}
-}
-
-func TestSaveConfig_CreatesDirectory(t *testing.T) {
-	tmpDir := t.TempDir()
-	configPath := filepath.Join(tmpDir, "subdir", "nested", "servers.yaml")
-
-	cfg := &migrate.Config{
-		Version: "1.0",
-		Servers: []*migrate.ServerConfig{},
-	}
-
-	err := saveConfig(configPath, cfg)
-	if err != nil {
-		t.Fatalf("saveConfig() error = %v", err)
-	}
-
-	if _, err := os.Stat(configPath); os.IsNotExist(err) {
-		t.Error("expected nested config file to be created")
-	}
-}
 
 func TestJoinStringsFromServer(t *testing.T) {
 	tests := []struct {

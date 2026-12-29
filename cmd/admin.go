@@ -328,26 +328,16 @@ func (m *serverManager) watch(ctx context.Context) {
 	}
 }
 
-// editConfig loads the config file, applies fn, saves it and reloads.
-func (m *serverManager) editConfig(ctx context.Context, fn func(cfg *migrate.Config) error) error {
+// editConfig applies fn to the server list of the config file and reloads.
+func (m *serverManager) editConfig(ctx context.Context, fn func(*migrate.ServerList) error) error {
 	m.reloadMu.Lock()
 	defer m.reloadMu.Unlock()
 
-	cfg, err := migrate.LoadConfig(ctx, m.configPath)
-	if err != nil {
-		if !errors.Is(err, migrate.ErrConfigNotFound) {
-			return fmt.Errorf("load %s: %w", m.configPath, err)
-		}
-		cfg = nil
+	if _, err := migrate.LoadConfig(ctx, m.configPath); err != nil && !errors.Is(err, migrate.ErrConfigNotFound) {
+		return fmt.Errorf("load %s: %w", m.configPath, err)
 	}
-	if cfg == nil {
-		cfg = &migrate.Config{Version: "1.0"}
-	}
-	if err := fn(cfg); err != nil {
+	if err := migrate.EditServers(ctx, m.configPath, fn); err != nil {
 		return err
-	}
-	if err := saveConfig(m.configPath, cfg); err != nil {
-		return fmt.Errorf("save %s: %w", m.configPath, err)
 	}
 	return m.reloadLocked(ctx)
 }
@@ -368,32 +358,12 @@ func (m *serverManager) RestartServer(ctx context.Context, name string) error {
 // SetServerEnabled flips a server's `enabled` in the config file and
 // applies it.
 func (m *serverManager) SetServerEnabled(ctx context.Context, name string, enabled bool) error {
-	return m.editConfig(ctx, func(cfg *migrate.Config) error {
-		return setServerEnabled(cfg, name, enabled)
-	})
-}
-
-func setServerEnabled(cfg *migrate.Config, name string, enabled bool) error {
-	for _, srv := range cfg.Servers {
-		if srv.Name == name {
-			srv.Enabled = &enabled
-			return nil
-		}
-	}
-	return fmt.Errorf("server %q not found", name)
+	return m.editConfig(ctx, func(l *migrate.ServerList) error { return l.SetEnabled(name, enabled) })
 }
 
 // RemoveServer deletes a server's entry from the config file and stops it.
 func (m *serverManager) RemoveServer(ctx context.Context, name string) error {
-	return m.editConfig(ctx, func(cfg *migrate.Config) error {
-		for i, srv := range cfg.Servers {
-			if srv.Name == name {
-				cfg.Servers = append(cfg.Servers[:i], cfg.Servers[i+1:]...)
-				return nil
-			}
-		}
-		return fmt.Errorf("server %q not found", name)
-	})
+	return m.editConfig(ctx, func(l *migrate.ServerList) error { return l.Remove(name) })
 }
 
 // AddServer appends a server to the config file and starts it.
@@ -402,19 +372,7 @@ func (m *serverManager) AddServer(ctx context.Context, spec dashboard.ServerSpec
 	if err != nil {
 		return err
 	}
-	return m.editConfig(ctx, func(cfg *migrate.Config) error {
-		return appendServer(cfg, srv)
-	})
-}
-
-func appendServer(cfg *migrate.Config, srv *migrate.ServerConfig) error {
-	for _, existing := range cfg.Servers {
-		if existing.Name == srv.Name {
-			return fmt.Errorf("server %q already exists", srv.Name)
-		}
-	}
-	cfg.Servers = append(cfg.Servers, srv)
-	return nil
+	return m.editConfig(ctx, func(l *migrate.ServerList) error { return l.Add(srv) })
 }
 
 // serverConfigFromSpec validates a server to add and builds its config

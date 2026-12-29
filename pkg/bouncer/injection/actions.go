@@ -11,6 +11,8 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+
+	"github.com/mmornati/leanproxy-mcp/internal/paths"
 )
 
 type Action string
@@ -88,7 +90,7 @@ func defaultQuarantineDir() string {
 		// stored (see quarantine).
 		return ""
 	}
-	return filepath.Join(home, ".leanproxy", "quarantine")
+	return paths.StateDir(home, "quarantine")
 }
 
 func (d *Dispatcher) Rules() []Rule {

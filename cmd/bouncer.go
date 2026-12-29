@@ -20,15 +20,19 @@ var validatePatternsCmd = &cobra.Command{
 	Use:   "validate-patterns",
 	Short: "Validate custom redaction patterns from config",
 	RunE: func(cmd *cobra.Command, args []string) error {
-		// Read the same leanproxy.yaml the server loads, so the `bouncer:`
+		// Read the same config file the server loads, so the `bouncer:`
 		// block validated here is exactly what `server run` will apply.
-		full, err := migrate.LoadConfig(cmd.Context(), bouncerConfigPath)
+		path := bouncerConfigPath
+		if path == "" {
+			path = userConfigPath()
+		}
+		full, err := migrate.LoadConfig(cmd.Context(), path)
 		if err != nil {
 			if errors.Is(err, migrate.ErrConfigNotFound) {
 				return fmt.Errorf(
-					"config file %q not found. Pass --config to point at your leanproxy.yaml, "+
+					"config file %q not found. Pass --config to point at your leanproxy_servers.yaml, "+
 						"or create one before running validate-patterns",
-					bouncerConfigPath)
+					path)
 			}
 			return fmt.Errorf("failed to load config: %w", err)
 		}
@@ -67,7 +71,7 @@ var listPatternsCmd = &cobra.Command{
 }
 
 func init() {
-	bouncerCmd.PersistentFlags().StringVar(&bouncerConfigPath, "config", "leanproxy.yaml", "path to config file")
+	bouncerCmd.PersistentFlags().StringVar(&bouncerConfigPath, "config", "", "Path to leanproxy_servers.yaml (default: $LEANPROXY_CONFIG, else ~/.config/leanproxy_servers.yaml)")
 
 	bouncerCmd.AddCommand(validatePatternsCmd)
 	bouncerCmd.AddCommand(listPatternsCmd)

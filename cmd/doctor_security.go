@@ -284,8 +284,8 @@ func addMCP03ToolPoisoning(r *SecurityReport, cfg *migrate.Config) {
 	pcfg := cfg.ToolPinningConfig()
 	mode := pcfg.EffectiveMode()
 	r.add(id, name, SecurityCheck{ID: "pinning_mode", Title: "Tool pinning mode",
-		Status: pinningModeStatus(mode), Evidence: fmt.Sprintf("security.tool_pinning.mode: %s", mode),
-		Fix: "Set security.tool_pinning.mode: warn (or block) so tool identity/description drift is detected."})
+		Status: pinningModeStatus(mode), Evidence: fmt.Sprintf("security.tool_pinning.mode: %s — %s", mode, pinningModeEffect(mode)),
+		Fix: "Set security.tool_pinning.mode: warn (the default: withholds changed tools and those with a high-severity finding until you approve them) or block (withholds new tools too)."})
 
 	path, err := pcfg.ResolvePath()
 	if err != nil || mode == toolpin.ModeOff {
@@ -301,7 +301,7 @@ func addMCP03ToolPoisoning(r *SecurityReport, cfg *migrate.Config) {
 	}
 	f := store.Current()
 	var pending, flagged, invisible []string
-	tools := 0
+	tools, usable := 0, 0
 	for _, sname := range f.SortedServerNames() {
 		sp := f.Servers[sname]
 		for _, tname := range sp.SortedToolNames() {
@@ -310,6 +310,9 @@ func addMCP03ToolPoisoning(r *SecurityReport, cfg *migrate.Config) {
 			switch tp.Status() {
 			case toolpin.StatusNew, toolpin.StatusChanged:
 				pending = append(pending, sname+"/"+tname)
+				if !toolpin.Withholds(mode, tp) {
+					usable++
+				}
 			}
 			findings := tp.Findings
 			if tp.Pending != nil {
@@ -326,13 +329,11 @@ func addMCP03ToolPoisoning(r *SecurityReport, cfg *migrate.Config) {
 		}
 	}
 	st := StatusOK
-	if len(pending) > 0 && (mode == toolpin.ModeWarn || mode == toolpin.ModeAudit) {
-		st = StatusWarn
-	} else if len(pending) > 0 && mode == toolpin.ModeBlock {
-		st = StatusOK // block mode already refuses the drifted tools
+	if usable > 0 {
+		st = StatusWarn // the others are hidden and refused until approved
 	}
 	r.add(id, name, SecurityCheck{ID: "unapproved_drift", Title: "Unapproved tool drift",
-		Status: st, Evidence: fmt.Sprintf("%d tool(s) pinned, %d awaiting approval.", tools, len(pending)),
+		Status: st, Evidence: fmt.Sprintf("%d tool(s) pinned, %d awaiting approval (%d withheld, %d usable meanwhile).", tools, len(pending), len(pending)-usable, usable),
 		Fix: "Review with `leanproxy-mcp tools pins diff`, approve with `leanproxy-mcp tools pins approve <server> <tool>|--all`."})
 
 	descSt := StatusOK
@@ -354,12 +355,27 @@ func addMCP03ToolPoisoning(r *SecurityReport, cfg *migrate.Config) {
 
 func pinningModeStatus(mode toolpin.Mode) SecurityStatus {
 	switch mode {
-	case toolpin.ModeBlock:
+	case toolpin.ModeBlock, toolpin.ModeWarn:
 		return StatusOK
-	case toolpin.ModeWarn, toolpin.ModeAudit:
+	case toolpin.ModeAudit:
 		return StatusWarn
 	default:
 		return StatusFail
+	}
+}
+
+// pinningModeEffect says what the mode does with a tool that is not
+// approved (see toolpin.Withholds).
+func pinningModeEffect(mode toolpin.Mode) string {
+	switch mode {
+	case toolpin.ModeBlock:
+		return "new and changed tools are withheld until approved."
+	case toolpin.ModeWarn:
+		return "changed tools, and new ones with a high-severity finding, are withheld until approved."
+	case toolpin.ModeAudit:
+		return "drift is only logged and reported; nothing is withheld."
+	default:
+		return "tool definitions are not pinned; drift is not detected."
 	}
 }
 

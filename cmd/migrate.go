@@ -3,7 +3,6 @@ package cmd
 import (
 	"context"
 	"fmt"
-	"os"
 
 	"github.com/mmornati/leanproxy-mcp/pkg/migrate"
 	"github.com/mmornati/leanproxy-mcp/pkg/utils/dryrun"
@@ -160,14 +159,7 @@ func runMigrate(cmd *cobra.Command, args []string) error {
 
 	target := migrateTarget
 	if target == "" {
-		target = os.Getenv("LEANPROXY_CONFIG")
-		if target == "" {
-			home := os.Getenv("HOME")
-			if home == "" {
-				home = os.Getenv("USERPROFILE")
-			}
-			target = home + "/.config/leanproxy_servers.yaml"
-		}
+		target = userConfigPath()
 	}
 
 	if !migrateYes {

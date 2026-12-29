@@ -254,7 +254,7 @@ type ServerConfig struct {
 	// Each uri must be a file:// URI.
 	Roots []RootConfig `yaml:"roots,omitempty"`
 	// InstalledFrom records provenance when this server was written by
-	// `leanproxy add`/`marketplace update` (issue #313): which registry
+	// `leanproxy-mcp add`/`marketplace update` (issue #313): which registry
 	// source it came from, its name there, the exact version pinned, and
 	// when. Absent for hand-written or migrated entries.
 	InstalledFrom *InstalledFromConfig `yaml:"installed_from,omitempty"`
@@ -465,8 +465,8 @@ func (r *RegistrySettings) Validate() error {
 
 // SecurityConfig is the `security:` block.
 type SecurityConfig struct {
-	// ToolPinning pins upstream tool definitions and reports or blocks
-	// drift (off | warn | block; warn by default).
+	// ToolPinning pins upstream tool definitions and reports or withholds
+	// drift (off | audit | warn | block; warn by default).
 	ToolPinning *toolpin.Config `yaml:"tool_pinning,omitempty"`
 }
 
@@ -759,7 +759,15 @@ func validateBouncerPatterns(cfg *bouncer.Config) error {
 	return nil
 }
 
+// LoadConfig reads and validates the config file at path. Keys it does not
+// know, or no longer supports, are reported in the log and ignored.
 func LoadConfig(ctx context.Context, path string) (*Config, error) {
+	return loadConfig(ctx, path, true)
+}
+
+// loadConfig is LoadConfig; warn is false for the check of a file that is
+// about to be written, whose unknown keys were already reported.
+func loadConfig(_ context.Context, path string, warn bool) (*Config, error) {
 	baseDir := filepath.Dir(filepath.Clean(path))
 	if err := utils.ValidatePath(path, baseDir); err != nil {
 		return nil, fmt.Errorf("path validation: %w", err)
@@ -778,7 +786,10 @@ func LoadConfig(ctx context.Context, path string) (*Config, error) {
 		return nil, fmt.Errorf("parse yaml: %w", err)
 	}
 
-	warnDeprecatedConfigKeys(data)
+	if warn {
+		warnDeprecatedConfigKeys(data)
+		warnUnknownConfigKeys(path, data)
+	}
 
 	if err := cfg.ResponseCache.Normalize(); err != nil {
 		return nil, fmt.Errorf("response_cache: %w", err)
@@ -884,7 +895,7 @@ func LoadConfig(ctx context.Context, path string) (*Config, error) {
 	return &cfg, nil
 }
 
-// warnDeprecatedConfigKeys detects config keys that leanproxy.yaml used to
+// warnDeprecatedConfigKeys detects config keys that the config file used to
 // support but no longer acts on, and logs one warning per key found so
 // existing configs keep loading instead of failing outright (issue #303).
 // It re-parses the raw YAML into an untyped map because the typed Config
@@ -923,7 +934,3 @@ func warnDeprecatedConfigKeys(data []byte) {
 }
 
 func ptr(b bool) *bool { return &b }
-
-func MarshalConfig(cfg *Config) ([]byte, error) {
-	return yaml.Marshal(cfg)
-}

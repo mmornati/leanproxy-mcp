@@ -1,4 +1,4 @@
-package cmd
+package gateway
 
 import (
 	"context"
@@ -14,24 +14,26 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/mmornati/leanproxy-mcp/internal/paths"
 	"github.com/mmornati/leanproxy-mcp/internal/procinfo"
 	"github.com/mmornati/leanproxy-mcp/pkg/statusfile"
 )
 
 // What a gateway records about its listener proof in its status file.
 const (
-	challengeOn  = "on"
-	challengeOff = "off"
+	ChallengeOn  = "on"
+	ChallengeOff = "off"
 )
 
-func challengeState(serves bool) string {
+// ChallengeState is what a gateway that serves the proof, or not, records.
+func ChallengeState(serves bool) string {
 	if serves {
-		return challengeOn
+		return ChallengeOn
 	}
-	return challengeOff
+	return ChallengeOff
 }
 
-// ownGateways returns the status of every HTTP gateway of this user that
+// Own returns the status of every HTTP gateway of this user that
 // is running, read strictly, because `connect` decides from it whether a
 // listener may be given the token:
 //
@@ -45,8 +47,8 @@ func challengeState(serves bool) string {
 //
 // Another program on the machine cannot produce such a file, and a file
 // left by a dead gateway does not count.
-func ownGateways(home string) []statusfile.StatusInfo {
-	dir := gatewayStatusDir(home)
+func Own(home string) []statusfile.StatusInfo {
+	dir := statusDir(home)
 	if dir == "" {
 		return nil
 	}
@@ -91,11 +93,11 @@ func ownGateways(home string) []statusfile.StatusInfo {
 	return out
 }
 
-// gatewayStatusDir is the directory the gateways of this user write their
+// statusDir is the directory the gateways of this user write their
 // status files to: the one LEANPROXY_STATUS_DIR names when it is set (a
 // gateway started by this connect inherits it), else the default one under
 // home.
-func gatewayStatusDir(home string) string {
+func statusDir(home string) string {
 	if os.Getenv(statusfile.DirEnv) != "" {
 		dir, err := statusfile.Dir()
 		if err != nil {
@@ -106,12 +108,12 @@ func gatewayStatusDir(home string) string {
 	if home == "" {
 		return ""
 	}
-	return filepath.Join(home, ".config", "leanproxy", "status")
+	return paths.ConfigDir(home, "status")
 }
 
-// gatewayAt returns the gateway among all whose URL is the "ip:port" a
+// findAt returns the gateway among all whose URL is the "ip:port" a
 // connection reached.
-func gatewayAt(all []statusfile.StatusInfo, addr string) *statusfile.StatusInfo {
+func findAt(all []statusfile.StatusInfo, addr string) *statusfile.StatusInfo {
 	for i := range all {
 		if all[i].HTTP != nil && sameListenAddr(all[i].HTTP.URL, addr) {
 			return &all[i]
@@ -120,9 +122,9 @@ func gatewayAt(all []statusfile.StatusInfo, addr string) *statusfile.StatusInfo 
 	return nil
 }
 
-// gatewayWithoutAuth reports whether the running gateway that endpoint
+// WithoutAuth reports whether the running gateway that endpoint
 // names needs no token. `connect` then sends none at all.
-func gatewayWithoutAuth(all []statusfile.StatusInfo, endpoint string) bool {
+func WithoutAuth(all []statusfile.StatusInfo, endpoint string) bool {
 	u, err := url.Parse(endpoint)
 	if err != nil || u.Scheme != "http" {
 		return false
@@ -152,11 +154,11 @@ func loopbackName(host string) bool {
 	return err == nil && ip.Unmap().IsLoopback()
 }
 
-// gatewayVoucher is the bridge's answer to a listener on this machine that
+// Voucher is the bridge's answer to a listener on this machine that
 // did not prove that it knows the token (bridge.Options.Unproven).
 //
 // Only a gateway of a release before the proof is excused: one whose own
-// status file, read strictly (ownGateways), shows it running at that very
+// status file, read strictly (Own), shows it running at that very
 // address and says nothing about the proof. A gateway of this release
 // always says "on" or "off", so a program that took the gateway's address
 // and merely refuses the challenge is never taken for an old gateway:
@@ -166,10 +168,10 @@ func loopbackName(host string) bool {
 //     it is not that gateway: refused;
 //   - recorded with the proof off (behind a proxy, not on loopback,
 //     without authentication): refused, with what to do instead.
-func gatewayVoucher(own func() []statusfile.StatusInfo) func(ctx context.Context, addr string) error {
+func Voucher(own func() []statusfile.StatusInfo) func(ctx context.Context, addr string) error {
 	var warned sync.Once
 	return func(_ context.Context, addr string) error {
-		g := gatewayAt(own(), addr)
+		g := findAt(own(), addr)
 		switch {
 		case g == nil:
 			return fmt.Errorf("it cannot prove that it knows the gateway token, and no running LeanProxy gateway of yours is recorded at %s (see `leanproxy-mcp daemon status`). If another program uses that port, stop it or move the gateway; if a gateway is running there, restart it", addr)
@@ -179,7 +181,7 @@ func gatewayVoucher(own func() []statusfile.StatusInfo) func(ctx context.Context
 					"addr", addr, "pid", g.PID)
 			})
 			return nil
-		case g.HTTP.Challenge == challengeOn:
+		case g.HTTP.Challenge == ChallengeOn:
 			return fmt.Errorf("your gateway (pid %d) is recorded at %s and proves itself, but what answers there does not: another program is answering at that address. Check what listens on that port", g.PID, addr)
 		case !g.HTTP.Auth:
 			return errors.New("your gateway now runs without authentication, and this connect was started with a token. Restart the MCP client, so that connect stops sending it")

@@ -32,10 +32,10 @@ regenerate the distilled (compact) versions of server manifests.
 
 Examples:
   # Rebuild a specific server
-  leanproxy compactor rebuild github
+  leanproxy-mcp compactor rebuild github
 
   # Rebuild all servers
-  leanproxy compactor rebuild --all`,
+  leanproxy-mcp compactor rebuild --all`,
 	Args: cobra.RangeArgs(0, 1),
 	RunE: runRebuild,
 }

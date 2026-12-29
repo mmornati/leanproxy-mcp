@@ -233,35 +233,3 @@ func TestRequireBearerTokenInvalidAuthScheme(t *testing.T) {
 		t.Errorf("status = %d, want 401", w.Code)
 	}
 }
-
-func TestIsLoopbackLocalhostHost(t *testing.T) {
-	req := httptest.NewRequest("GET", "http://localhost:9090/", nil)
-	req.RemoteAddr = "10.0.0.1:12345"
-	if isLoopback(req) {
-		t.Error("expected non-loopback remote addr to NOT be loopback even with Host header")
-	}
-}
-
-func TestIsLoopbackRemoteAddr(t *testing.T) {
-	req := httptest.NewRequest("GET", "http://example.com:9090/", nil)
-	req.RemoteAddr = "127.0.0.1:12345"
-	if !isLoopback(req) {
-		t.Error("expected 127.0.0.1 remote addr to be loopback")
-	}
-}
-
-func TestIsLoopbackNonLoopback(t *testing.T) {
-	req := httptest.NewRequest("GET", "http://example.com:9090/", nil)
-	req.RemoteAddr = "10.0.0.1:12345"
-	if isLoopback(req) {
-		t.Error("expected 10.0.0.1 to NOT be loopback")
-	}
-}
-
-func TestIsLoopbackIPv6LoopbackRemoteAddr(t *testing.T) {
-	req := httptest.NewRequest("GET", "http://example.com:9090/", nil)
-	req.RemoteAddr = "[::1]:12345"
-	if !isLoopback(req) {
-		t.Error("expected ::1 remote addr to be loopback")
-	}
-}

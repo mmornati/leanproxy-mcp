@@ -121,7 +121,7 @@ func TestFeedFetcher_StaleCacheNotice(t *testing.T) {
 	if notice == "" {
 		t.Fatal("CacheStaleInfo() returned empty for stale cache")
 	}
-	if !strings.Contains(notice, "leanproxy marketplace sync") {
+	if !strings.Contains(notice, "leanproxy-mcp marketplace sync") {
 		t.Errorf("notice should suggest sync command, got: %s", notice)
 	}
 	if !strings.Contains(notice, "48") {
@@ -268,9 +268,9 @@ func TestFeedFetcher_StoreIsAtomic(t *testing.T) {
 		t.Fatalf("Sync() failed: %v", err)
 	}
 
-	tmpPath := filepath.Join(fetcher.RegistryDir(), "index.json.tmp")
-	if _, err := os.Stat(tmpPath); !os.IsNotExist(err) {
-		t.Errorf("expected no leftover .tmp file after a clean Sync, got err=%v", err)
+	left, _ := filepath.Glob(filepath.Join(fetcher.RegistryDir(), ".*.tmp"))
+	if len(left) > 0 {
+		t.Errorf("leftover temporary files after a clean Sync: %v", left)
 	}
 
 	indexPath := fetcher.IndexPath()
@@ -318,7 +318,7 @@ func TestFeedFetcher_CacheStaleInfo_CorruptFile(t *testing.T) {
 	if notice == "" {
 		t.Fatal("expected a notice for corrupt cache")
 	}
-	if !strings.Contains(notice, "leanproxy marketplace sync") {
+	if !strings.Contains(notice, "leanproxy-mcp marketplace sync") {
 		t.Errorf("expected notice to suggest sync, got: %q", notice)
 	}
 }

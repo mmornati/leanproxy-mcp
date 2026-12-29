@@ -10,6 +10,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+
+	"github.com/mmornati/leanproxy-mcp/internal/paths"
 )
 
 // The bearer token of the HTTP front end. Its file and environment variable
@@ -32,7 +34,7 @@ const serveTokenBytes = 32
 
 // serveTokenPath returns ~/.config/leanproxy/serve.token for home.
 func serveTokenPath(home string) string {
-	return filepath.Join(home, ".config", "leanproxy", serveTokenFileName)
+	return paths.ConfigDir(home, serveTokenFileName)
 }
 
 // resolveServeToken picks the token the HTTP front end requires when none
