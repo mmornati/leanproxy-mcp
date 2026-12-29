@@ -1,13 +1,8 @@
 package bouncer
 
 import (
-	"fmt"
-	"io"
 	"log/slog"
-	"os"
 	"regexp"
-
-	"gopkg.in/yaml.v3"
 )
 
 // Config defines the bouncer configuration, including whether the bouncer
@@ -93,15 +88,6 @@ type LoadedPatterns struct {
 	All     []*regexp.Regexp
 }
 
-// LoadConfig reads and parses a bouncer YAML configuration from the provided reader.
-func LoadConfig(r io.Reader) (*Config, error) {
-	var cfg Config
-	if err := yaml.NewDecoder(r).Decode(&cfg); err != nil {
-		return nil, fmt.Errorf("bouncer config: %w", err)
-	}
-	return &cfg, nil
-}
-
 // CompilePatterns compiles built-in and custom patterns into a LoadedPatterns struct.
 func (c *Config) CompilePatterns() (*LoadedPatterns, error) {
 	loaded := &LoadedPatterns{
@@ -134,14 +120,4 @@ func (c *Config) CompilePatterns() (*LoadedPatterns, error) {
 		"total_count", len(loaded.All))
 
 	return loaded, nil
-}
-
-// LoadConfigFile reads and parses a bouncer YAML configuration from the given file path.
-func LoadConfigFile(path string) (*Config, error) {
-	r, err := os.Open(path) // #nosec G304 -- config path provided by user
-	if err != nil {
-		return nil, fmt.Errorf("bouncer config file: %w", err)
-	}
-	defer r.Close()
-	return LoadConfig(r)
 }

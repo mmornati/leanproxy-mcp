@@ -186,7 +186,7 @@ func TestKeywordPrefilterIsExact(t *testing.T) {
 			inputs = append(inputs, pc.text, strings.ToUpper(pc.text), strings.ToLower(pc.text))
 		}
 		for _, in := range inputs {
-			got := r.findSpans([]byte(in))
+			got := r.findSpansInto([]byte(in), nil)
 			want := naive([]byte(in))
 			if len(got) != len(want) {
 				t.Errorf("%s: prefilter spans %v != naive %v for %q", name, got, want, in)

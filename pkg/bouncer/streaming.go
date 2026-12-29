@@ -21,12 +21,6 @@ func NewStreamingRedactor(patterns []*regexp.Regexp) *StreamingRedactor {
 	return &StreamingRedactor{inner: r}
 }
 
-func NewStreamingRedactorWithAlerts(patterns []*regexp.Regexp, am *AlertManager) *StreamingRedactor {
-	r := NewRedactorWithAlerts(patterns, am)
-	r.bufferSize = defaultBufferSizeStreaming
-	return &StreamingRedactor{inner: r}
-}
-
 func (sr *StreamingRedactor) RedactStream(r io.Reader, w io.Writer, meta ...*RedactionMeta) error {
 	return sr.inner.RedactStream(r, w, meta...)
 }

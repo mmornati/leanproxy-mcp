@@ -388,7 +388,7 @@ func TestLineWindowsMatchWholeTextScan(t *testing.T) {
 		buildMixedText(128 << 10),
 	}
 	for i, doc := range docs {
-		got, want := r.findSpans([]byte(doc)), naive([]byte(doc))
+		got, want := r.findSpansInto([]byte(doc), nil), naive([]byte(doc))
 		if len(got) != len(want) {
 			t.Fatalf("doc %d: %d spans with windows, %d without", i, len(got), len(want))
 		}

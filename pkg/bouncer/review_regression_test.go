@@ -57,7 +57,7 @@ func TestScanTimeIsLinearOnAdversarialText(t *testing.T) {
 		best := time.Hour
 		for i := 0; i < runs; i++ {
 			start := time.Now()
-			r.findSpans(text)
+			r.findSpansInto(text, nil)
 			if d := time.Since(start); d < best {
 				best = d
 			}

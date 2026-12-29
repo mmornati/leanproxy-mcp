@@ -41,7 +41,7 @@ const maxPendingMatch = 64 * 1024
 const maxCarryWithoutMatch = 4 * maxPendingMatch
 
 // rescanInterval is how many new bytes of carry may arrive before we
-// re-run findSpans. The interval is the maximum length any built-in
+// re-run findSpansInto. The interval is the maximum length any built-in
 // pattern can match; scanning more often than that would re-do work
 // without changing the result, scanning less often risks missing a
 // secret whose regex only completes after a long prefix has accumulated.
@@ -91,10 +91,6 @@ type Redactor struct {
 // prefiltered on their literal prefix when they have one.
 func NewRedactor(patterns []*regexp.Regexp) *Redactor {
 	return NewRedactorWithOptions(patterns, RedactorOptions{})
-}
-
-func NewRedactorWithAlerts(patterns []*regexp.Regexp, alertManager *AlertManager) *Redactor {
-	return NewRedactorWithOptions(patterns, RedactorOptions{Alerts: alertManager})
 }
 
 // NewRedactorWithOptions builds a redactor for patterns with opts.
@@ -211,7 +207,7 @@ func acquireCarryBuf() []byte {
 
 // releaseCarryBuf zeroes the underlying array of b and returns it to the
 // pool. The carry buffer holds raw secret bytes between the moment they
-// are read and the moment findSpans/applySpans process them; zeroing here
+// are read and the moment findSpansInto/applySpans process them; zeroing here
 // is what stops a previous request's secrets from being reused by another
 // goroutine that pulls the same buffer. Uses constantTimeZero (the same
 // primitive buffer_pool.go uses for the read buffer) so the scrub matches
@@ -243,19 +239,10 @@ func releaseOutBuf(b []byte) {
 	outBufPool.Put(&b)
 }
 
-// findSpans returns the merged, ordered set of byte ranges matched by any
-// pattern. Overlapping or adjacent matches from different patterns are
-// coalesced so each byte of input is redacted at most once.
-//
-// Allocates a fresh slice; callers that operate in a hot loop (RedactStream)
-// should use findSpansInto with a pooled buffer instead.
-func (r *Redactor) findSpans(data []byte) []span {
-	return r.findSpansInto(data, nil)
-}
-
 // findSpansInto appends the merged, ordered set of byte ranges matched by
-// any pattern into dst. The returned slice aliases into dst, so callers
-// must not retain the result past the next findSpansInto call. The result
+// any pattern into dst. Overlapping or adjacent matches from different
+// patterns are coalesced so each byte of input is redacted at most once.
+// The returned slice aliases into dst, so callers must not retain the result past the next findSpansInto call. The result
 // is always dst (with len 0 when no spans were found) so the caller can
 // safely re-pass the same dst on the next call without first reassigning
 // it from the return value.
@@ -391,7 +378,7 @@ func (r *Redactor) RedactStream(reader io.Reader, writer io.Writer, meta ...*Red
 	// Pooled scratch buffers; each is zeroed (or, for spans, truncated) on
 	// release so secrets do not survive across requests. The spans buffer
 	// is reused across every scan inside this call — the central win of
-	// issue #277: pre-fix, findSpans allocated a fresh slice every scan
+	// issue #277: pre-fix, the scan allocated a fresh slice every scan
 	// (≈190 scans for a 1 MB stream at default thresholds).
 	carry := acquireCarryBuf()
 	defer releaseCarryBuf(carry)
@@ -408,7 +395,7 @@ func (r *Redactor) RedactStream(reader io.Reader, writer io.Writer, meta ...*Red
 	emptyReads := 0
 
 	// Tracks the length of carry at the most recent scan, so we can avoid
-	// re-running findSpans on every iteration when the regex has nothing
+	// re-running findSpansInto on every iteration when the regex has nothing
 	// new to evaluate. The full carry is re-scanned only after it grows
 	// by rescanInterval bytes (or at EOF). Without this throttle, a slow
 	// trickle of small reads would re-scan the entire carry on every
@@ -617,10 +604,6 @@ func (r *Redactor) redactPayload(data []byte) (out []byte, count int, lossless b
 	}
 	out, count = r.RedactBytes(data)
 	return out, count, false
-}
-
-func NewRedactorFromLoaded(loaded *LoadedPatterns) *Redactor {
-	return NewRedactor(loaded.All)
 }
 
 // Patterns returns the compiled patterns this redactor applies.
