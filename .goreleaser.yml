@@ -31,22 +31,12 @@ sboms:
     artifacts: archive
     documents:
       - "${artifact}.sbom.json"
-# Cosign keyless signing is NOT enabled here: it needs OIDC/Sigstore
-# permissions (id-token: write) and a maintainer decision on whether to
-# publish signatures. Uncomment once the maintainer configures it (see the
-# `permissions` block release.yml would also need):
-#
-# signs:
-#   - cmd: cosign
-#     signature: "${artifact}.sig"
-#     certificate: "${artifact}.pem"
-#     args:
-#       - sign-blob
-#       - "--output-signature=${artifact}.sig"
-#       - "--output-certificate=${artifact}.pem"
-#       - "${artifact}"
-#       - --yes
-#     artifacts: checksum
+# No signing here, on purpose. Build provenance is attested by the separate
+# `attest` job of .github/workflows/release.yml (GitHub artifact
+# attestations, verified with `gh attestation verify`), which is the only
+# job that gets an OIDC token: the job that runs GoReleaser has none, so a
+# `signs:` block with keyless cosign cannot work in it. If cosign signatures
+# are wanted as well, produce them in that attest job, not here.
 release:
   github:
     owner: mmornati

@@ -6,73 +6,115 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: 'Version to update (e.g., v0.5.2)'
+        description: 'Version to update (e.g., v1.4.1)'
         required: false
 
+# Read-only by default; the job below asks for what it needs.
 permissions:
-  contents: write
-  pull-requests: write
+  contents: read
 
 jobs:
   update-formula:
     runs-on: ubuntu-latest
+    permissions:
+      contents: write        # push the formula branch
+      pull-requests: write   # open the pull request
+      attestations: read     # gh attestation verify
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
-      - name: Set up Go
-        uses: actions/setup-go@v5
-        with:
-          go-version: '1.26'
-          # The runner's preinstalled 1.26.x can lag a security patch release.
-          check-latest: true
-
+      # The version ends up in a shell script, in URLs and in the Ruby
+      # formula: it comes in through the environment (never pasted into the
+      # script) and must look like one of the project's tags (v1.4, v1.4.1).
       - name: Get version
         id: version
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
         run: |
-          if [ -n "${{ github.event.inputs.version }}" ]; then
-            VERSION="${{ github.event.inputs.version }}"
-          else
-            VERSION="${{ github.event.release.tag_name }}"
+          raw="${INPUT_VERSION:-$RELEASE_TAG}"
+          if [[ ! "$raw" =~ ^v?[0-9]+\.[0-9]+(\.[0-9]+)?$ ]]; then
+            echo "::error::Not a release version (expected vMAJOR.MINOR or vMAJOR.MINOR.PATCH)"
+            exit 1
           fi
-          echo "version=${VERSION#v}" >> $GITHUB_OUTPUT
+          echo "version=${raw#v}" >> "$GITHUB_OUTPUT"
 
-      - name: Download release checksums.txt
+      # The sha256 written into the formula is computed from archives that
+      # were downloaded here and whose build provenance was verified: they
+      # must have been attested by release.yml of this repository, run for
+      # this tag. checksums.txt alone proves nothing, it sits in the same
+      # release as the archives.
+      - name: Download and verify the release archives
         id: sha256
         env:
           VERSION: ${{ steps.version.outputs.version }}
+          GH_TOKEN: ${{ github.token }}
+          REPO: mmornati/leanproxy-mcp
+          SIGNER_WORKFLOW: mmornati/leanproxy-mcp/.github/workflows/release.yml
         run: |
-          checksums_url="https://github.com/mmornati/leanproxy-mcp/releases/download/v${VERSION}/checksums.txt"
+          set -euo pipefail
+          base_url="https://github.com/${REPO}/releases/download/v${VERSION}"
+          work="$(mktemp -d)"
+          cd "$work"
 
-          for i in $(seq 1 30); do
-            if curl -fsL "$checksums_url" -o /tmp/checksums.txt; then
-              echo "checksums.txt downloaded (attempt ${i})"
-              break
-            fi
-            echo "checksums.txt not yet available (attempt ${i}/30), retrying in 15s..."
-            sleep 15
+          platforms="darwin_amd64 darwin_arm64 linux_amd64 linux_arm64"
+          files="checksums.txt"
+          for p in $platforms; do
+            files="$files leanproxy-mcp_${VERSION}_${p}.tar.gz"
           done
 
-          if [ ! -s /tmp/checksums.txt ]; then
-            echo "::error::checksums.txt not available for v${VERSION} after 30 attempts (~7.5 min). Is the release finished?"
+          # This workflow starts when the release is published, at the same
+          # time as release.yml: the archives appear a few minutes later and
+          # their attestations after that (the attest job runs last).
+          download_all() {
+            for f in $files; do
+              [ -s "$f" ] || curl -fsSL "${base_url}/${f}" -o "$f" || { rm -f "$f"; return 1; }
+            done
+          }
+          verify_all() {
+            for f in $files; do
+              gh attestation verify "$f" \
+                --repo "$REPO" \
+                --signer-workflow "$SIGNER_WORKFLOW" \
+                --source-ref "refs/tags/v${VERSION}" || return 1
+            done
+          }
+          retry() {
+            what="$1"; shift
+            for i in $(seq 1 40); do
+              if "$@"; then
+                echo "${what}: done (attempt ${i})"
+                return 0
+              fi
+              echo "${what}: not yet (attempt ${i}/40), retrying in 15s..."
+              sleep 15
+            done
+            return 1
+          }
+
+          if ! retry "download of the release files" download_all; then
+            echo "::error::Release files of v${VERSION} not available after 40 attempts (~10 min). Is the release finished?"
+            exit 1
+          fi
+          if ! retry "attestation verification" verify_all; then
+            echo "::error::Build provenance of the v${VERSION} release files could not be verified (gh attestation verify). The formula is NOT updated."
             exit 1
           fi
 
           # Match the file name exactly: checksums.txt also lists the
           # "<archive>.sbom.json" SBOMs, which an unanchored grep picks up
           # too, producing a two-line value that GITHUB_OUTPUT rejects.
-          get_sha() { awk -v f="leanproxy-mcp_${VERSION}_${1}_${2}.tar.gz" '$2 == f {print $1}' /tmp/checksums.txt; }
-
-          echo "darwin_amd64=$(get_sha darwin amd64)" >> $GITHUB_OUTPUT
-          echo "darwin_arm64=$(get_sha darwin arm64)" >> $GITHUB_OUTPUT
-          echo "linux_amd64=$(get_sha linux amd64)" >> $GITHUB_OUTPUT
-          echo "linux_arm64=$(get_sha linux arm64)" >> $GITHUB_OUTPUT
-
-          if [ -z "$(get_sha darwin amd64)" ] || [ -z "$(get_sha darwin arm64)" ] || \
-             [ -z "$(get_sha linux amd64)" ] || [ -z "$(get_sha linux arm64)" ]; then
-            echo "::error::One or more checksums missing from checksums.txt"
-            exit 1
-          fi
+          for p in $platforms; do
+            f="leanproxy-mcp_${VERSION}_${p}.tar.gz"
+            actual="$(sha256sum "$f" | awk '{print $1}')"
+            listed="$(awk -v f="$f" '$2 == f {print $1}' checksums.txt)"
+            if [[ ! "$actual" =~ ^[0-9a-f]{64}$ ]] || [ "$actual" != "$listed" ]; then
+              echo "::error::${f}: sha256 of the downloaded file (${actual}) is not the one in checksums.txt (${listed:-missing})"
+              exit 1
+            fi
+            echo "${p}=${actual}" >> "$GITHUB_OUTPUT"
+          done
 
       - name: Update Homebrew formula
         env:
@@ -125,7 +167,7 @@ jobs:
           echo "Formula updated successfully"
 
       - name: Create Pull Request
-        uses: peter-evans/create-pull-request@v6
+        uses: peter-evans/create-pull-request@c5a7806660adbe173f04e3e038b0ccdcd758773c # v6.1.0
         with:
           base: main
           commit-message: "chore(homebrew): update formula to v${{ steps.version.outputs.version }}"
