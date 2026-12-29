@@ -4,16 +4,8 @@ package pool
 
 import (
 	"os"
-	"os/exec"
 	"syscall"
 )
-
-// configureProcAttr puts the child in its own process group so that stop
-// can signal the whole tree (npx/uvx/docker wrappers and whatever they
-// spawned), not just the direct child.
-func configureProcAttr(cmd *exec.Cmd) {
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-}
 
 // processGroupID returns the process group of a child started with
 // configureProcAttr: with Setpgid the child leads a group whose ID is its

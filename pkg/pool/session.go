@@ -6,8 +6,11 @@ import (
 	"fmt"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/mark3labs/mcp-go/mcp"
+
+	"github.com/mmornati/leanproxy-mcp/internal/logx"
 )
 
 // MCP methods owned by the pool's handshake (issue #297). Callers never send
@@ -186,7 +189,13 @@ func (h *eventHub) emit(ev ServerEvent) {
 	if p == nil {
 		return
 	}
-	go (*p)(ev)
+	go func() {
+		// The handler is the proxy's own code reacting to an upstream
+		// (a new session, a changed tool list): a panic there loses this
+		// event, not the process.
+		defer logx.Recover(nil, "server event handler ("+ev.Kind.String()+" from "+ev.Server+")")
+		(*p)(ev)
+	}()
 }
 
 // handshakeAttempt is the initialize handshake of a generation, shared by
@@ -194,6 +203,8 @@ func (h *eventHub) emit(ev ServerEvent) {
 type handshakeAttempt struct {
 	done chan struct{}
 	err  error
+	// startedAt is when initialize was sent.
+	startedAt time.Time
 }
 
 // handshakeState is the MCP session state of one stdio process generation.
@@ -204,6 +215,38 @@ type handshakeState struct {
 	done    bool
 	attempt *handshakeAttempt
 	result  *InitializeResult
+	// failureClaimed is set once the generation's broken handshake was
+	// counted as a failure of the server (see StdioServerV2.revive).
+	failureClaimed bool
+}
+
+// pendingSince returns when initialize was sent if it has had no answer
+// yet, and the zero time otherwise (not started, succeeded, or answered
+// with an error).
+func (h *handshakeState) pendingSince() time.Time {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.done || h.attempt == nil {
+		return time.Time{}
+	}
+	select {
+	case <-h.attempt.done:
+		return time.Time{}
+	default:
+		return h.attempt.startedAt
+	}
+}
+
+// claimFailure reports true the first time it is called: the caller then
+// counts this generation's broken handshake as one failure.
+func (h *handshakeState) claimFailure() bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.failureClaimed {
+		return false
+	}
+	h.failureClaimed = true
+	return true
 }
 
 // initialized reports whether the generation completed its handshake.
@@ -230,9 +273,12 @@ func (h *handshakeState) markInitialized() {
 // bounded by a timeout, only by the generation itself: a server that answers
 // initialize late still gets its session, and one that never answers keeps
 // failing its callers at their own timeouts until the generation ends (a
-// crash, a restart, or the health checker replacing the wedged process). A
-// handshake that failed (initialize answered with an error, or the process
-// died) fails every later caller of that generation at once.
+// crash, a restart, the health checker replacing the wedged process, or a
+// request finding it stalled: StdioPool.GetOrStartServer replaces a
+// generation whose initialize stayed unanswered, whether or not a health
+// checker runs). A handshake that failed (initialize answered with an
+// error, or the process died) fails every later caller of that generation
+// at once.
 func (s *StdioServerV2) ensureHandshake(ctx context.Context, conn *stdioConn, generation uint64) error {
 	hs := &conn.handshake
 	hs.mu.Lock()
@@ -242,7 +288,7 @@ func (s *StdioServerV2) ensureHandshake(ctx context.Context, conn *stdioConn, ge
 	}
 	a := hs.attempt
 	if a == nil {
-		a = &handshakeAttempt{done: make(chan struct{})}
+		a = &handshakeAttempt{done: make(chan struct{}), startedAt: time.Now()}
 		hs.attempt = a
 		// Detached from the caller: a caller giving up must not abort the
 		// handshake every other caller of this generation shares.
@@ -262,7 +308,7 @@ func (s *StdioServerV2) ensureHandshake(ctx context.Context, conn *stdioConn, ge
 // ends when the server answers or when the generation ends (conn.fail fails
 // the pending initialize and the stdin write when the process goes away).
 func (s *StdioServerV2) runHandshake(ctx context.Context, conn *stdioConn, a *handshakeAttempt, generation uint64) {
-	res, err := s.handshake(ctx, conn, generation)
+	res, err := s.handshakeSafely(ctx, conn, generation)
 
 	hs := &conn.handshake
 	hs.mu.Lock()
@@ -285,6 +331,18 @@ func (s *StdioServerV2) runHandshake(ctx context.Context, conn *stdioConn, a *ha
 			"server_version", res.ServerInfo.Version)
 	}
 	close(a.done)
+}
+
+// handshakeSafely is handshake with a panic turned into its error, so the
+// callers waiting for the handshake are always released.
+func (s *StdioServerV2) handshakeSafely(ctx context.Context, conn *stdioConn, generation uint64) (res *InitializeResult, err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			logx.LogPanic(s.logger, "MCP handshake with "+s.name, r)
+			res, err = nil, fmt.Errorf("internal error during the handshake")
+		}
+	}()
+	return s.handshake(ctx, conn, generation)
 }
 
 func (s *StdioServerV2) handshake(ctx context.Context, conn *stdioConn, generation uint64) (*InitializeResult, error) {

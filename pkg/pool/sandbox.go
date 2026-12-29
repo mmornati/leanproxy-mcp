@@ -2,10 +2,14 @@ package pool
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"fmt"
 	"log/slog"
+	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -47,12 +51,25 @@ func sandboxEnabled(spec *migrate.SandboxConfig) bool {
 	return spec != nil && spec.Runtime != "" && spec.Runtime != "none"
 }
 
+// sandboxNonce distinguishes the containers of this process from those of
+// any other proxy, past or present: generations restart at 1 in every
+// process, so without it a container that survived a killed proxy would
+// make the next proxy's `run --name` fail on the same name.
+var sandboxNonce = func() string {
+	var b [3]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return strconv.Itoa(os.Getpid())
+	}
+	return hex.EncodeToString(b[:])
+}()
+
 // sandboxContainerName builds the container name for one process
-// generation: unique per server and generation, and stable/predictable so
-// `docker ps -a --filter name=leanproxy-` finds every container this proxy
-// ever started.
+// generation: leanproxy-<server>-<process nonce>-<generation>. It is unique
+// per proxy process, server and generation, and keeps the `leanproxy-`
+// prefix so `docker ps -a --filter name=leanproxy-` finds every container a
+// proxy ever started.
 func sandboxContainerName(serverName string, gen uint64) string {
-	return fmt.Sprintf("leanproxy-%s-%d", sanitizeContainerNamePart(serverName), gen)
+	return fmt.Sprintf("leanproxy-%s-%s-%d", sanitizeContainerNamePart(serverName), sandboxNonce, gen)
 }
 
 // sanitizeContainerNamePart restricts name to the character set Docker and

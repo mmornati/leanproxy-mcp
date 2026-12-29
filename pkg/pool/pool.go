@@ -6,7 +6,6 @@ import (
 	stderrors "errors"
 	"fmt"
 	"log/slog"
-	"strings"
 	"sync"
 	"time"
 
@@ -129,7 +128,16 @@ type StdioPool struct {
 	events eventHub
 	// messages dispatches server-initiated requests and notifications.
 	messages messageHub
+	// registry, when enabled (EnableChildRegistry), records the process
+	// groups and containers this pool starts.
+	registry *childRegistry
 }
+
+// ErrServerNotHealthy is wrapped by the error returned for a server that
+// exists but is not in a state to take requests (stopped, crashed,
+// restarting). A request to such a server revives it, see
+// GetOrStartServer.
+var ErrServerNotHealthy = stderrors.New("not healthy")
 
 // closeDeadlineMargin is added to the longest stop grace period to bound
 // how long Close waits for all servers.
@@ -218,6 +226,7 @@ func (p *StdioPool) StartServer(ctx context.Context, config *migrate.ServerConfi
 	server := newServerV2(config.Name, serverConfig, p.logger)
 	server.events = &p.events
 	server.messages = &p.messages
+	server.registry = p.registry
 	server.applyReconnect(p.reconnect)
 	if err := server.spawn(ctx); err != nil {
 		return fmt.Errorf("pool: start %s: %w", config.Name, err)
@@ -259,39 +268,47 @@ func (p *StdioPool) GetServer(name string) (*StdioServerV2, error) {
 	}
 
 	if !server.isHealthy() {
-		return nil, fmt.Errorf("pool: server %s not healthy", name)
+		return nil, fmt.Errorf("pool: server %s %w", name, ErrServerNotHealthy)
 	}
 
 	return server, nil
 }
 
+// GetOrStartServer returns the named server ready to take a request,
+// reviving it first when it is stopped (idle_timeout), crashed, or stuck
+// before its MCP handshake.
+//
+// A revival is not free: it forks the server's process. So it is rate
+// limited per server (see StdioServerV2.revive): a server that keeps
+// failing is started again at most once per backoff period however many
+// requests arrive, and the requests in between fail at once with
+// ErrServerNotHealthy and the time of the next attempt.
 func (p *StdioPool) GetOrStartServer(ctx context.Context, name string) (*StdioServerV2, error) {
-	server, err := p.GetServer(name)
-	if err == nil {
+	p.mu.RLock()
+	server, exists := p.servers[name]
+	p.mu.RUnlock()
+	if !exists {
+		return nil, fmt.Errorf("pool: server %s not found", name)
+	}
+	if server.isHealthy() && !server.handshakeBroken() {
 		return server, nil
 	}
 
-	if !strings.Contains(err.Error(), "not healthy") {
-		return nil, err
-	}
-
-	p.logger.Info("server not healthy, attempting to restart", "name", name)
-
-	if err := p.RestartServer(ctx, name); err != nil {
-		p.logger.Error("failed to restart server", "name", name, "error", err)
+	revived, err := server.revive(ctx)
+	if err != nil {
+		if !stderrors.Is(err, ErrServerNotHealthy) {
+			p.logger.Error("failed to restart server", "name", name, "error", err)
+		}
 		return nil, fmt.Errorf("pool: failed to restart server %s: %w", name, err)
-	}
-
-	if err := p.waitForServerReady(ctx, name, 10*time.Second); err != nil {
-		p.logger.Warn("server may not be fully initialized", "name", name, "error", err)
 	}
 
 	server, err = p.GetServer(name)
 	if err != nil {
 		return nil, fmt.Errorf("pool: server still not available after restart: %w", err)
 	}
-
-	p.logger.Info("server restarted and ready", "name", name)
+	if revived {
+		p.logger.Info("server restarted and ready", "name", name)
+	}
 	return server, nil
 }
 

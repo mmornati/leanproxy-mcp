@@ -10,11 +10,16 @@ import (
 
 func TestSandboxContainerName(t *testing.T) {
 	name := sandboxContainerName("some server!", 3)
-	if name != "leanproxy-some_server_-3" {
-		t.Errorf("unexpected container name: %q", name)
+	// The name carries a per-process nonce, so a container left by a killed
+	// proxy never collides with one of the next proxy.
+	if name != "leanproxy-some_server_-"+sandboxNonce+"-3" || len(sandboxNonce) != 6 {
+		t.Errorf("unexpected container name: %q (nonce %q)", name, sandboxNonce)
 	}
-	if sandboxContainerName("", 1) != "leanproxy-server-1" {
-		t.Errorf("empty name should fall back to \"server\", got %q", sandboxContainerName("", 1))
+	if got := sandboxContainerName("", 1); got != "leanproxy-server-"+sandboxNonce+"-1" {
+		t.Errorf("empty name should fall back to \"server\", got %q", got)
+	}
+	if !containerNamePattern.MatchString(name) {
+		t.Errorf("%q does not match the pattern the orphan sweep accepts", name)
 	}
 }
 
