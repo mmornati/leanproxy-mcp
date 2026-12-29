@@ -266,14 +266,15 @@ func (r *compiledRule) matchesCall(server, tool, id string) bool {
 }
 
 // Evaluate decides a call to tool on server (an advertised tool, or an
-// unknown one under unknown_tools: allow, with zero Hints).
-func (e *Engine) Evaluate(server, tool string, h Hints) Decision {
+// unknown one under unknown_tools: allow, with zero Hints). trusted says
+// whether h can be relied on (see Hints).
+func (e *Engine) Evaluate(server, tool string, h Hints, trusted bool) Decision {
 	id := server + "." + tool
 	// The first exact rule for id whose annotations match bounds the
 	// wildcard rules that can still win (first match wins).
 	first := len(e.rules)
 	for _, i := range e.exact[id] {
-		if r := &e.rules[i]; r.matchesCall(server, tool, id) && r.hintsMatch(h) {
+		if r := &e.rules[i]; r.matchesCall(server, tool, id) && r.hintsMatch(h, trusted) {
 			first = i
 			break
 		}
@@ -282,7 +283,7 @@ func (e *Engine) Evaluate(server, tool string, h Hints) Decision {
 		if i > first {
 			break
 		}
-		if r := &e.rules[i]; r.matchesCall(server, tool, id) && r.hintsMatch(h) {
+		if r := &e.rules[i]; r.matchesCall(server, tool, id) && r.hintsMatch(h, trusted) {
 			return r.decision
 		}
 	}
@@ -293,10 +294,15 @@ func (e *Engine) Evaluate(server, tool string, h Hints) Decision {
 }
 
 // hintsMatch reports whether h satisfies every annotation the rule
-// requires (true when it requires none).
-func (r *compiledRule) hintsMatch(h Hints) bool {
+// requires (true when it requires none). Hints that are not trusted never
+// satisfy a rule that allows and always satisfy one that restricts (see
+// Hints).
+func (r *compiledRule) hintsMatch(h Hints, trusted bool) bool {
 	if !r.hasHints {
 		return true
+	}
+	if !trusted {
+		return r.decision.Action != ActionAllow
 	}
 	for i, want := range r.hints {
 		if want < 0 {
@@ -308,6 +314,16 @@ func (r *compiledRule) hintsMatch(h Hints) bool {
 		}
 	}
 	return true
+}
+
+// UsesAnnotations reports whether some rule has annotations.
+func (e *Engine) UsesAnnotations() bool {
+	for i := range e.rules {
+		if e.rules[i].hasHints {
+			return true
+		}
+	}
+	return false
 }
 
 // Step is one line of an explanation: how one rule (or the default)
@@ -331,8 +347,9 @@ type Explanation struct {
 }
 
 // Explain evaluates a call like the middleware does, recording why:
-// listed is whether the server advertises the tool.
-func (e *Engine) Explain(server, tool string, h Hints, listed bool) Explanation {
+// trusted is whether the hints can be relied on (see Hints), listed
+// whether the server advertises the tool.
+func (e *Engine) Explain(server, tool string, h Hints, trusted, listed bool) Explanation {
 	ex := Explanation{Listed: listed}
 	if !listed && e.unknown == ActionDeny {
 		ex.Decision = e.unkDecision
@@ -341,7 +358,7 @@ func (e *Engine) Explain(server, tool string, h Hints, listed bool) Explanation 
 	id := server + "." + tool
 	for i := range e.rules {
 		r := &e.rules[i]
-		st := Step{Label: r.decision.Label, Glob: r.matchesCall(server, tool, id), Hints: r.hintsMatch(h), Action: r.decision.Action}
+		st := Step{Label: r.decision.Label, Glob: r.matchesCall(server, tool, id), Hints: r.hintsMatch(h, trusted), Action: r.decision.Action}
 		ex.Steps = append(ex.Steps, st)
 		if st.Glob && st.Hints {
 			ex.Decision = r.decision

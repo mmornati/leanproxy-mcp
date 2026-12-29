@@ -205,43 +205,43 @@ func callTarget(req *Request, servers func() []string) (server, tool string, arg
 	return s, t, req.Params, false, err == nil
 }
 
-// trustedHints returns the annotations of server's tool t for the policy
-// engine, when they can be relied on.
+// trustedHints returns the annotations server's tool t declares and
+// whether they can be relied on.
 //
-// Annotations are claims the server makes about its own tool. A rule such
-// as {annotations: {readOnlyHint: true}, action: allow} hands the decision
-// to whoever writes them, so they count only when the definition that
-// carries them is the one tool pinning has on record as approved (pinned
-// on first use or approved by the operator; the annotations are part of
-// the pinned hash). For any other tool, and when pinning is off, the hints
-// are absent: annotation rules do not match it, as for a tool that
-// declares none. This is logged once per tool.
-func (h *Handler) trustedHints(server string, t Tool) policy.Hints {
-	if t.Annotations == nil {
-		return policy.Hints{}
-	}
+// Annotations are claims the server makes about its own tool. They are
+// trusted only when the definition that carries them is the one tool
+// pinning has on record as approved (pinned on first use or approved by
+// the operator; the annotations are part of the pinned hash) and this
+// process has compared the server's tools with the pins. For any other
+// tool, and when pinning is off, they are not: the engine then never lets
+// them satisfy a rule that allows, and applies the rules that deny or
+// confirm on annotations whatever the tool declares (policy.Hints). This
+// is logged once per tool, when the policy has annotation rules.
+func (h *Handler) trustedHints(server string, t Tool) (policy.Hints, bool) {
 	hints := toolHints(t)
-	if hints == (policy.Hints{}) {
-		return hints
-	}
 	p := h.pinner()
 	if p != nil {
 		if st, _ := p.Check(server, t.Name); st == toolpin.StatusApproved && p.Observed(server) {
-			return hints
+			return hints, true
 		}
 	}
-	if pol := h.policy.Load(); pol == nil {
-		return policy.Hints{}
-	} else if _, logged := pol.hintsLogged.LoadOrStore(server+"\x00"+t.Name, true); !logged {
+	pol := h.policy.Load()
+	if e := pol.Engine(); e == nil || !e.UsesAnnotations() {
+		return hints, false
+	}
+	if _, logged := pol.hintsLogged.LoadOrStore(server+"\x00"+t.Name, true); !logged {
 		reason := "its definition is not approved by tool pinning (`leanproxy-mcp tools pins list`)"
 		if p == nil {
 			reason = "tool pinning is off (security.tool_pinning.mode), so no definition is approved"
 		}
-		name, _ := toolpin.StripInvisible(t.Name)
-		h.logger.Warn("policy: ignoring the annotations a tool declares; rules with `annotations:` will not match it",
+		name := "(name not shown)"
+		if toolpin.PrintableName(t.Name) {
+			name = t.Name
+		}
+		h.logger.Warn("policy: not relying on the annotations of a tool: rules with `annotations:` that allow do not match it, those that deny or confirm apply to it",
 			"server", server, "tool", name, "reason", reason)
 	}
-	return policy.Hints{}
+	return hints, false
 }
 
 // Resources and prompts.
@@ -261,29 +261,40 @@ func (h *Handler) trustedHints(server string, t Tool) policy.Hints {
 // behaviour. unknown_tools and annotations do not apply to them.
 
 // resourceTarget returns the upstream server a resources/read,
-// resources/subscribe or prompts/get request is routed to.
-func (p *Policy) resourceTarget(req *Request) (server string, ok bool) {
+// resources/subscribe or prompts/get request is routed to. It reads the
+// request exactly as the handlers do (decodeParams, stringParam, then
+// resolveResource or splitPromptName), so both always agree on the target.
+// A request that cannot be resolved gets the handler's own error back
+// (refusal) instead of being let through undecided.
+func (p *Policy) resourceTarget(req *Request) (server string, refusal *Response) {
 	h := p.handler.Load()
 	if h == nil {
-		return "", false
+		return "", errorResponse(req, ErrCodeInternalError, "policy: no handler to resolve the request's server")
 	}
-	var params struct {
-		URI  string `json:"uri"`
-		Name string `json:"name"`
+	params, errResp := decodeParams(req)
+	if errResp != nil {
+		return "", errResp
 	}
-	switch req.Method {
-	case MethodResourcesRead, MethodResourcesSubscribe:
-		if json.Unmarshal(req.Params, &params) != nil || params.URI == "" {
-			return "", false
+	if req.Method == MethodPromptsGet {
+		name := stringParam(params, "name")
+		if name == "" {
+			return "", errorResponse(req, ErrCodeInvalidParams, "name is required")
 		}
-		server, _, ok = h.resolveResource(params.URI)
-	case MethodPromptsGet:
-		if json.Unmarshal(req.Params, &params) != nil || params.Name == "" {
-			return "", false
+		server, _, ok := h.splitPromptName(name)
+		if !ok {
+			return "", errorResponse(req, ErrCodeInvalidParams, fmt.Sprintf("unknown prompt %q: prompt names are <server>.<prompt>, see prompts/list", name))
 		}
-		server, _, ok = h.splitPromptName(params.Name)
+		return server, nil
 	}
-	return server, ok
+	uri := stringParam(params, "uri")
+	if uri == "" {
+		return "", errorResponse(req, ErrCodeInvalidParams, "uri is required")
+	}
+	server, _, ok := h.resolveResource(uri)
+	if !ok {
+		return "", resourceNotFound(req, uri)
+	}
+	return server, nil
 }
 
 // IsPolicyMethod reports whether tool is one of the method names the policy
@@ -375,16 +386,18 @@ func (p *Policy) decide(ctx context.Context, e *policy.Engine, server, tool stri
 	if h == nil || !h.knownServer(server) {
 		// No tool list to consult: a server that is not configured fails
 		// in routing anyway.
-		return e.Evaluate(server, tool, policy.Hints{}), tool, toolListed
+		return e.Evaluate(server, tool, policy.Hints{}, false), tool, toolListed
 	}
 	t, name, listing := h.policyTool(ctx, p, server, tool, invoke)
 	if listing != toolListed {
 		if e.UnknownTools() == policy.ActionDeny {
 			return e.UnknownDecision(), name, listing
 		}
-		return e.Evaluate(server, name, policy.Hints{}), name, listing
+		// Not in the server's list: nothing about it is approved.
+		return e.Evaluate(server, name, policy.Hints{}, false), name, listing
 	}
-	return e.Evaluate(server, name, h.trustedHints(server, t)), name, listing
+	hints, trusted := h.trustedHints(server, t)
+	return e.Evaluate(server, name, hints, trusted), name, listing
 }
 
 // Middleware enforces the policy on every tool call. A refused call never
@@ -401,10 +414,21 @@ func (p *Policy) Middleware() Middleware {
 			listing := toolListed
 			if ok {
 				d, tool, listing = p.decide(ctx, e, server, tool, invoke)
-			} else if server, ok = p.resourceTarget(req); ok {
-				// Not a tool: decided under the method's own name.
+			} else if isResourceMethod(req.Method) {
+				// Not a tool: decided under the method's own name. A
+				// request whose target cannot be resolved is answered
+				// here and never passed on.
+				var refusal *Response
+				if server, refusal = p.resourceTarget(req); refusal != nil {
+					if req.IsNotification() {
+						return nil, nil
+					}
+					return refusal, nil
+				}
 				tool, args = req.Method, req.Params
-				d = e.Evaluate(server, tool, policy.Hints{})
+				// Annotations do not exist for these: no annotation
+				// rule matches them.
+				d = e.Evaluate(server, tool, policy.Hints{}, true)
 			} else {
 				return next(ctx, req)
 			}
@@ -642,7 +666,8 @@ func (h *Handler) policyView(server string, tools []Tool) (visible []Tool, confi
 	}
 	visible = tools
 	for i, t := range tools {
-		switch e.Evaluate(server, t.Name, h.trustedHints(server, t)).Action {
+		hints, trusted := h.trustedHints(server, t)
+		switch e.Evaluate(server, t.Name, hints, trusted).Action {
 		case policy.ActionDeny:
 			if hidden == 0 {
 				visible = append(make([]Tool, 0, len(tools)-1), tools[:i]...)
@@ -672,9 +697,10 @@ func (h *Handler) policyExclude() func(server, name string) bool {
 	return func(server, name string) bool {
 		t, ok := h.cachedTool(server, name)
 		if !ok {
-			t = Tool{Name: name}
+			return e.Evaluate(server, name, policy.Hints{}, false).Action == policy.ActionDeny
 		}
-		return e.Evaluate(server, name, h.trustedHints(server, t)).Action == policy.ActionDeny
+		hints, trusted := h.trustedHints(server, t)
+		return e.Evaluate(server, name, hints, trusted).Action == policy.ActionDeny
 	}
 }
 
@@ -682,7 +708,11 @@ func (h *Handler) policyExclude() func(server, name string) bool {
 // calling tool t of server.
 func (h *Handler) policyConfirm(server string, t Tool) bool {
 	e := h.policyEngine()
-	return e != nil && !e.Trivial() && e.Evaluate(server, t.Name, h.trustedHints(server, t)).Action == policy.ActionConfirm
+	if e == nil || e.Trivial() {
+		return false
+	}
+	hints, trusted := h.trustedHints(server, t)
+	return e.Evaluate(server, t.Name, hints, trusted).Action == policy.ActionConfirm
 }
 
 // policyHiddenNote is the discovery note about tools the policy hides.
