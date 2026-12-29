@@ -851,6 +851,48 @@ optimization:
 	}
 }
 
+// Keys that only configured the removed `serve` command.
+func TestLoadConfigServeOnlyKeysStillLoadWithOneWarningEach(t *testing.T) {
+	configPath := filepath.Join(t.TempDir(), "leanproxy.yaml")
+	if err := os.WriteFile(configPath, []byte(`
+servers:
+  - name: test-server
+    transport: stdio
+    stdio:
+      command: /usr/bin/mcp-server
+cache:
+  vector_store:
+    backend: qdrant
+    qdrant:
+      url: http://127.0.0.1:6333
+server:
+  max_connections: 4
+  max_line_bytes: 1024
+bouncer:
+  enabled: true
+  sidecar_always_call: true
+`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	buf := captureDefaultLogs(t)
+	cfg, err := LoadConfig(context.Background(), configPath)
+	if err != nil {
+		t.Fatalf("LoadConfig() should not fail on retired keys: %v", err)
+	}
+	if len(cfg.Servers) != 1 || cfg.EffectiveMaxLineBytes() != 1024 {
+		t.Errorf("the rest of the config was not parsed: %+v", cfg)
+	}
+	out := buf.String()
+	for _, key := range []string{"cache", "server.max_connections", "bouncer.sidecar_always_call"} {
+		if n := strings.Count(out, `config key \"`+key+`\" is no longer supported`); n != 1 {
+			t.Errorf("%s: %d warnings, want 1; log: %s", key, n, out)
+		}
+	}
+	if n := strings.Count(out, "no longer supported"); n != 3 {
+		t.Errorf("%d warnings, want 3; log: %s", n, out)
+	}
+}
+
 func TestLoadConfigWithoutRemovedKeysLogsNoDeprecationWarning(t *testing.T) {
 	yamlContent := `
 servers:
@@ -1094,16 +1136,12 @@ server:
 		if got := cfg.EffectiveMaxLineBytes(); got != DefaultMaxLineBytes {
 			t.Errorf("nil EffectiveMaxLineBytes() = %d", got)
 		}
-		if got := cfg.EffectiveMaxConnections(); got != DefaultMaxConnections {
-			t.Errorf("nil EffectiveMaxConnections() = %d", got)
-		}
 	})
 
-	t.Run("serve listener caps", func(t *testing.T) {
+	t.Run("max_line_bytes", func(t *testing.T) {
 		cfg, err := LoadConfig(ctx, write(t, servers+`
 server:
   max_line_bytes: 1024
-  max_connections: 4
 `))
 		if err != nil {
 			t.Fatalf("LoadConfig() error = %v", err)
@@ -1111,14 +1149,9 @@ server:
 		if got := cfg.EffectiveMaxLineBytes(); got != 1024 {
 			t.Errorf("EffectiveMaxLineBytes() = %d, want 1024", got)
 		}
-		if got := cfg.EffectiveMaxConnections(); got != 4 {
-			t.Errorf("EffectiveMaxConnections() = %d, want 4", got)
-		}
-		for _, key := range []string{"max_line_bytes", "max_connections"} {
-			_, err := LoadConfig(ctx, write(t, servers+"\nserver:\n  "+key+": -1\n"))
-			if err == nil || !contains(err.Error(), key+" must be >= 0") {
-				t.Fatalf("LoadConfig(%s: -1) error = %v, want validation error", key, err)
-			}
+		_, err = LoadConfig(ctx, write(t, servers+"\nserver:\n  max_line_bytes: -1\n"))
+		if err == nil || !contains(err.Error(), "max_line_bytes must be >= 0") {
+			t.Fatalf("LoadConfig(max_line_bytes: -1) error = %v, want validation error", err)
 		}
 	})
 }
