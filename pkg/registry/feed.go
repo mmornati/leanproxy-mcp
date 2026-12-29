@@ -3,8 +3,6 @@ package registry
 import (
 	"bufio"
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"log/slog"
@@ -28,7 +26,6 @@ const (
 	// user-chosen custom feed. The constant is kept (empty) only so any
 	// external reference to it still compiles; do not set a URL here.
 	DefaultRegistryURL  = ""
-	DefaultSyncInterval = 1 * time.Hour
 	CacheStaleThreshold = 24 * time.Hour
 )
 
@@ -95,7 +92,6 @@ type FeedFetcher struct {
 	cacheDir    string
 	logger      *slog.Logger
 	client      *http.Client
-	interval    time.Duration
 
 	// official is the official MCP Registry client used as the default
 	// source. Set by NewFeedFetcher; nil disables it (tests only).
@@ -107,14 +103,6 @@ type FeedFetcher struct {
 	loadOnce sync.Once
 	loadErr  error
 	cached   *FeedIndex
-
-	refreshWG sync.WaitGroup
-
-	onSync func(entries []RegistryFeedEntry)
-}
-
-func (f *FeedFetcher) OnSync(fn func(entries []RegistryFeedEntry)) {
-	f.onSync = fn
 }
 
 func NewFeedFetcher(logger *slog.Logger, cacheDir string) *FeedFetcher {
@@ -126,7 +114,6 @@ func NewFeedFetcher(logger *slog.Logger, cacheDir string) *FeedFetcher {
 		cacheDir:    cacheDir,
 		logger:      logger,
 		client:      &http.Client{Timeout: 30 * time.Second},
-		interval:    DefaultSyncInterval,
 		official:    mcpregistry.New(),
 	}
 }
@@ -147,11 +134,6 @@ func (f *FeedFetcher) WithCustomSources(sources []NamedFeedSource) *FeedFetcher 
 
 func (f *FeedFetcher) WithURL(url string) *FeedFetcher {
 	f.registryURL = url
-	return f
-}
-
-func (f *FeedFetcher) WithInterval(d time.Duration) *FeedFetcher {
-	f.interval = d
 	return f
 }
 
@@ -231,21 +213,11 @@ func (f *FeedFetcher) fetchNDJSON(ctx context.Context, feedURL, source string) (
 	return entries, nil
 }
 
-// finishSync stores entries as the new cache, mirroring the change-detection
-// and onSync-hook behavior Sync always had.
+// finishSync stores entries as the new cache.
 func (f *FeedFetcher) finishSync(entries []RegistryFeedEntry) error {
 	index := FeedIndex{
 		SyncedAt: time.Now(),
 		Entries:  entries,
-	}
-
-	// Detect whether the feed content actually changed since the last sync
-	// so downstream invalidation hooks only fire on real changes.
-	changed := true
-	if prev, err := f.readCacheFromDisk(); err == nil && prev != nil {
-		if hashFeedEntries(prev.Entries) == hashFeedEntries(entries) {
-			changed = false
-		}
 	}
 
 	if err := f.store(index); err != nil {
@@ -262,35 +234,7 @@ func (f *FeedFetcher) finishSync(entries []RegistryFeedEntry) error {
 		"cache", f.IndexPath(),
 	)
 
-	if f.onSync != nil && changed {
-		f.invokeOnSync(entries)
-	} else if !changed {
-		f.logger.Debug("registry feed unchanged, skipping onSync hook")
-	}
-
 	return nil
-}
-
-// invokeOnSync runs the registered callback with panic isolation so a faulty
-// hook cannot crash the process.
-func (f *FeedFetcher) invokeOnSync(entries []RegistryFeedEntry) {
-	defer func() {
-		if r := recover(); r != nil {
-			f.logger.Error("registry feed: onSync callback panicked", "panic", r)
-		}
-	}()
-	f.onSync(entries)
-}
-
-// hashFeedEntries returns a stable hash of the entry list for change
-// detection between syncs.
-func hashFeedEntries(entries []RegistryFeedEntry) string {
-	data, err := json.Marshal(entries)
-	if err != nil {
-		return ""
-	}
-	sum := sha256.Sum256(data)
-	return hex.EncodeToString(sum[:])
 }
 
 func (f *FeedFetcher) store(index FeedIndex) error {
@@ -384,33 +328,6 @@ func (f *FeedFetcher) CacheStaleInfo() string {
 		return fmt.Sprintf("registry cache is %.0f hours old. Run `leanproxy marketplace sync` to refresh.", age.Hours())
 	}
 	return ""
-}
-
-func (f *FeedFetcher) StartPeriodicRefresh(ctx context.Context) {
-	f.refreshWG.Add(1)
-	go func() {
-		defer f.refreshWG.Done()
-		f.logger.Debug("starting periodic registry feed refresh", "interval", f.interval)
-		ticker := time.NewTicker(f.interval)
-		defer ticker.Stop()
-
-		for {
-			select {
-			case <-ctx.Done():
-				f.logger.Debug("stopping periodic registry feed refresh")
-				return
-			case <-ticker.C:
-				f.logger.Debug("periodic registry feed refresh triggered")
-				if err := f.Sync(ctx); err != nil {
-					f.logger.Warn("periodic registry feed sync failed", "error", err)
-				}
-			}
-		}
-	}()
-}
-
-func (f *FeedFetcher) WaitRefreshDone() {
-	f.refreshWG.Wait()
 }
 
 func LeanProxyDir() (string, error) {
