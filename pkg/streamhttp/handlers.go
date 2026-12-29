@@ -381,7 +381,7 @@ func (s *Server) handlePost(w http.ResponseWriter, r *http.Request) {
 
 	msgs, batch, err := parseBody(body)
 	// Decoded (each message holds its own copy of what it needs).
-	body, buf = nil, bytes.Buffer{}
+	buf = bytes.Buffer{}
 	release()
 	if err != nil {
 		// Never log the body: it can carry secrets.

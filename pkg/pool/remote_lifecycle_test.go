@@ -239,7 +239,7 @@ func TestSSEServerConnectWaitHonorsContext(t *testing.T) {
 // flight; release ends the calls.
 func busyHTTPServers(t *testing.T, pool *HTTPClientPool, n int) (release func()) {
 	t.Helper()
-	var releases []func()
+	releases := make([]func(), 0, n)
 	for i := 0; i < n; i++ {
 		name := fmt.Sprintf("busy-%d", i)
 		server := NewHTTPClientServer(name, &migrate.ServerConfig{Name: name, HTTP: &migrate.HTTPConfig{URL: "http://127.0.0.1:1/mcp"}}, nil)

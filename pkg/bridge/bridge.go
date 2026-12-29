@@ -348,8 +348,8 @@ func topLevelID(b []byte) (id json.RawMessage, isRequest bool) {
 	hasMethod := false
 	depth := 0
 	for i := 0; i < len(b); {
-		switch c := b[i]; {
-		case c == '"':
+		switch b[i] {
+		case '"':
 			end := stringEnd(i)
 			if end < 0 {
 				return id, hasMethod && id != nil
@@ -380,9 +380,9 @@ func topLevelID(b []byte) (id json.RawMessage, isRequest bool) {
 			}
 			i = end
 			continue
-		case c == '{' || c == '[':
+		case '{', '[':
 			depth++
-		case c == '}' || c == ']':
+		case '}', ']':
 			depth--
 		}
 		i++

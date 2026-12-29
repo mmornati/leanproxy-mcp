@@ -54,7 +54,7 @@ func ownGateways(home string) []statusfile.StatusInfo {
 	if err != nil {
 		return nil
 	}
-	var out []statusfile.StatusInfo
+	out := make([]statusfile.StatusInfo, 0, len(entries))
 	for _, entry := range entries {
 		if !strings.HasSuffix(entry.Name(), ".json") {
 			continue
