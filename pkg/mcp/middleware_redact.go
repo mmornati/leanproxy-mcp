@@ -5,6 +5,7 @@ import (
 	"log/slog"
 	"sync/atomic"
 
+	"github.com/mmornati/leanproxy-mcp/internal/logx"
 	"github.com/mmornati/leanproxy-mcp/pkg/bouncer"
 )
 
@@ -41,7 +42,11 @@ func NewRedaction(cfg *bouncer.Config) *Redaction {
 // Configure (re)builds the redactor from cfg with the same defaults as
 // NewRedaction.
 func (r *Redaction) Configure(cfg *bouncer.Config) {
-	r.redactor.Store(cfg.NewRedactor(bouncer.NewAlertManager(false)))
+	red := cfg.NewRedactor(bouncer.NewAlertManager(false))
+	r.redactor.Store(red)
+	// Debug payload logs use the same patterns, custom ones included; a
+	// nil redactor (redaction disabled) leaves them on the built-in set.
+	logx.SetRedactor(red)
 }
 
 // SetRedactor installs an already-built redactor; nil disables redaction.
