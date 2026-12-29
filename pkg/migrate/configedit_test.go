@@ -93,7 +93,7 @@ func TestEditServers_KeepsTheRest(t *testing.T) {
 			fi, err := os.Stat(path)
 			require.NoError(t, err)
 			assert.Equal(t, os.FileMode(0600), fi.Mode().Perm())
-			left, _ := filepath.Glob(filepath.Join(filepath.Dir(path), ".leanproxy-*"))
+			left, _ := filepath.Glob(filepath.Join(filepath.Dir(path), ".*.tmp"))
 			assert.Empty(t, left, "temp files left behind")
 		})
 	}
@@ -145,7 +145,7 @@ func TestEditServers_RefusedEditsWriteNothing(t *testing.T) {
 			err := EditServers(ctx, path, tc.edit)
 			require.ErrorContains(t, err, tc.want)
 			assert.Equal(t, tc.content, readString(t, path))
-			left, _ := filepath.Glob(filepath.Join(filepath.Dir(path), ".leanproxy-*"))
+			left, _ := filepath.Glob(filepath.Join(filepath.Dir(path), ".*.tmp"))
 			assert.Empty(t, left)
 		})
 	}

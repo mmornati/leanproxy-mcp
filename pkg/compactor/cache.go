@@ -13,6 +13,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/mmornati/leanproxy-mcp/internal/atomicfile"
 	"github.com/mmornati/leanproxy-mcp/internal/paths"
 )
 
@@ -106,7 +107,7 @@ func (c *FileCache) Set(ctx context.Context, serverName string, manifest *Distil
 		return fmt.Errorf("compactor: marshal manifest for cache: %w", err)
 	}
 
-	if err := os.WriteFile(filePath, data, 0600); err != nil {
+	if err := atomicfile.Write(filePath, data); err != nil {
 		return fmt.Errorf("compactor: write cache file: %w", err)
 	}
 

@@ -12,6 +12,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/mmornati/leanproxy-mcp/internal/atomicfile"
 	"github.com/mmornati/leanproxy-mcp/internal/paths"
 	"github.com/mmornati/leanproxy-mcp/pkg/registry/mcpregistry"
 	"github.com/mmornati/leanproxy-mcp/pkg/utils"
@@ -255,13 +256,8 @@ func (f *FeedFetcher) store(index FeedIndex) error {
 		return fmt.Errorf("marshal index: %w", err)
 	}
 
-	tmpPath := path + ".tmp"
-	if err := os.WriteFile(tmpPath, data, 0600); err != nil {
-		return fmt.Errorf("write temp index: %w", err)
-	}
-	if err := os.Rename(tmpPath, path); err != nil {
-		_ = os.Remove(tmpPath)
-		return fmt.Errorf("atomic rename: %w", err)
+	if err := atomicfile.Write(path, data); err != nil {
+		return fmt.Errorf("write index: %w", err)
 	}
 
 	return nil

@@ -98,14 +98,9 @@ func runServerAdd(cmd *cobra.Command, args []string) error {
 		return errors.New("give either a command (stdio) or --url (http, sse), not both")
 	}
 	for _, h := range addFlags.headers {
-		k, v, ok := strings.Cut(h, ":")
-		if !ok || strings.TrimSpace(k) == "" {
+		if !spec.AddHeader(h) {
 			return fmt.Errorf("--header %q is not \"Name: value\"", h)
 		}
-		if spec.Headers == nil {
-			spec.Headers = make(map[string]string)
-		}
-		spec.Headers[strings.TrimSpace(k)] = strings.TrimSpace(v)
 	}
 	newServer, err := serverConfigFromSpec(spec)
 	if err != nil {

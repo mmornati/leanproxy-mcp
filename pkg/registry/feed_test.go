@@ -268,9 +268,9 @@ func TestFeedFetcher_StoreIsAtomic(t *testing.T) {
 		t.Fatalf("Sync() failed: %v", err)
 	}
 
-	tmpPath := filepath.Join(fetcher.RegistryDir(), "index.json.tmp")
-	if _, err := os.Stat(tmpPath); !os.IsNotExist(err) {
-		t.Errorf("expected no leftover .tmp file after a clean Sync, got err=%v", err)
+	left, _ := filepath.Glob(filepath.Join(fetcher.RegistryDir(), ".*.tmp"))
+	if len(left) > 0 {
+		t.Errorf("leftover temporary files after a clean Sync: %v", left)
 	}
 
 	indexPath := fetcher.IndexPath()

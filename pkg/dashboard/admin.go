@@ -141,6 +141,21 @@ type ServerSpec struct {
 	Headers map[string]string
 }
 
+// AddHeader adds the header written "Name: value" in line; false when it
+// is not in that form.
+func (s *ServerSpec) AddHeader(line string) bool {
+	name, value, ok := strings.Cut(line, ":")
+	name = strings.TrimSpace(name)
+	if !ok || name == "" {
+		return false
+	}
+	if s.Headers == nil {
+		s.Headers = make(map[string]string)
+	}
+	s.Headers[name] = strings.TrimSpace(value)
+	return true
+}
+
 // ErrReadOnly is returned by the write endpoints of a dashboard that has
 // no token.
 var ErrReadOnly = errors.New("the dashboard is read-only: start it with --dashboard-token (or run `leanproxy-mcp daemon install`) to manage servers from here")
@@ -412,14 +427,9 @@ func specFromForm(r *http.Request) (ServerSpec, error) {
 		spec.Env = append(spec.Env, line)
 	}
 	for _, line := range nonEmptyLines(r.PostFormValue("headers")) {
-		k, v, ok := strings.Cut(line, ":")
-		if !ok || strings.TrimSpace(k) == "" {
+		if !spec.AddHeader(line) {
 			return spec, fmt.Errorf("header line %q is not Name: value", line)
 		}
-		if spec.Headers == nil {
-			spec.Headers = make(map[string]string)
-		}
-		spec.Headers[strings.TrimSpace(k)] = strings.TrimSpace(v)
 	}
 	return spec, nil
 }

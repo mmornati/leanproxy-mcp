@@ -13,6 +13,8 @@ import (
 	"strconv"
 
 	"gopkg.in/yaml.v3"
+
+	"github.com/mmornati/leanproxy-mcp/internal/atomicfile"
 )
 
 // BackupSuffix is appended to a config file's name for the copy kept of its
@@ -96,7 +98,7 @@ func editServers(ctx context.Context, path string, backup bool, edit func(*Serve
 
 	// Write the new config next to the target and load it the way the
 	// proxy will. Only a file that loads replaces the target.
-	tmpName, err := writeTempFile(target, data)
+	tmpName, err := atomicfile.WriteTemp(target, data)
 	if err != nil {
 		return false, fmt.Errorf("write config: %w", err)
 	}
@@ -111,14 +113,13 @@ func editServers(ctx context.Context, path string, backup bool, edit func(*Serve
 	}
 
 	if existed && backup {
-		if err := writeFileAtomic(path+BackupSuffix, previous); err != nil {
+		if err := atomicfile.Write(path+BackupSuffix, previous); err != nil {
 			_ = os.Remove(tmpName)
 			return false, fmt.Errorf("back up existing config: %w", err)
 		}
 		backedUp = true
 	}
-	if err := os.Rename(tmpName, target); err != nil {
-		_ = os.Remove(tmpName)
+	if err := atomicfile.Commit(tmpName, target); err != nil {
 		return backedUp, fmt.Errorf("write config: %w", err)
 	}
 	return backedUp, nil
@@ -356,48 +357,4 @@ func mappingValue(m *yaml.Node, key string) *yaml.Node {
 
 func scalarNode(v string) *yaml.Node {
 	return &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: v}
-}
-
-// writeFileAtomic writes data to path with 0600 permissions through a temp
-// file in the same directory, fsynced and renamed over the target.
-func writeFileAtomic(path string, data []byte) error {
-	tmpName, err := writeTempFile(path, data)
-	if err != nil {
-		return err
-	}
-	if err := os.Rename(tmpName, path); err != nil {
-		_ = os.Remove(tmpName)
-		return err
-	}
-	return nil
-}
-
-// writeTempFile writes data (0600, fsynced) to a new temp file in the
-// directory of path and returns its name. The name ends in ".yaml" so the
-// file can be loaded as a config before it is renamed into place.
-func writeTempFile(path string, data []byte) (string, error) {
-	tmp, err := os.CreateTemp(filepath.Dir(path), ".leanproxy-*.tmp.yaml")
-	if err != nil {
-		return "", err
-	}
-	tmpName := tmp.Name()
-	fail := func(err error) (string, error) {
-		_ = tmp.Close()
-		_ = os.Remove(tmpName)
-		return "", err
-	}
-	if _, err := tmp.Write(data); err != nil {
-		return fail(err)
-	}
-	if err := tmp.Chmod(0600); err != nil {
-		return fail(err)
-	}
-	if err := tmp.Sync(); err != nil {
-		return fail(err)
-	}
-	if err := tmp.Close(); err != nil {
-		_ = os.Remove(tmpName)
-		return "", err
-	}
-	return tmpName, nil
 }

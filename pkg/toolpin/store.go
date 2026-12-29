@@ -14,6 +14,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/mmornati/leanproxy-mcp/internal/atomicfile"
 )
 
 // FileVersion is the pin file format version.
@@ -283,8 +285,11 @@ func (s *Store) Update(fn func(f *File) error) error {
 		return fmt.Errorf("toolpin: encode pins: %w", err)
 	}
 	data = append(data, '\n')
-	if err := writeFileAtomic(s.path, data); err != nil {
-		return err
+	if err := os.MkdirAll(filepath.Dir(s.path), 0o700); err != nil {
+		return fmt.Errorf("toolpin: create the pin directory: %w", err)
+	}
+	if err := atomicfile.Write(s.path, data); err != nil {
+		return fmt.Errorf("toolpin: write pins: %w", err)
 	}
 	s.existed.Store(true)
 	s.stamp.Store(statFile(s.path))
@@ -351,47 +356,6 @@ func checkPermissions(path string) {
 	if err := os.Chmod(path, 0o600); err != nil {
 		slog.Warn("toolpin: cannot restrict the pin file permissions", "path", path, "error", err)
 	}
-}
-
-// writeFileAtomic writes data to path through a temporary file in the same
-// directory (created 0600), fsynced and renamed over path.
-func writeFileAtomic(path string, data []byte) (err error) {
-	dir := filepath.Dir(path)
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return fmt.Errorf("toolpin: create %s: %w", dir, err)
-	}
-	tmp, err := os.CreateTemp(dir, ".pins-*.tmp")
-	if err != nil {
-		return fmt.Errorf("toolpin: create temporary pin file: %w", err)
-	}
-	tmpName := tmp.Name()
-	defer func() {
-		if err != nil {
-			_ = os.Remove(tmpName)
-		}
-	}()
-	if _, err = tmp.Write(data); err != nil {
-		_ = tmp.Close()
-		return fmt.Errorf("toolpin: write pins: %w", err)
-	}
-	if err = tmp.Sync(); err != nil {
-		_ = tmp.Close()
-		return fmt.Errorf("toolpin: sync pins: %w", err)
-	}
-	if err = tmp.Close(); err != nil {
-		return fmt.Errorf("toolpin: close pins: %w", err)
-	}
-	if err = os.Chmod(tmpName, 0o600); err != nil {
-		return fmt.Errorf("toolpin: chmod pins: %w", err)
-	}
-	if err = os.Rename(tmpName, path); err != nil {
-		return fmt.Errorf("toolpin: replace %s: %w", path, err)
-	}
-	if d, derr := os.Open(dir); derr == nil { // #nosec G304 -- dir of the configured pin file
-		_ = d.Sync()
-		_ = d.Close()
-	}
-	return nil
 }
 
 // cloneFile deep-copies f through JSON.
