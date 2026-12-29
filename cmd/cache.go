@@ -2,11 +2,10 @@ package cmd
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
-	"log/slog"
 	"strings"
 
-	"github.com/mmornati/leanproxy-mcp/pkg/cache"
 	"github.com/mmornati/leanproxy-mcp/pkg/toolstore"
 	"github.com/spf13/cobra"
 )
@@ -15,7 +14,14 @@ var cacheCmd = &cobra.Command{
 	Use:   "cache",
 	Short: "Inspect and manage the tool cache",
 	Long:  `Inspect the persisted tool cache to see what tools have been indexed from MCP servers.`,
-	Run:   runCache,
+	PreRunE: func(cmd *cobra.Command, _ []string) error {
+		if cacheFlags.semantic {
+			cmd.SilenceUsage = true
+			return errSemanticCacheRemoved
+		}
+		return nil
+	},
+	Run: runCache,
 }
 
 var cacheFlags struct {
@@ -28,19 +34,28 @@ var cacheFlags struct {
 	semantic bool
 }
 
+// cacheStatsCmd and --semantic reported on the prompt-cache injection and
+// the semantic cache of the removed `serve` command. They stay, hidden, to
+// say so: without the subcommand, `cache stats` would print the tool cache
+// location as if nothing had changed.
 var cacheStatsCmd = &cobra.Command{
-	Use:          "stats",
-	Short:        "Show Anthropic prompt cache hit rate statistics",
-	Long:         `Display the Anthropic prompt caching hit rate report including total requests, cache hits, hit rate percentage, tokens saved, and estimated dollar savings based on Anthropic's prompt caching pricing.`,
-	Args:         cobra.NoArgs,
-	SilenceUsage: true,
-	RunE:         runCacheStats,
+	Use:                "stats",
+	Short:              "Removed with the serve command",
+	Long:               errCacheStatsRemoved.Error(),
+	Hidden:             true,
+	DisableFlagParsing: true,
+	SilenceUsage:       true,
+	RunE: func(*cobra.Command, []string) error {
+		return errCacheStatsRemoved
+	},
 }
 
-var cacheStatsFlags struct {
-	jsonOut bool
-	model   string
-}
+var (
+	errCacheStatsRemoved = errors.New("`leanproxy-mcp cache stats` was removed: it reported on the Anthropic prompt-cache injection of the removed `serve` command. " +
+		"For the tokens LeanProxy saves, use `leanproxy-mcp report`")
+	errSemanticCacheRemoved = errors.New("`leanproxy-mcp cache --semantic` was removed: it reported on the semantic cache of the removed `serve` command. " +
+		"For the exact-match response cache, see `response_cache` in the configuration and `leanproxy-mcp report`")
+)
 
 func init() {
 	cacheCmd.Flags().BoolVar(&cacheFlags.list, "list", false, "List all servers with cached tools")
@@ -49,50 +64,15 @@ func init() {
 	cacheCmd.Flags().BoolVar(&cacheFlags.jsonOut, "json", false, "Output in JSON format")
 	cacheCmd.Flags().BoolVar(&cacheFlags.clear, "clear", false, "Clear cache for specified server (use --server)")
 	cacheCmd.Flags().BoolVar(&cacheFlags.location, "location", false, "Show the cache directory location")
-	cacheCmd.Flags().BoolVar(&cacheFlags.semantic, "semantic", false, "Show semantic cache hit/miss dashboard")
-	cacheCmd.MarkFlagsMutuallyExclusive("semantic", "clear", "list", "search", "location")
-	cacheCmd.MarkFlagsMutuallyExclusive("semantic", "server")
+	cacheCmd.Flags().BoolVar(&cacheFlags.semantic, "semantic", false, "Removed with the serve command")
+	_ = cacheCmd.Flags().MarkHidden("semantic")
+	cacheCmd.MarkFlagsMutuallyExclusive("clear", "list", "search", "location")
 	RootCmd.AddCommand(cacheCmd)
 
-	cacheStatsCmd.Flags().BoolVar(&cacheStatsFlags.jsonOut, "json", false, "Output in JSON format")
-	cacheStatsCmd.Flags().StringVar(&cacheStatsFlags.model, "model", "", "Anthropic model for cost estimation (default: claude-sonnet-4-20250514)")
 	cacheCmd.AddCommand(cacheStatsCmd)
 }
 
-func runCacheStats(cmd *cobra.Command, args []string) error {
-	model := cacheStatsFlags.model
-	if model == "" {
-		model = "claude-sonnet-4-20250514"
-	}
-
-	tracker := cache.GlobalCacheStatsTracker()
-	stats := tracker.GetStats()
-
-	if !stats.HasTraffic() {
-		fmt.Fprintln(cmd.OutOrStdout(), "No Anthropic traffic observed")
-		return nil
-	}
-
-	if _, ok := cache.ModelCost(model); !ok {
-		slog.Warn("unknown model; estimated savings will be $0",
-			"model", model,
-			"supported_models", cache.SupportedModelList())
-	}
-
-	if cacheStatsFlags.jsonOut {
-		fmt.Fprintln(cmd.OutOrStdout(), stats.FormatJSON())
-	} else {
-		fmt.Fprint(cmd.OutOrStdout(), stats.FormatMarkdown(model))
-	}
-	return nil
-}
-
 func runCache(cmd *cobra.Command, args []string) {
-	if cacheFlags.semantic {
-		showSemanticCacheStats(cmd)
-		return
-	}
-
 	if cacheFlags.location {
 		showCacheLocation()
 		return
@@ -297,34 +277,4 @@ func clearCache() {
 	}
 
 	fmt.Printf("Cache cleared for server: %s\n", cacheFlags.server)
-}
-
-func showSemanticCacheStats(cmd *cobra.Command) {
-	path := cache.DefaultSemanticStatsPath()
-	snap, err := cache.LoadSemanticStatsSnapshot(path)
-	if err != nil {
-		if cacheFlags.jsonOut {
-			out, _ := json.Marshal(map[string]string{
-				"status": "unavailable",
-				"reason": err.Error(),
-				"path":   path,
-			})
-			fmt.Fprintln(cmd.OutOrStdout(), string(out))
-		} else {
-			fmt.Fprintf(cmd.OutOrStdout(), "Semantic cache stats unavailable: %v\n(path: %s — the leanproxy server writes stats here while running)\n", err, path)
-		}
-		return
-	}
-
-	if cacheFlags.jsonOut {
-		fmt.Fprintln(cmd.OutOrStdout(), snap.Stats.FormatJSON())
-		return
-	}
-
-	fmt.Fprintf(cmd.OutOrStdout(), "_Snapshot: %s_\n\n", snap.UpdatedAt.Local().Format("2006-01-02 15:04:05 MST"))
-	if snap.Stats.TotalRequests == 0 {
-		fmt.Fprintln(cmd.OutOrStdout(), "No semantic cache activity observed")
-		return
-	}
-	fmt.Fprint(cmd.OutOrStdout(), snap.Stats.FormatMarkdown())
 }

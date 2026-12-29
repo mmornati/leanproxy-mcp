@@ -5,30 +5,8 @@ import (
 	"encoding/json"
 	"errors"
 	"strings"
-	"sync"
 	"testing"
-	"time"
 )
-
-type mockEmbedder struct {
-	mu       sync.Mutex
-	emb      Embedding
-	err      error
-	provider Provider
-	inputs   []string
-	calls    int
-}
-
-func (m *mockEmbedder) Embed(_ context.Context, req EmbedRequest) (Embedding, error) {
-	m.mu.Lock()
-	m.inputs = append(m.inputs, req.Input())
-	m.calls++
-	m.mu.Unlock()
-	return m.emb, m.err
-}
-
-func (m *mockEmbedder) Provider() Provider { return m.provider }
-func (m *mockEmbedder) Close() error       { return nil }
 
 func TestEmbedRequestInput(t *testing.T) {
 	tests := []struct {
@@ -151,122 +129,6 @@ func TestConfigValidate(t *testing.T) {
 	}
 }
 
-func TestPoolEmbed(t *testing.T) {
-	mock := &mockEmbedder{
-		emb: Embedding{Vector: []float32{0.1, 0.2, 0.3}, Model: "test"},
-	}
-	pool := NewPool(mock, PoolConfig{Size: 2}, nil)
-	defer pool.Close()
-
-	outCh := pool.Embed(context.Background(), EmbedRequest{ToolName: "test"})
-
-	select {
-	case o := <-outCh:
-		if o.Err != nil {
-			t.Fatalf("unexpected error: %v", o.Err)
-		}
-		if len(o.Embedding.Vector) != 3 {
-			t.Errorf("expected 3 dims, got %d", len(o.Embedding.Vector))
-		}
-		if o.Embedding.Model != "test" {
-			t.Errorf("model = %q, want %q", o.Embedding.Model, "test")
-		}
-	case <-time.After(time.Second):
-		t.Fatal("timeout waiting for embed result")
-	}
-}
-
-func TestPoolEmbedError(t *testing.T) {
-	mock := &mockEmbedder{
-		err: errors.New("embed failed"),
-	}
-	pool := NewPool(mock, PoolConfig{Size: 1}, nil)
-	defer pool.Close()
-
-	outCh := pool.Embed(context.Background(), EmbedRequest{ToolName: "test"})
-
-	select {
-	case o := <-outCh:
-		if o.Err == nil || !strings.Contains(o.Err.Error(), "embed failed") {
-			t.Errorf("expected 'embed failed', got: %v", o.Err)
-		}
-	case <-time.After(time.Second):
-		t.Fatal("timeout waiting for error")
-	}
-}
-
-func TestPoolFullQueue(t *testing.T) {
-	blocker := &blockingEmbedder{block: make(chan struct{})}
-	pool := NewPool(blocker, PoolConfig{Size: 1, Queue: 1}, nil)
-
-	// Fill both slots: one in worker, one in queue.
-	if ch := pool.Embed(context.Background(), EmbedRequest{ToolName: "a"}); ch == nil {
-		t.Fatal("nil channel for a")
-	}
-	// Give the worker a moment to actually pick up "a" and enter blocker.Embed.
-	// Without this sleep, the race detector can schedule j2 into the queue
-	// before j1 has reached the blocking call, leaving a queue slot for j3.
-	time.Sleep(2 * time.Millisecond)
-	if ch := pool.Embed(context.Background(), EmbedRequest{ToolName: "b"}); ch == nil {
-		t.Fatal("nil channel for b")
-	}
-
-	// Third call should hit the pool-full path.
-	outCh := pool.Embed(context.Background(), EmbedRequest{ToolName: "c"})
-	if outCh == nil {
-		t.Fatal("nil channel for c")
-	}
-
-	select {
-	case o, ok := <-outCh:
-		if !errors.Is(o.Err, ErrPoolFull) {
-			t.Errorf("expected ErrPoolFull, got: %v (ok=%v)", o.Err, ok)
-		}
-	case <-time.After(2 * time.Second):
-		t.Fatal("timeout waiting for pool-full outcome")
-	}
-
-	close(blocker.block)
-	pool.Close()
-}
-
-type blockingEmbedder struct {
-	block chan struct{}
-}
-
-func (b *blockingEmbedder) Embed(ctx context.Context, _ EmbedRequest) (Embedding, error) {
-	select {
-	case <-b.block:
-		return Embedding{}, nil
-	case <-ctx.Done():
-		return Embedding{}, ctx.Err()
-	}
-}
-func (b *blockingEmbedder) Provider() Provider { return ProviderOllama }
-func (b *blockingEmbedder) Close() error       { return nil }
-
-func TestNewPoolDefaults(t *testing.T) {
-	mock := &mockEmbedder{}
-	pool := NewPool(mock, PoolConfig{}, nil)
-	if pool == nil {
-		t.Fatal("expected non-nil pool")
-	}
-	defer pool.Close()
-	if pool.Size() != defaultPoolSize {
-		t.Errorf("default size = %d, want %d", pool.Size(), defaultPoolSize)
-	}
-}
-
-func TestPoolConfigBounds(t *testing.T) {
-	cfg := PoolConfig{Size: 100000, Queue: 10000000}.withDefaults()
-	if cfg.Size > maxPoolSize {
-		t.Errorf("size not capped: %d", cfg.Size)
-	}
-	if cfg.Queue > maxPoolQueue {
-		t.Errorf("queue not capped: %d", cfg.Queue)
-	}
-}
-
 func TestOllamaConfigValidate(t *testing.T) {
 	cfg := &OllamaConfig{}
 	cfg.withDefaults()
@@ -366,85 +228,6 @@ func TestOllamaEmbedPayloadTooLarge(t *testing.T) {
 	}
 }
 
-func TestPoolConcurrentEmbed(t *testing.T) {
-	mock := &mockEmbedder{
-		emb: Embedding{Vector: []float32{0.5}, Model: "test"},
-	}
-	pool := NewPool(mock, PoolConfig{Size: 4, Queue: 200}, nil)
-	defer pool.Close()
-
-	var wg sync.WaitGroup
-	errCount := 0
-	var errMu sync.Mutex
-	for i := 0; i < 50; i++ {
-		wg.Add(1)
-		go func(n int) {
-			defer wg.Done()
-			outCh := pool.Embed(context.Background(), EmbedRequest{ToolName: "tool"})
-			select {
-			case o, ok := <-outCh:
-				if !ok || o.Err != nil {
-					errMu.Lock()
-					errCount++
-					errMu.Unlock()
-				}
-			case <-time.After(2 * time.Second):
-				errMu.Lock()
-				errCount++
-				errMu.Unlock()
-			}
-		}(i)
-	}
-	wg.Wait()
-	if errCount > 0 {
-		t.Errorf("%d goroutines got errors", errCount)
-	}
-}
-
-func TestPoolDoubleClose(t *testing.T) {
-	mock := &mockEmbedder{emb: Embedding{Vector: []float32{0.1}, Model: "t"}}
-	pool := NewPool(mock, PoolConfig{Size: 2}, nil)
-	pool.Close()
-	// Second close should not panic
-	pool.Close()
-}
-
-// TestPoolCloseCancelsInFlight verifies the deferred fix: workers blocked
-// inside in-flight HTTP calls observe ctx.Done() when Close() is invoked and
-// exit promptly instead of waiting for the HTTP timeout (5–10s).
-func TestPoolCloseCancelsInFlight(t *testing.T) {
-	blocker := &blockingEmbedder{block: make(chan struct{})}
-	pool := NewPool(blocker, PoolConfig{Size: 1}, nil)
-
-	// Submit a job; worker picks it up and blocks inside Embed().
-	outCh := pool.Embed(context.Background(), EmbedRequest{ToolName: "slow"})
-
-	// Give the worker a moment to start the HTTP call.
-	time.Sleep(50 * time.Millisecond)
-
-	// Close should cancel the in-flight call within the HTTP timeout window.
-	closeStart := time.Now()
-	pool.Close()
-	closeDur := time.Since(closeStart)
-
-	if closeDur > 2*time.Second {
-		t.Errorf("Close() took %s, expected < 2s (in-flight should be canceled)", closeDur)
-	}
-
-	// Drain whatever came back. Either way the test must not hang.
-	select {
-	case o, ok := <-outCh:
-		if !ok {
-			t.Error("channel should have delivered an outcome")
-		}
-		if o.Err == nil {
-			t.Error("expected ctx.Canceled error, got nil")
-		}
-	case <-time.After(time.Second):
-		t.Error("channel should have been closed/canceled by now")
-	}
-}
-
 func TestEmbedderUnavailableWrapped(t *testing.T) {
 	e, err := NewOllamaEmbedder(OllamaConfig{URL: "http://localhost:11434"}, nil)
 	if err != nil {
@@ -467,24 +250,6 @@ func BenchmarkEmbedRequestInput(b *testing.B) {
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
 		_ = req.Input()
-	}
-}
-
-// Benchmark the async pool submit path (the actual hot-path call site).
-// This is the overhead added per outbound tool call when embedder is enabled.
-func BenchmarkPoolSubmit(b *testing.B) {
-	mock := &mockEmbedder{emb: Embedding{Vector: make([]float32, 384), Model: "m"}}
-	pool := NewPool(mock, PoolConfig{Size: 8, Queue: 1024}, nil)
-	defer pool.Close()
-
-	args := json.RawMessage(`{"location":"San Francisco","unit":"celsius"}`)
-	req := EmbedRequest{ToolName: "get_weather", Args: args}
-
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
-		outCh := pool.Embed(context.Background(), req)
-		// Drain to avoid leaking goroutines
-		<-outCh
 	}
 }
 
