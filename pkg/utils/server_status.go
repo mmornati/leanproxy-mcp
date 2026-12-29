@@ -1,15 +1,9 @@
-package proxy
+package utils
 
-import (
-	"time"
-)
+import "time"
 
-// ServerHealthStatus and the ServerStatus/ServerStatusList types below are
-// the shared status vocabulary for `leanproxy status`: they are populated by
-// cmd/status.go from the pool's live server state (not by an in-package
-// health monitor — the polling implementation that used to live in this
-// package was never wired into any command and was removed; see issue #303).
-
+// ServerHealthStatus, ServerStatus and ServerStatusList are the vocabulary of
+// `leanproxy-mcp status`; cmd/status.go fills them from the pool's live state.
 type ServerHealthStatus string
 
 const (

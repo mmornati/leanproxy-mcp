@@ -12,7 +12,6 @@ import (
 	"time"
 
 	"github.com/mmornati/leanproxy-mcp/pkg/migrate"
-	"github.com/mmornati/leanproxy-mcp/pkg/proxy"
 )
 
 // fakeHTTPMCP is a minimal Streamable HTTP MCP server: every POST carries
@@ -154,17 +153,9 @@ func TestHTTPPool_RelaysMCPMethodsVerbatim(t *testing.T) {
 		t.Fatalf("resources/list cursor not forwarded: %v", lists)
 	}
 
-	// serve's proxy path relays the same way.
-	presp, err := p.SendRequest(ctx, "remote", &proxy.JSONRPCRequest{JSONRPC: "2.0", Method: "tools/call", Params: json.RawMessage(args), ID: 7}, 5*time.Second)
-	if err != nil {
-		t.Fatalf("SendRequest tools/call: %v", err)
-	}
-	if string(presp.Result) != richCallResult || presp.ID != 7 {
-		t.Fatalf("SendRequest result = %+v", presp)
-	}
-	presp, err = p.SendRequest(ctx, "remote", &proxy.JSONRPCRequest{JSONRPC: "2.0", Method: "prompts/get", Params: json.RawMessage(`{"name":"x"}`), ID: 8}, 5*time.Second)
-	if err != nil || presp.Error != nil || !strings.Contains(string(presp.Result), `"text":"hi"`) {
-		t.Fatalf("SendRequest prompts/get = %+v, %v", presp, err)
+	resp, err = p.SendRequestToServerWithID(ctx, "remote", "prompts/get", json.RawMessage(`{"name":"x"}`), 5*time.Second, 8)
+	if err != nil || resp.Error != nil || resp.ID != 8 || !strings.Contains(string(resp.Result), `"text":"hi"`) {
+		t.Fatalf("prompts/get = %+v, %v", resp, err)
 	}
 }
 

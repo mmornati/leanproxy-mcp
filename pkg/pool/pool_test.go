@@ -15,7 +15,6 @@ import (
 
 	"github.com/mmornati/leanproxy-mcp/pkg/errors"
 	"github.com/mmornati/leanproxy-mcp/pkg/migrate"
-	"github.com/mmornati/leanproxy-mcp/pkg/proxy"
 	"github.com/mmornati/leanproxy-mcp/pkg/registry"
 	"github.com/stretchr/testify/require"
 )
@@ -493,10 +492,7 @@ func TestPoolSendRequestTimeout(t *testing.T) {
 
 	pool.StartServer(ctx, config)
 
-	_, err := pool.SendRequest(ctx, "test-server", &proxy.JSONRPCRequest{
-		Method: "test",
-		ID:     1,
-	}, 100*time.Millisecond)
+	_, err := pool.SendRequestToServer(ctx, "test-server", "test", nil, 100*time.Millisecond)
 
 	require.Error(t, err, "expected timeout error")
 }

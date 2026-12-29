@@ -11,7 +11,6 @@ import (
 
 	"github.com/mmornati/leanproxy-mcp/pkg/errors"
 	"github.com/mmornati/leanproxy-mcp/pkg/migrate"
-	"github.com/mmornati/leanproxy-mcp/pkg/proxy"
 	"github.com/mmornati/leanproxy-mcp/pkg/registry"
 )
 
@@ -666,35 +665,6 @@ func (p *StdioPool) RestartServer(ctx context.Context, name string) error {
 	}
 
 	return nil
-}
-
-func (p *StdioPool) SendRequest(ctx context.Context, serverName string, req *proxy.JSONRPCRequest, timeout time.Duration) (*proxy.JSONRPCResponse, error) {
-	if err := errors.ValidateContext(ctx); err != nil {
-		return nil, fmt.Errorf("pool: %w", err)
-	}
-
-	id := req.ID
-	if id == nil {
-		id = 1
-	}
-
-	resp, err := p.do(ctx, serverName, Request{
-		Method:  req.Method,
-		Params:  req.Params,
-		ID:      id,
-		Timeout: timeout,
-	})
-	if err != nil {
-		return nil, err
-	}
-	if resp.Error != nil {
-		return nil, resp.Error
-	}
-	return &proxy.JSONRPCResponse{
-		JSONRPC: "2.0",
-		Result:  resp.Result,
-		ID:      resp.ID,
-	}, nil
 }
 
 func (p *StdioPool) SendRequestToServer(ctx context.Context, name string, method string, params json.RawMessage, timeout time.Duration) (*Response, error) {

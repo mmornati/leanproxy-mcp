@@ -4,16 +4,14 @@ import (
 	"strings"
 	"testing"
 	"time"
-
-	"github.com/mmornati/leanproxy-mcp/pkg/proxy"
 )
 
 func TestStatusDisplay_RenderTable_Empty(t *testing.T) {
 	display := NewStatusDisplay()
 
-	statusList := proxy.ServerStatusList{
+	statusList := ServerStatusList{
 		Timestamp: time.Now(),
-		Servers:   []proxy.ServerStatus{},
+		Servers:   []ServerStatus{},
 	}
 
 	result := display.RenderTable(statusList)
@@ -26,12 +24,12 @@ func TestStatusDisplay_RenderTable_Empty(t *testing.T) {
 func TestStatusDisplay_RenderTable_SingleServer(t *testing.T) {
 	display := NewStatusDisplay()
 
-	statusList := proxy.ServerStatusList{
+	statusList := ServerStatusList{
 		Timestamp: time.Now(),
-		Servers: []proxy.ServerStatus{
+		Servers: []ServerStatus{
 			{
 				Name:             "server-1",
-				Status:           proxy.StatusRunning,
+				Status:           StatusRunning,
 				Uptime:           2*time.Minute + 34*time.Second,
 				LastResponseTime: time.Now().Add(-120 * time.Millisecond),
 				RestartCount:     0,
@@ -52,26 +50,26 @@ func TestStatusDisplay_RenderTable_SingleServer(t *testing.T) {
 func TestStatusDisplay_RenderTable_MultipleServers(t *testing.T) {
 	display := NewStatusDisplay()
 
-	statusList := proxy.ServerStatusList{
+	statusList := ServerStatusList{
 		Timestamp: time.Now(),
-		Servers: []proxy.ServerStatus{
+		Servers: []ServerStatus{
 			{
 				Name:             "server-1",
-				Status:           proxy.StatusRunning,
+				Status:           StatusRunning,
 				Uptime:           2 * time.Minute,
 				LastResponseTime: time.Now(),
 				RestartCount:     0,
 			},
 			{
 				Name:             "server-2",
-				Status:           proxy.StatusError,
+				Status:           StatusError,
 				Uptime:           5 * time.Minute,
 				LastResponseTime: time.Now().Add(-30 * time.Second),
 				RestartCount:     2,
 			},
 			{
 				Name:             "server-3",
-				Status:           proxy.StatusStopped,
+				Status:           StatusStopped,
 				Uptime:           0,
 				LastResponseTime: time.Time{},
 				RestartCount:     0,
@@ -95,12 +93,12 @@ func TestStatusDisplay_RenderTable_MultipleServers(t *testing.T) {
 func TestStatusDisplay_RenderTable_LongServerName(t *testing.T) {
 	display := NewStatusDisplay()
 
-	statusList := proxy.ServerStatusList{
+	statusList := ServerStatusList{
 		Timestamp: time.Now(),
-		Servers: []proxy.ServerStatus{
+		Servers: []ServerStatus{
 			{
 				Name:             "very-long-server-name-that-exceeds-limit",
-				Status:           proxy.StatusRunning,
+				Status:           StatusRunning,
 				Uptime:           2 * time.Minute,
 				LastResponseTime: time.Now(),
 				RestartCount:     0,
@@ -121,9 +119,9 @@ func TestStatusDisplay_RenderTable_LongServerName(t *testing.T) {
 func TestStatusDisplay_RenderVerbose_Empty(t *testing.T) {
 	display := NewStatusDisplay()
 
-	statusList := proxy.ServerStatusList{
+	statusList := ServerStatusList{
 		Timestamp: time.Now(),
-		Servers:   []proxy.ServerStatus{},
+		Servers:   []ServerStatus{},
 	}
 
 	result := display.RenderVerbose(statusList)
@@ -136,12 +134,12 @@ func TestStatusDisplay_RenderVerbose_Empty(t *testing.T) {
 func TestStatusDisplay_RenderVerbose_WithMemoryAndRequests(t *testing.T) {
 	display := NewStatusDisplay()
 
-	statusList := proxy.ServerStatusList{
+	statusList := ServerStatusList{
 		Timestamp: time.Now(),
-		Servers: []proxy.ServerStatus{
+		Servers: []ServerStatus{
 			{
 				Name:             "server-1",
-				Status:           proxy.StatusRunning,
+				Status:           StatusRunning,
 				Uptime:           2 * time.Minute,
 				LastResponseTime: time.Now(),
 				RequestCount:     1234,
@@ -171,9 +169,9 @@ func TestStatusDisplay_RenderVerbose_WithMemoryAndRequests(t *testing.T) {
 func TestStatusDisplay_RenderCompact(t *testing.T) {
 	display := NewStatusDisplay()
 
-	status := proxy.ServerStatus{
+	status := ServerStatus{
 		Name:   "server-1",
-		Status: proxy.StatusRunning,
+		Status: StatusRunning,
 		Uptime: 2 * time.Minute,
 	}
 
@@ -190,12 +188,12 @@ func TestStatusDisplay_RenderCompact(t *testing.T) {
 func TestStatusDisplay_RenderJSON(t *testing.T) {
 	display := NewStatusDisplay()
 
-	statusList := proxy.ServerStatusList{
+	statusList := ServerStatusList{
 		Timestamp: time.Now(),
-		Servers: []proxy.ServerStatus{
+		Servers: []ServerStatus{
 			{
 				Name:             "server-1",
-				Status:           proxy.StatusRunning,
+				Status:           StatusRunning,
 				Uptime:           2 * time.Minute,
 				LastResponseTime: time.Now(),
 				RequestCount:     100,

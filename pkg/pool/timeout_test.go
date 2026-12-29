@@ -10,7 +10,6 @@ import (
 	gomcp "github.com/mark3labs/mcp-go/mcp"
 	"github.com/mark3labs/mcp-go/server"
 	"github.com/mmornati/leanproxy-mcp/pkg/migrate"
-	"github.com/mmornati/leanproxy-mcp/pkg/proxy"
 )
 
 // slowMCPBackend builds an in-process mcp-go server exposing a "slow" tool
@@ -82,12 +81,7 @@ func TestHTTPAndSSEPool_SendRequest_RespectsTimeout(t *testing.T) {
 			defer cancel()
 
 			start := time.Now()
-			_, err := p.SendRequest(ctx, "slow-srv", &proxy.JSONRPCRequest{
-				JSONRPC: "2.0",
-				Method:  "tools/call",
-				Params:  []byte(`{"name":"slow","arguments":{}}`),
-				ID:      1,
-			}, requestTimeout)
+			_, err := p.SendRequestToServer(ctx, "slow-srv", "tools/call", []byte(`{"name":"slow","arguments":{}}`), requestTimeout)
 			elapsed := time.Since(start)
 
 			if err == nil {

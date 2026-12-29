@@ -2,14 +2,11 @@ package pool
 
 import (
 	"context"
-	stderrors "errors"
 	"log/slog"
 	"testing"
 	"time"
 
-	"github.com/mmornati/leanproxy-mcp/pkg/errors"
 	"github.com/mmornati/leanproxy-mcp/pkg/migrate"
-	"github.com/mmornati/leanproxy-mcp/pkg/proxy"
 )
 
 // TestStdioPool_PreservesUpstreamErrorCodeAndMessage is the regression test
@@ -60,11 +57,9 @@ func TestStdioPool_PreservesUpstreamErrorCodeAndMessage(t *testing.T) {
 	}
 }
 
-// TestStdioPool_SendRequest_PreservesJSONRPCErrorType covers the
-// proxy.JSONRPCRequest entry point (StdioPool.SendRequest, used by `serve`)
-// with the same guarantee: the returned error unwraps (via errors.As) to
-// the original *errors.JSONRPCError.
-func TestStdioPool_SendRequest_PreservesJSONRPCErrorType(t *testing.T) {
+// TestUnifiedPool_PreservesJSONRPCError covers the same guarantee through
+// UnifiedPool, the entry point of the front ends.
+func TestUnifiedPool_PreservesJSONRPCError(t *testing.T) {
 	script := `while read -r line; do printf '%s\n' '{"jsonrpc":"2.0","id":1,"error":{"code":-32602,"message":"missing owner"}}'; done`
 
 	p := NewStdioPool(2, 5*time.Minute, slog.Default())
@@ -85,19 +80,14 @@ func TestStdioPool_SendRequest_PreservesJSONRPCErrorType(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
-	// UnifiedPool.SendRequest (the proxy.JSONRPCRequest entry point used by
-	// `serve`) must propagate the same structured error, unwrappable via
-	// errors.As, not a generic transport failure.
 	unified := NewUnifiedPool(p, NewHTTPClientPool(nil), nil, slog.Default())
-	req := &proxy.JSONRPCRequest{Method: "tools/call", Params: []byte(`{"name":"missing_owner","arguments":{}}`), ID: 1}
-	_, sendErr := unified.SendRequest(ctx, "fake-error-srv-2", req, 5*time.Second)
-	if sendErr == nil {
-		t.Fatal("expected UnifiedPool.SendRequest to return the structured upstream error")
+	resp, err := unified.SendRequestToServer(ctx, "fake-error-srv-2", "tools/call", []byte(`{"name":"missing_owner","arguments":{}}`), 5*time.Second)
+	if err != nil {
+		t.Fatalf("upstream error reported as a transport failure: %v", err)
 	}
-
-	var rpcErr *errors.JSONRPCError
-	if !stderrors.As(sendErr, &rpcErr) {
-		t.Fatalf("expected sendErr to unwrap to *errors.JSONRPCError, got: %v (%T)", sendErr, sendErr)
+	rpcErr := resp.Error
+	if rpcErr == nil {
+		t.Fatal("expected the structured upstream error")
 	}
 	if rpcErr.Code != -32602 || rpcErr.Message != "missing owner" {
 		t.Errorf("rpcErr = %+v, want code -32602 message %q", rpcErr, "missing owner")

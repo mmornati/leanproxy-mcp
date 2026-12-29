@@ -18,7 +18,6 @@ import (
 	"github.com/mmornati/leanproxy-mcp/pkg/migrate"
 	"github.com/mmornati/leanproxy-mcp/pkg/oauthstore"
 	"github.com/mmornati/leanproxy-mcp/pkg/oauthutil"
-	"github.com/mmornati/leanproxy-mcp/pkg/proxy"
 	"github.com/mmornati/leanproxy-mcp/pkg/telemetry"
 )
 
@@ -623,13 +622,13 @@ func (s *HTTPClientServer) sessionMethodActive(ctx context.Context, method strin
 	return res.value, res.handled, err
 }
 
-func (s *HTTPClientServer) rawRequestActive(ctx context.Context, method string, params json.RawMessage) (*proxy.JSONRPCResponse, error) {
-	return withHTTPClient(s, ctx, func(c *client.Client) (*proxy.JSONRPCResponse, error) {
+func (s *HTTPClientServer) rawRequestActive(ctx context.Context, method string, params json.RawMessage) (*Response, error) {
+	return withHTTPClient(s, ctx, func(c *client.Client) (*Response, error) {
 		result, rpcErr, err := rawRequest(ctx, c, method, params)
 		if err != nil {
 			return nil, err
 		}
-		return &proxy.JSONRPCResponse{JSONRPC: "2.0", Result: result, Error: rpcErr}, nil
+		return &Response{Result: result, Error: rpcErr}, nil
 	})
 }
 
@@ -782,54 +781,6 @@ func (p *HTTPClientPool) GetServerTransport(name string) (string, error) {
 	return "http", nil
 }
 
-func (p *HTTPClientPool) SendRequest(ctx context.Context, serverName string, req *proxy.JSONRPCRequest, timeout time.Duration) (*proxy.JSONRPCResponse, error) {
-	p.mu.RLock()
-	server, exists := p.servers[serverName]
-	p.mu.RUnlock()
-
-	if !exists {
-		return nil, fmt.Errorf("http_pool: server %s not found", serverName)
-	}
-
-	ctx, cancel := boundedContext(ctx, timeout)
-	defer cancel()
-	if err := p.rateLimiters.wait(ctx, serverName, req.Method); err != nil {
-		return nil, fmt.Errorf("http_pool: %w", err)
-	}
-
-	if result, handled, err := server.sessionMethodActive(ctx, req.Method); handled {
-		if err != nil {
-			return nil, err
-		}
-		return &proxy.JSONRPCResponse{JSONRPC: "2.0", Result: result, ID: req.ID}, nil
-	}
-	if forwardsRaw(req.Method) {
-		response, err := server.rawRequestActive(ctx, req.Method, req.Params)
-		if err != nil {
-			return nil, err
-		}
-		response.ID = req.ID
-		return response, nil
-	}
-
-	toolArgs := make(map[string]interface{})
-	if req.Params != nil {
-		_ = json.Unmarshal(req.Params, &toolArgs)
-	}
-
-	result, err := server.CallTool(ctx, req.Method, toolArgs)
-	if err != nil {
-		return nil, err
-	}
-
-	resultBytes, _ := json.Marshal(result)
-	return &proxy.JSONRPCResponse{
-		JSONRPC: "2.0",
-		Result:  resultBytes,
-		ID:      req.ID,
-	}, nil
-}
-
 func (p *HTTPClientPool) SendRequestToServer(ctx context.Context, name string, method string, params json.RawMessage, timeout time.Duration) (*Response, error) {
 	return p.SendRequestToServerWithID(ctx, name, method, params, timeout, 1)
 }
@@ -861,7 +812,8 @@ func (p *HTTPClientPool) SendRequestToServerWithID(ctx context.Context, name str
 		if err != nil {
 			return nil, err
 		}
-		return &Response{Result: response.Result, Error: response.Error, ID: id}, nil
+		response.ID = id
+		return response, nil
 	}
 
 	toolArgs := make(map[string]interface{})
@@ -1259,29 +1211,4 @@ func (p *UnifiedPool) Close() error {
 		p.ssePool.Close()
 	}
 	return nil
-}
-
-func (p *UnifiedPool) SendRequest(ctx context.Context, serverName string, req *proxy.JSONRPCRequest, timeout time.Duration) (*proxy.JSONRPCResponse, error) {
-	switch p.resolveTransport(serverName) {
-	case transportStdio:
-		resp, err := p.stdioPool.SendRequest(ctx, serverName, req, timeout)
-		if err != nil {
-			return nil, fmt.Errorf("unified_pool: %w", err)
-		}
-		return resp, nil
-	case transportHTTP:
-		resp, err := p.httpPool.SendRequest(ctx, serverName, req, timeout)
-		if err != nil {
-			return nil, fmt.Errorf("unified_pool: %w", err)
-		}
-		return resp, nil
-	case transportSSE:
-		resp, err := p.ssePool.SendRequest(ctx, serverName, req, timeout)
-		if err != nil {
-			return nil, fmt.Errorf("unified_pool: %w", err)
-		}
-		return resp, nil
-	default:
-		return nil, fmt.Errorf("server %s not found", serverName)
-	}
 }
