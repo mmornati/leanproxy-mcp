@@ -6,16 +6,22 @@ on:
       - 'vscode-v*'
   workflow_dispatch:
 
-jobs:
-  publish:
-    runs-on: ubuntu-latest
+# Read-only: nothing here writes to the repository.
+permissions:
+  contents: read
 
+jobs:
+  # Builds the .vsix. No secret is available to this job.
+  package:
+    runs-on: ubuntu-latest
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
 
       - name: Setup Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: '22'
           cache: 'npm'
@@ -34,17 +40,54 @@ jobs:
         run: npm run compile
         working-directory: extensions/vscode
 
+      # vsce is a devDependency pinned in package-lock.json: --no-install
+      # makes npx fail instead of fetching a package that is not installed.
       - name: Package extension
-        run: npx vsce package
+        run: npx --no-install vsce package --out leanproxy-cost.vsix
         working-directory: extensions/vscode
-
-      - name: Publish to Marketplace
-        run: npx vsce publish -p ${{ secrets.VSCODE_MARKETPLACE_TOKEN }}
-        working-directory: extensions/vscode
-        if: startsWith(github.ref, 'refs/tags/vscode-v')
 
       - name: Upload VSIX artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: leanproxy-cost-vscode
-          path: extensions/vscode/*.vsix
+          path: extensions/vscode/leanproxy-cost.vsix
+          if-no-files-found: error
+
+  # Publishes the .vsix built above, on a vscode-v* tag only. The
+  # `vscode-marketplace` environment is where the maintainer puts the
+  # approval rule and the token (Settings -> Environments).
+  publish:
+    needs: package
+    if: startsWith(github.ref, 'refs/tags/vscode-v')
+    runs-on: ubuntu-latest
+    environment: vscode-marketplace
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: '22'
+
+      # Only vsce is needed here. No dependency install script runs in the
+      # job that receives the Marketplace token.
+      - name: Install dependencies
+        run: npm ci --ignore-scripts
+        working-directory: extensions/vscode
+
+      - name: Download VSIX artifact
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: leanproxy-cost-vscode
+          path: extensions/vscode
+
+      # The token goes through the environment (VSCE_PAT is what vsce
+      # reads), not through the command line.
+      - name: Publish to Marketplace
+        run: npx --no-install vsce publish --packagePath leanproxy-cost.vsix
+        working-directory: extensions/vscode
+        env:
+          VSCE_PAT: ${{ secrets.VSCODE_MARKETPLACE_TOKEN }}
