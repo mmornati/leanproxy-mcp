@@ -188,6 +188,18 @@ func eventually(t *testing.T, timeout time.Duration, what string, cond func() bo
 	}
 }
 
+// waitRecorded waits until the gateway has recorded its child pid for the
+// orphan sweep of the next one. The child writes its own pid as soon as it
+// runs: a gateway killed in between leaves an orphan nobody knows about.
+func (g *gatewayProc) waitRecorded(t *testing.T, sb *gatewaySandbox, pid int) {
+	t.Helper()
+	record := filepath.Join(sb.path("status"), fmt.Sprintf("children-%d.json", g.cmd.Process.Pid))
+	eventually(t, 5*time.Second, "the gateway to record its child", func() bool {
+		data, err := os.ReadFile(record)
+		return err == nil && strings.Contains(string(data), strconv.Itoa(pid))
+	})
+}
+
 func filePIDs(path string) []int {
 	data, _ := os.ReadFile(path)
 	var pids []int
@@ -367,9 +379,7 @@ func TestGatewaySweepsOrphansOfAKilledGateway(t *testing.T) {
 	t.Cleanup(func() { _ = syscall.Kill(orphan, syscall.SIGKILL) })
 
 	registry := filepath.Join(sb.path("status"), fmt.Sprintf("children-%d.json", first.cmd.Process.Pid))
-	if _, err := os.Stat(registry); err != nil {
-		t.Fatalf("the gateway did not record its child: %v", err)
-	}
+	first.waitRecorded(t, sb, orphan)
 
 	_ = first.cmd.Process.Kill()
 	first.waitExit(t, 5*time.Second)
@@ -408,6 +418,7 @@ func TestGatewaySignalDuringStartupShutsDownInOrder(t *testing.T) {
 	eventually(t, 5*time.Second, "its upstream server", func() bool { return len(filePIDs(spawns)) == 1 })
 	orphan := filePIDs(spawns)[0]
 	t.Cleanup(func() { _ = syscall.Kill(-orphan, syscall.SIGKILL) })
+	first.waitRecorded(t, sb, orphan)
 	_ = first.cmd.Process.Kill()
 	first.waitExit(t, 5*time.Second)
 
