@@ -391,3 +391,44 @@ func TestGatewaySweepsOrphansOfAKilledGateway(t *testing.T) {
 	}
 	eventually(t, 5*time.Second, "the second gateway's own server", func() bool { return len(filePIDs(spawns)) == 2 })
 }
+
+// A signal that arrives while the gateway is still starting (its port is
+// bound first, so a supervisor can already see it) is not lost and does
+// not kill the process outright: the gateway finishes starting, shuts down
+// in order and leaves no upstream server behind.
+//
+// The start is made slow enough to hit by an orphan of a killed gateway
+// that ignores SIGTERM: the sweep waits for it before the servers start.
+func TestGatewaySignalDuringStartupShutsDownInOrder(t *testing.T) {
+	spawns := filepath.Join(t.TempDir(), "spawns")
+	sb := newGatewaySandbox(t, fmt.Sprintf(`trap '' TERM; echo $$ >> %q; while :; do sleep 1; done < /dev/null`, spawns))
+	addr := freeAddr(t)
+	first := sb.start("first", addr)
+	eventually(t, 15*time.Second, "the first gateway", func() bool { return accepts(addr) })
+	eventually(t, 5*time.Second, "its upstream server", func() bool { return len(filePIDs(spawns)) == 1 })
+	orphan := filePIDs(spawns)[0]
+	t.Cleanup(func() { _ = syscall.Kill(-orphan, syscall.SIGKILL) })
+	_ = first.cmd.Process.Kill()
+	first.waitExit(t, 5*time.Second)
+
+	g := sb.start("second", addr)
+	eventually(t, 15*time.Second, "the port to be bound", func() bool { return accepts(addr) })
+	if err := g.cmd.Process.Signal(syscall.SIGTERM); err != nil {
+		t.Fatal(err)
+	}
+	g.waitExit(t, 20*time.Second)
+	if code := g.cmd.ProcessState.ExitCode(); code != 0 {
+		t.Errorf("exit code %d (%s): the signal killed the gateway while it was starting\n%s", code, g.cmd.ProcessState, g.logText())
+	}
+	for _, pid := range filePIDs(spawns) {
+		t.Cleanup(func() { _ = syscall.Kill(-pid, syscall.SIGKILL) })
+		eventually(t, 5*time.Second, "every upstream server to be stopped", func() bool { return !alive(pid) })
+	}
+	// (The killed first gateway's own files are still there.)
+	entries, _ := os.ReadDir(sb.path("status"))
+	for _, e := range entries {
+		if strings.Contains(e.Name(), strconv.Itoa(g.cmd.Process.Pid)) {
+			t.Errorf("%s left in the status directory", e.Name())
+		}
+	}
+}

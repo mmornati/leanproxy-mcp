@@ -126,7 +126,7 @@ func TestSweepQuarantineTrimsBelowTheSizeLimit(t *testing.T) {
 	dir := t.TempDir()
 	// 5 x 30 MiB = 150 MiB, over the 100 MiB cap: trimmed to at most
 	// 80 MiB, that is the two newest.
-	var paths []string
+	paths := make([]string, 0, 5)
 	for i := 0; i < 5; i++ {
 		paths = append(paths, sparseQuarantineFile(t, dir, 30<<20, time.Duration(5-i)*time.Hour))
 	}

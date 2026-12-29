@@ -192,7 +192,7 @@ func sweepQuarantine(dir string, now time.Time) (aged, early int) {
 		mod  time.Time
 		size int64
 	}
-	var files []file
+	files := make([]file, 0, len(entries))
 	var total int64
 	for _, e := range entries {
 		if !isQuarantineFileName(e.Name()) {

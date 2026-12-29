@@ -472,6 +472,13 @@ func runServerRun(cmd *cobra.Command, args []string) error {
 		httpOpts = &opts
 	}
 
+	// Signals are caught from here on, before anything is started: one
+	// that arrives while the servers are starting waits in the channel and
+	// begins an orderly shutdown as soon as the proxy is up, instead of
+	// killing the process and leaving the servers it already started.
+	sigChan := make(chan os.Signal, 2)
+	signal.Notify(sigChan, syscall.SIGINT, syscall.SIGTERM)
+
 	// Claim the MCP port before anything is started: a gateway that loses
 	// the race for it (two `connect` starting one at the same moment) must
 	// not spawn, and then stop, a full set of upstream servers.
@@ -694,8 +701,6 @@ func runServerRun(cmd *cobra.Command, args []string) error {
 		})
 	}
 
-	sigChan := make(chan os.Signal, 2)
-	signal.Notify(sigChan, syscall.SIGINT, syscall.SIGTERM)
 	// httpSig is the front end's view of the first signal.
 	httpSig := make(chan os.Signal, 1)
 	go func() {

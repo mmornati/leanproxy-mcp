@@ -488,7 +488,7 @@ func (p *StdioPool) Kill() {
 	for _, server := range servers {
 		server.closed.Store(true)
 		// process and pgid are cleared (under mu) when a generation has
-		// been reaped, so what is signalled here is a child this proxy
+		// been reaped, so what gets a signal here is a child this proxy
 		// still holds, never a pid the system may have handed out again.
 		server.mu.Lock()
 		proc, pgid := server.process, server.pgid

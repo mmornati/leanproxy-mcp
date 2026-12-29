@@ -112,7 +112,8 @@ func (r *childRegistry) writeLocked() {
 		return
 	}
 	tmp := r.path + ".tmp"
-	if err := os.WriteFile(tmp, data, 0600); err == nil {
+	err = os.WriteFile(tmp, data, 0600)
+	if err == nil {
 		err = os.Rename(tmp, r.path)
 	}
 	if err != nil {
