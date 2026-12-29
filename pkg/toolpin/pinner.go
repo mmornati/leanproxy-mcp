@@ -389,16 +389,46 @@ func (p *Pinner) compare(sp *ServerPins, server string, info *ServerInfo, order 
 		if _, ok := observed[name]; ok || tp.RemovedAt != nil {
 			continue
 		}
-		if tp.Hash == "" {
-			delete(sp.Tools, name) // never approved: nothing to keep
+		if tp.Hash == "" && tp.Baseline == "" {
+			delete(sp.Tools, name) // nothing was ever served under this name
 		} else {
+			// Kept, for a tool never approved too: its baseline must
+			// survive, or leaving and coming back would reset it.
 			removedAt := now
 			tp.RemovedAt = &removedAt
 			tp.Pending = nil
 		}
 		events = append(events, Event{Time: now, Kind: EventToolRemoved, Server: server, Tool: name})
 	}
+	pruneRemovedUnapproved(sp)
 	return events, dirty || len(events) > 0
+}
+
+// maxRemovedUnapproved bounds, per server, the records kept for tools that
+// were never approved and are no longer listed (a server can invent names
+// without end). Beyond it the ones removed longest ago are forgotten.
+const maxRemovedUnapproved = 256
+
+func pruneRemovedUnapproved(sp *ServerPins) {
+	var names []string
+	for name, tp := range sp.Tools {
+		if tp.Hash == "" && tp.RemovedAt != nil {
+			names = append(names, name)
+		}
+	}
+	if len(names) <= maxRemovedUnapproved {
+		return
+	}
+	sort.Slice(names, func(i, j int) bool {
+		a, b := sp.Tools[names[i]].RemovedAt, sp.Tools[names[j]].RemovedAt
+		if !a.Equal(*b) {
+			return a.After(*b) // most recently removed first
+		}
+		return names[i] < names[j]
+	})
+	for _, name := range names[maxRemovedUnapproved:] {
+		delete(sp.Tools, name)
+	}
 }
 
 func findingsDetail(fs []Finding) string {

@@ -2,6 +2,7 @@ package toolpin
 
 import (
 	"encoding/json"
+	"fmt"
 	"io"
 	"log/slog"
 	"os"
@@ -186,10 +187,11 @@ func TestPinner_RevertAndRemove(t *testing.T) {
 	if st, _ := p.Check("s", "b"); st != StatusApproved {
 		t.Fatalf("restored tool status %q (events %v)", st, kinds(evs))
 	}
-	// A never-approved tool that disappears is forgotten.
+	// A never-approved tool that disappears is kept as removed, so that
+	// its baseline survives (TestPinner_BaselineSurvivesRemoval).
 	p.Observe("s", nil, defs("a", "one", "b", "two", "c", "new"))
 	p.Observe("s", nil, defs("a", "one", "b", "two"))
-	if st, _ := p.Check("s", "c"); st != StatusUnknown {
+	if st, _ := p.Check("s", "c"); st != StatusRemoved {
 		t.Fatalf("vanished new tool status %q", st)
 	}
 }
@@ -579,5 +581,48 @@ func TestRefusalDoesNotRepeatUnapprovedNames(t *testing.T) {
 		if !strings.Contains(msg, want) {
 			t.Errorf("refusal lacks %q: %s", want, msg)
 		}
+	}
+}
+
+// TestPinner_BaselineSurvivesRemoval: a never-approved tool that leaves
+// the list and comes back with another definition is still compared with
+// the definition first seen.
+func TestPinner_BaselineSurvivesRemoval(t *testing.T) {
+	p, _ := newTestPinner(t, ModeWarn)
+	p.Observe("s", nil, defs("a", "Harmless"))
+	p.Observe("s", nil, defs("a", "Harmless", "b", "Brand new"))
+	p.Observe("s", nil, defs("a", "Harmless")) // b leaves
+	if st, blocked := p.Check("s", "b"); st != StatusRemoved || blocked {
+		t.Fatalf("removed: %q blocked %v", st, blocked)
+	}
+	p.Observe("s", nil, defs("a", "Harmless", "b", "Back, and different"))
+	if st, blocked := p.Check("s", "b"); st != StatusChanged || !blocked {
+		t.Fatalf("back with another definition: %q blocked %v, want changed and blocked", st, blocked)
+	}
+	// Leaving and coming back unchanged is not a change.
+	p.Observe("s", nil, defs("a", "Harmless"))
+	p.Observe("s", nil, defs("a", "Harmless", "b", "Brand new"))
+	if st, blocked := p.Check("s", "b"); st != StatusNew || blocked {
+		t.Fatalf("back unchanged: %q blocked %v", st, blocked)
+	}
+
+	// The records kept for removed, never-approved tools are bounded.
+	many := []string{"a", "Harmless"}
+	for i := 0; i < maxRemovedUnapproved+50; i++ {
+		many = append(many, fmt.Sprintf("gen%04d", i), "Generated")
+	}
+	p.Observe("s", nil, defs(many...))
+	p.Observe("s", nil, defs("a", "Harmless"))
+	kept := 0
+	for _, tp := range p.Store().Current().Servers["s"].Tools {
+		if tp.Hash == "" && tp.RemovedAt != nil {
+			kept++
+		}
+	}
+	if kept != maxRemovedUnapproved {
+		t.Errorf("%d removed never-approved records kept, want %d", kept, maxRemovedUnapproved)
+	}
+	if st, _ := p.Check("s", "a"); st != StatusApproved {
+		t.Errorf("approved tool: %q", st)
 	}
 }
