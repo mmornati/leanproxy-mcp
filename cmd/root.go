@@ -88,6 +88,17 @@ func initLogger(cmd *cobra.Command) {
 		} else {
 			handler = slog.NewTextHandler(f, &slog.HandlerOptions{Level: level})
 		}
+		// A gateway started by `connect` has its stderr appended to
+		// "<log file>.stderr" by its parent, where nothing rotates it
+		// (it holds what bypasses the logger: a crash, the runtime's own
+		// messages). Cut it at start when it grew past its cap.
+		if cut, err := logx.CapAppendFile(os.Stderr, logFile+".stderr", 0); err != nil {
+			defer func() { slog.Warn("failed to cap the stderr file", "path", logFile+".stderr", "error", err) }()
+		} else if cut {
+			defer func() {
+				slog.Info("stderr file was over its size limit: its tail was moved to a backup and it was emptied", "path", logFile+".stderr", "backup", logFile+".stderr.1")
+			}()
+		}
 	} else {
 		handler = slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: level})
 	}
