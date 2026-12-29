@@ -94,10 +94,10 @@ or return "request timed out".
 With auto-reconnect enabled (default), LeanProxy-MCP handles these cases
 automatically:
 
-- **Crash recovery**: if a `stdio` process exits unexpectedly it is respawned with exponential backoff, and the restart budget resets after a server stays up for `stable_window`.
+- **Crash recovery**: if a `stdio` process exits unexpectedly it is respawned with exponential backoff, and the restart budget resets after a server stays up for `stable_window`. The error a client sees quotes the last lines the server wrote on stderr.
 - **Liveness probe**: idle/running servers are pinged every `health_check_interval`; `health_check_failures` consecutive failures trigger a restart. Pings are MCP pings and do **not** consume AI tokens.
 - **Transport recovery**: `http`/`sse` servers reconnect transparently when the connection drops, and the next tool call re-establishes a dead session.
-- **Request retry**: if a request lands on a server that is recovering, it waits briefly for the restart to finish instead of failing permanently. For `http`/`sse`, a request that fails on a genuine transport error is retried once after the reconnect.
+- **Request retry**: if a request lands on a server that is recovering, it waits briefly for the restart to finish instead of failing permanently. A server that keeps failing to start is retried less and less often, up to once a minute; requests in between fail at once. For `http`/`sse`, a request that fails on a genuine transport error is retried once after the reconnect.
 
 Older versions had two bugs that caused this symptom: a fresh `stdio`
 server was stopped by the idle timer about 30 seconds after start, and a
@@ -138,8 +138,9 @@ Sensitive data still appears in tool arguments or results.
 leanproxy-mcp doctor security
 ```
 
-2. Check that the secret matches a built-in pattern. There are 29, and
-   there is no email or phone-number detection:
+2. Check that the secret matches a built-in pattern. There are 36, and
+   there is no email or phone-number detection (see
+   [What redaction does not catch](security.md#what-redaction-does-not-catch)):
 ```bash
 leanproxy-mcp bouncer list-patterns
 ```
@@ -160,7 +161,74 @@ bouncer:
 leanproxy-mcp bouncer validate-patterns --config ~/.config/leanproxy_servers.yaml
 ```
 
-5. Restart the proxy. A running proxy does not reload its config.
+5. Restart the proxy. A running proxy reloads only the server list.
+
+### A Tool Is Missing After a Server Upgrade
+
+**Symptom:**
+A tool that used to work is no longer listed, or a call to it is refused with
+a message about tool pinning.
+
+**Why:** the new version of the server changed the tool's definition. Tool
+pinning withholds a changed tool until you approve it.
+
+**Solution:** read the change, then approve it. The running proxy picks it up
+within a second:
+```bash
+leanproxy-mcp tools pins diff <server>
+leanproxy-mcp tools pins approve <server> --all
+```
+
+### `connect` Refuses the Gateway
+
+**Symptom:**
+`leanproxy-mcp connect` reports that the listener cannot prove that it knows
+the gateway token, or that another program answers at that address.
+
+**Solutions:**
+
+1. After an upgrade from a release before v1.5, restart the gateway:
+```bash
+leanproxy-mcp daemon restart
+```
+   Without the service, stop the old gateway; the next request starts a new
+   one.
+
+2. See what is listening:
+```bash
+leanproxy-mcp daemon status
+lsof -nP -iTCP:8765 -sTCP:LISTEN
+```
+
+3. Look up the message in
+   [How `connect` checks the gateway](shared-gateway.md#how-connect-checks-the-gateway).
+
+### The Dashboard Asks to Sign In
+
+A sign-in belongs to one browser tab and ends after 12 hours or when the
+proxy restarts. An old bookmark with `?token=` no longer works. Sign in
+again:
+```bash
+leanproxy-mcp daemon open
+```
+
+### OAuth Sign-In Is Refused or Lost
+
+**Symptom:**
+A server with `auth.type: oauth2` stops working after an upgrade, or
+`server login` refuses an endpoint.
+
+**Solutions:**
+
+1. Sign in again, then restart the proxy:
+```bash
+leanproxy-mcp server login <name>
+```
+
+2. If the message says that an endpoint is on a private or loopback address,
+   the server is public but names an identity provider on your network. If
+   that is what you expect, set its address in the configuration; see
+   [OAuth sign-in](configuration.md#oauth-sign-in).
 
 ### High Token Usage
 
@@ -205,8 +273,8 @@ leanproxy-mcp version
 ```
 
 2. Check the IDE configuration. The command must be
-   `leanproxy-mcp server run --stdio`, never `serve`. For clients that use
-   `mcpServers` (Cursor, Claude Desktop):
+   `leanproxy-mcp server run --stdio` or `leanproxy-mcp connect`. For clients
+   that use `mcpServers` (Cursor, Claude Desktop):
 ```json
 {
   "mcpServers": {
@@ -232,7 +300,9 @@ Config changes have no effect.
 
 **Solutions:**
 
-1. Restart the proxy. `server run` reads the config once, at start.
+1. Restart the proxy. Only the `servers:` list is reloaded while it runs;
+   every other section is read once, at start. With the shared gateway, run
+   `leanproxy-mcp daemon restart`.
 
 2. Check which file is used. The default is
    `~/.config/leanproxy_servers.yaml`. `LEANPROXY_CONFIG` overrides it, and
@@ -252,7 +322,8 @@ leanproxy-mcp server list
 leanproxy-mcp server run --stdio --config ~/.config/leanproxy_servers.yaml
 ```
    Unknown keys are ignored without a warning, so check the spelling of
-   any setting that seems to have no effect.
+   any setting that seems to have no effect. Keys of removed features are
+   ignored with a warning in the log.
 
 4. For a security-focused view of the loaded settings (`doctor` ignores
    `LEANPROXY_CONFIG`, so pass `--config` if you use another file):
@@ -325,15 +396,13 @@ instances.
 
 **Solutions:**
 
-1. Check if the status file exists:
-```bash
-cat ~/.config/leanproxy/status/proxy-<pid>.json
-```
-
-2. Check that the running instance wrote it recently:
+1. Check that there is a status file, and that it was written in the last
+   seconds:
 ```bash
 ls -la ~/.config/leanproxy/status/
 ```
+
+2. If you set `LEANPROXY_STATUS_DIR` for the proxy, set it for `status` too.
 
 3. Make sure the IDE runs the binary you think it runs:
 ```bash
@@ -341,8 +410,8 @@ which leanproxy-mcp
 leanproxy-mcp version
 ```
 
-`status` without `--running` does not look at running instances: it starts
-every enabled server itself to check it.
+`status` without `--running` also shows the running instances. Only when
+there is none does it start every enabled server itself to check it.
 
 ### Status File Not Updated
 
@@ -351,7 +420,7 @@ Status file exists but shows stale data.
 
 **Solutions:**
 
-1. Look for old processes:
+1. Look for old processes, and stop the one you no longer need:
 ```bash
 ps aux | grep '[l]eanproxy-mcp'
 kill <PID>

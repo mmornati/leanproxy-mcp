@@ -1,8 +1,8 @@
 # Observability: OpenTelemetry traces and metrics
 
 leanproxy-mcp can export OpenTelemetry traces and metrics over OTLP/HTTP. It
-is off by default and works with every front end: `server run --stdio`,
-`server run --http` and the deprecated `serve`. See
+is off by default and works with both front ends: `server run --stdio` and
+`server run --http`. See
 [Telemetry (OpenTelemetry)](configuration.md#telemetry-opentelemetry) in the
 configuration reference for every option. This page shows the exporter
 working end to end.
@@ -204,12 +204,11 @@ either.
 ## The `/metrics` JSON endpoint
 
 The same counters are also kept in memory, whether or not an exporter is
-configured. They are served as JSON on `/metrics` by `server run` and
-`serve` with `--metrics-bind` (off by default), together with a `usage`
-section: today's and week-to-date totals from the usage store, across every
+configured. They are served as JSON on `/metrics` by `server run` with
+`--metrics-bind` (off by default), together with a `usage` section: today's and week-to-date totals from the usage store, across every
 proxy process on the machine. See
 [Dashboard › Metrics Endpoint](dashboard.md#metrics-endpoint) for the schema.
 
-With any front end, the counters are also written to the local usage store,
+With either front end, the counters are also written to the local usage store,
 and [`leanproxy-mcp report`](savings-report.md) turns them into a savings
 report.

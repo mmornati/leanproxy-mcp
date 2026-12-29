@@ -106,11 +106,11 @@
           <h3 class="lp-key__h"><span class="lp-sw lp-sw--threat" aria-hidden="true"></span>Threats <small>payloads that can hurt you</small></h3>
           <ul>
             <li><a href="{{ 'security/' | url }}"><b>Secret redaction</b></a>
-              <span>29 built-in patterns, in both directions, on by default. Add your own, or switch on the high-entropy detector for keys no pattern knows.</span></li>
+              <span>36 built-in patterns, in both directions, on by default. Add your own, or switch on the high-entropy detector for keys no pattern knows.</span></li>
             <li><a href="{{ 'security/' | url }}"><b>Prompt injection guard</b></a>
               <span>Switch it on and a local classifier screens requests, tool results, resources and prompts. Each risk band can block, quarantine, redact or annotate.</span></li>
             <li><a href="{{ 'security/' | url }}"><b>Tool pinning</b></a>
-              <span>Hashes every upstream tool definition and flags rug pulls, hidden instructions and invisible unicode until you approve them.</span></li>
+              <span>Hashes every upstream tool definition and withholds a tool that changed or hides instructions until you approve it.</span></li>
             <li><a href="{{ 'security/' | url }}"><b>Per-tool policy</b></a>
               <span>Allow, deny or confirm by tool glob and by annotation. Calls to tools a server never advertised are refused.</span></li>
             <li><a href="{{ 'security/' | url }}"><b>Sandboxed servers</b></a>
@@ -266,7 +266,7 @@ brew install leanproxy-mcp</code></pre></div>
         </li>
         <li>
           <h3>Point your client at LeanProxy</h3>
-          <p>Replace the servers in your client with one stdio server, or run a shared HTTP gateway with <code>serve</code>.</p>
+          <p>Replace the servers in your client with one stdio server, or share one gateway between all of them with <code>leanproxy-mcp connect</code>.</p>
           <div class="lp-code"><button class="lp-copy" type="button" data-copy="claude mcp add leanproxy -- leanproxy-mcp server run --stdio"><svg viewBox="0 0 20 20" aria-hidden="true"><rect x="6.5" y="6.5" width="10" height="10" rx="2"/><path d="M13.5 6.5V5a1.5 1.5 0 0 0-1.5-1.5H5A1.5 1.5 0 0 0 3.5 5v7A1.5 1.5 0 0 0 5 13.5h1.5"/></svg><span class="lp-copy__label">Copy</span></button>
 <pre><code><span class="lp-cmt"># Claude Code; other clients: same command</span>
 claude mcp add leanproxy -- \

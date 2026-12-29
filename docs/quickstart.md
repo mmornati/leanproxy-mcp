@@ -39,8 +39,15 @@ command, so flags such as `-y` belong to the server and not to LeanProxy:
 leanproxy-mcp server add filesystem -- npx -y @modelcontextprotocol/server-filesystem "$HOME/projects"
 ```
 
-The command (`npx` here) must be on your `PATH`. `server add` only writes
-stdio servers correctly; add `http` and `sse` servers by editing the file.
+The command (`npx` here) must be on your `PATH`. A remote server is added by
+its URL:
+
+```bash
+leanproxy-mcp server add github --url https://api.githubcopilot.com/mcp/ \
+  --header "Authorization: Bearer $GITHUB_TOKEN"
+```
+
+The header value is stored in the file as your shell expanded it.
 
 **Or edit the file by hand**, with the format below.
 
@@ -50,8 +57,7 @@ stdio servers correctly; add `http` and `sse` servers by editing the file.
     `--config` to `server run`, `server health` and `status` (it takes
     precedence over `LEANPROXY_CONFIG` there). `server add`, `server list`,
     `server enable/disable/remove`, `add` and `migrate` ignore `--config` and
-    only read `LEANPROXY_CONFIG`. Some commands (`serve`, `doctor`) ignore
-    `LEANPROXY_CONFIG`. See
+    only read `LEANPROXY_CONFIG`. `doctor` ignores `LEANPROXY_CONFIG`. See
     [Config File Locations](configuration.md#config-file-locations) for the
     full table.
 
@@ -144,11 +150,15 @@ servers:
 | Type | What LeanProxy does |
 |------|-------------|
 | `bearer` | Sends `Authorization: Bearer <client_secret>` on every request |
-| `oauth2` | Hands `client_id`, `client_secret` and `scopes` to the MCP Go client's OAuth support. LeanProxy runs no OAuth login and no token exchange, and ignores `token_url`, so the connection fails with `no valid token available, authorization required` |
+| `oauth2` | Uses the tokens of an OAuth 2.1 sign-in, and refreshes them when the provider allows it. Sign in once with `leanproxy-mcp server login <name>` |
 
-!!! warning "OAuth servers"
-    `oauth2` does not work yet. For a server that needs OAuth, get a token
-    yourself and use `type: bearer` or an `Authorization` header.
+For a server that needs OAuth, set `type: oauth2`, then sign in:
+
+```bash
+leanproxy-mcp server login enterprise-mcp
+```
+
+See [OAuth sign-in](configuration.md#oauth-sign-in).
 
 `auth` applies to the `http` transport only. For `sse`, use `headers`.
 
@@ -216,7 +226,7 @@ leanproxy-mcp server run --http 127.0.0.1:8765
 ```
 
 - **Token.** Clients authenticate with `Authorization: Bearer <token>`. The
-  token is the same one `serve` uses: `--http-token`, else
+  token is `--http-token`, else
   `$LEANPROXY_SERVE_TOKEN`, else `~/.config/leanproxy/serve.token`, which
   is generated (mode 0600) on first start. Print it with
   `cat ~/.config/leanproxy/serve.token`.
@@ -225,19 +235,37 @@ leanproxy-mcp server run --http 127.0.0.1:8765
 - **Browsers.** Requests with an unknown `Host` header, or from a browser
   origin you did not allow (`--http-allowed-origins`), are refused with 403.
 
+You do not have to start it by hand:
+
+- `leanproxy-mcp daemon install` runs it as a background service, with a
+  dashboard;
+- `leanproxy-mcp connect`, used as the command of an MCP client, starts it
+  when a client needs it and lets it stop when the last one has left.
+
+[Shared Gateway](shared-gateway.md) explains both.
+
 See [`server run`](commands.md#server-run-run-the-mcp-front-end) for every
 flag and [Security](security.md#streamable-http-front-end-309) for the
 details.
 
 ## Connect your client
 
-Every client runs the same command: `leanproxy-mcp server run --stdio`. The
-HTTP variant connects to a gateway started with `server run --http`
-([2b](#2b-or-run-one-shared-gateway-over-http)). In the HTTP snippets,
-replace `<token>` with the content of `~/.config/leanproxy/serve.token`, or
-use your client's secret or environment substitution.
+There are three ways to connect a client:
 
-Configure only one entry (stdio or HTTP) per client. With both, the client
+| Way | Client configuration | LeanProxy processes |
+|---|---|---|
+| One per client | The command `leanproxy-mcp server run --stdio` | One per client session, each with its own upstream servers |
+| Shared, on demand | The command `leanproxy-mcp connect` | One gateway for every client, started when needed |
+| Shared, by URL | `http://127.0.0.1:8765/mcp` and the token | One gateway, that you or the service started |
+
+The snippets below show the first and the third. For the second, take the
+first and replace the arguments `server run --stdio` with `connect`. In the
+HTTP snippets, replace `<token>` with the content of
+`~/.config/leanproxy/serve.token`, or use your client's secret or environment
+substitution; `leanproxy-mcp daemon clients --show-token` prints them filled
+in.
+
+Configure only one entry per client. With both, the client
 sees every tool twice. Also remove the servers you imported into LeanProxy
 from the client's own configuration, for the same reason.
 
@@ -249,6 +277,9 @@ from the client's own configuration, for the same reason.
 
     # the same, for every project (user scope)
     claude mcp add --scope user leanproxy -- leanproxy-mcp server run --stdio
+
+    # shared gateway, started on demand
+    claude mcp add --scope user leanproxy -- leanproxy-mcp connect
 
     # HTTP: connect to the shared gateway
     claude mcp add --transport http leanproxy http://127.0.0.1:8765/mcp \
@@ -376,10 +407,6 @@ from the client's own configuration, for the same reason.
     }
     ```
 
-!!! warning "Do not point an IDE at `serve`"
-    `leanproxy-mcp serve` is not an MCP transport and no IDE can use it. See
-    [Migrating from `serve`](#migrating-from-serve).
-
 ### Which exposure mode each IDE gets
 
 LeanProxy recognizes the client by the `clientInfo.name` it sends when it
@@ -395,7 +422,7 @@ connects and picks how to show it the upstream tools
 | Anything else (OpenCode, Zed, custom agents, ...) | `router` | 4 discovery tools: `search_tools`, `list_servers`, `list_tools`, `invoke_tool` | A client that puts every tool definition in context would pay for the whole catalog on every turn; the router loads schemas only when needed |
 
 In every mode the same security layers apply: redaction, the injection
-guard (when enabled), tool pinning (a pending tool is hidden), the per-tool
+guard (when enabled), tool pinning (a withheld tool is hidden), the per-tool
 policy (a denied tool is hidden, a `confirm` tool is marked `[confirm]`) and
 the response governor (when enabled).
 
@@ -422,35 +449,30 @@ MCP servers.
 
 ### Migrating from `serve`
 
-`leanproxy-mcp serve` speaks newline-delimited JSON-RPC over raw TCP, which
-is not an MCP transport. It is **deprecated**: it logs a warning at start
-and will be removed in v1.0. To move to the Streamable HTTP front end:
+`leanproxy-mcp serve` was removed in v1.5. It spoke a line-based protocol
+over raw TCP that no MCP client uses. The command now only prints what to use
+instead and exits with status 1.
 
-| `serve` | `server run --http` |
-|---|---|
-| `--listen 127.0.0.1:8080` | `--http 127.0.0.1:8765` (endpoint `/mcp`) |
-| `--auth-token`, `$LEANPROXY_SERVE_TOKEN`, `serve.token` | `--http-token`, `$LEANPROXY_SERVE_TOKEN`, the same `serve.token` |
-| First line `{"method":"auth","params":{"token":…}}` | `Authorization: Bearer <token>` header on every request |
-| `--no-auth` (loopback only) | `--no-auth` (loopback only) |
-| One TCP connection = one client session | One `Mcp-Session-Id` = one client session |
-| `server.max_connections`, `server.max_line_bytes` | `server.http.max_sessions`, `server.http.max_body_bytes` |
-
-Any MCP client that supports Streamable HTTP can connect directly, with no
-custom client. The IDE extensions (`extensions/vscode`,
-`extensions/jetbrains`) only read the metrics endpoint and never connected to
-`serve`, so they need no change.
-
-!!! note
-    A few features still exist only under `serve`: the semantic cache and
-    the sidecar LLM redactor. The web dashboard and the `/metrics` endpoint
-    are available on `server run` too, with `--dashboard-bind` and
-    `--metrics-bind` (off by default there).
+- **To run a shared gateway:** `leanproxy-mcp server run --http
+  127.0.0.1:8765`, or `leanproxy-mcp daemon install`. It uses the same token
+  as `serve` did (`$LEANPROXY_SERVE_TOKEN` or
+  `~/.config/leanproxy/serve.token`), sent as `Authorization: Bearer <token>`.
+- **To connect an MCP client:** have it run `leanproxy-mcp connect`, or give
+  it the gateway's URL.
+- **Dashboard and metrics:** the same `--dashboard-bind` and `--metrics-bind`
+  flags on `server run`.
+- **Gone with it, with no replacement:** the semantic cache, redaction by a
+  local LLM (`--sidecar-*`), the model router (`--model-router`) and the
+  injection of Anthropic cache breakpoints (`--cache-strategy`). For repeated tool calls use the
+  [response cache](configuration.md#response-cache). Leftover config keys are
+  ignored with a warning (see
+  [Removed keys](configuration.md#removed-and-unsupported-keys)).
 
 ## Common Workflows
 
 ### What is protected by default
 
-- **Secret redaction is on.** 29 built-in patterns (cloud keys, GitHub and
+- **Secret redaction is on.** 36 built-in patterns (cloud keys, GitHub and
   other tokens, JWTs, passwords in connection strings, `.env` secrets, ...)
   are replaced in tool arguments and tool results, in both directions. List
   them with `leanproxy-mcp bouncer list-patterns`. The high-entropy detector
@@ -458,10 +480,16 @@ custom client. The IDE extensions (`extensions/vscode`,
 - **The prompt-injection guard is off.** Turn it on with
   `injection: { enabled: true }`
   ([Security](security.md#prompt-injection-protection)).
-- **Tool pinning is in `warn` mode**, and calls to tools a server never
-  advertised are refused.
+- **Tool pinning is in `warn` mode.** A tool whose definition changed after
+  you approved it, or that the scanner flags as high severity, is withheld
+  until you approve it. After you upgrade a server, run
+  `leanproxy-mcp tools pins diff <server>`, then
+  `leanproxy-mcp tools pins approve <server> --all`.
+- **Calls to tools a server never advertised are refused.**
 
-There is no email or phone-number (PII) detection. Run
+Redaction and injection detection are heuristics: they recognize known
+shapes, not every secret or attack. There is no email or phone-number (PII)
+detection. Run
 `leanproxy-mcp doctor security` for a report of what your config turns on.
 
 ### See what LeanProxy saved
@@ -534,8 +562,8 @@ leanproxy-mcp server disable github
 leanproxy-mcp server enable github
 ```
 
-A running proxy does not reload the file. Restart it (in most IDEs:
-restart or reconnect the MCP server) after a change.
+A running proxy applies changes to the server list within a few seconds. A
+change to any other section of the file needs a restart.
 
 ## Advanced Features
 
@@ -555,7 +583,8 @@ leanproxy-mcp add <server-id> --dry-run
 leanproxy-mcp add <server-id>
 ```
 
-Use the server id shown by `marketplace search`.
+Use the server id shown by `marketplace search`. The index is not refreshed
+in the background: run `marketplace sync` again when you want new data.
 
 ### Web Dashboard, Metrics and IDE Extensions
 

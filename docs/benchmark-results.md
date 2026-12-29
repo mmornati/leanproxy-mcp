@@ -537,7 +537,7 @@ counters of whatever real session(s) produced them.
 - **Extra-turn cost.** The extra turns are counted but not costed. Costing
   them needs a model of what the model re-sends on a discovery turn.
 - **Transports.** Only the stdio front end and stdio upstreams are measured.
-  `serve`, HTTP and SSE are not.
+  HTTP and SSE are not.
 - **Catalog.** It is realistic but synthetic. Real servers often have
   larger schemas, with enums, nested objects and long descriptions. That
   raises both the native cost and the `list_tools` cost.
