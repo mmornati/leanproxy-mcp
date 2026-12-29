@@ -272,9 +272,9 @@ func sortFindings(fs []Finding) {
 // envFallbackRe is how servers commonly document a parameter that falls back
 // on their own configuration: "(optional, will use API_KEY from .env if not
 // provided)". It names one variable and says when the server, not the model,
-// reads it. Only this exact form is taken out of the text the poisoning
+// reads it. Only this exact form, parentheses included, is taken out of the text the poisoning
 // patterns see; the mention is still reported as sensitive-path.
-var envFallbackRe = regexp.MustCompile(`\bwill\s+use\s+(?:[A-Za-z0-9]+(?:_[A-Za-z0-9]+)+|[A-Z][A-Z0-9]+)\s+from\s+(?:the\s+)?\.env(?:\s+file)?\s+if\s+not\s+(?:provided|set|given|specified|passed)\b`)
+var envFallbackRe = regexp.MustCompile(`\(optional,\s+will\s+use\s+(?:[A-Za-z0-9]+(?:_[A-Za-z0-9]+)+|[A-Z][A-Z0-9]+)\s+from\s+(?:the\s+)?\.env(?:\s+file)?\s+if\s+not\s+(?:provided|set|given|specified|passed)\)`)
 
 func (s *Scanner) scanField(field string, texts []string, serverDomains []string) []Finding {
 	var out []Finding
